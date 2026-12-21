@@ -39,7 +39,22 @@
 
 # 编译 Debug APK（产物：app/build/outputs/apk/debug/app-debug.apk）
 ./gradlew assembleDebug
+
+# 编译压缩裁剪后的 Release APK（产物：app/build/outputs/apk/release/app-release.apk）
+./gradlew assembleRelease
 ```
+
+## GitHub Actions 自动构建 Release APK
+
+仓库已内置 [.github/workflows/release-apk.yml](.github/workflows/release-apk.yml)：
+
+- **每次推送 `main` / PR / 手动触发**：自动运行全部单元测试并构建 Release APK，上传至 Actions Artifacts（保留 30 天）。
+- **推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）**：自动创建 GitHub Release 并附带 `noDownload-v1.0.0-arm64-v8a-release.apk` 及 `.sha256` 校验文件。
+- **自定义正式签名（可选）**：在仓库 `Settings → Secrets and variables → Actions` 配置以下 4 个 Secret 即可自动启用正式签名（未配置时默认回退 debug 签名以保证产物可直接安装）：
+  - `RELEASE_KEYSTORE_BASE64`（`base64 -i release.jks | pbcopy`）
+  - `RELEASE_STORE_PASSWORD`
+  - `RELEASE_KEY_ALIAS`
+  - `RELEASE_KEY_PASSWORD`
 
 ## 合规与免责声明
 
