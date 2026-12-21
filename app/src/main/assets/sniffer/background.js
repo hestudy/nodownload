@@ -1,0 +1,246 @@
+const NATIVE_APP = "sniffer";
+const MIN_MP4_BYTES = 500 * 1024;
+const MAX_M3U8_BYTES = 2 * 1024 * 1024;
+
+// requestId -> { headers, pageUrl }
+const pendingRequests = new Map();
+
+function headersToMap(headers = []) {
+  const map = {};
+  for (const h of headers) {
+    if (h.name && h.value !== undefined) {
+      map[h.name] = h.value;
+    }
+  }
+  return map;
+}
+
+function getHeader(headers = [], targetName) {
+  const lower = targetName.toLowerCase();
+  const found = headers.find((h) => h.name && h.name.toLowerCase() === lower);
+  return found && found.value ? found.value : "";
+}
+
+function parseTotalSize(responseHeaders) {
+  const range = getHeader(responseHeaders, "content-range");
+  const rangeMatch = range.match(/\/(\d+)$/);
+  if (rangeMatch) {
+    return parseInt(rangeMatch[1], 10);
+  }
+  const len = getHeader(responseHeaders, "content-length");
+  if (len && /^\d+$/.test(len.trim())) {
+    return parseInt(len.trim(), 10);
+  }
+  return null;
+}
+
+function concatChunks(chunks, totalLength) {
+  const merged = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+function startsWithExtM3u(bytes) {
+  // Skip optional UTF-8 BOM and leading ASCII whitespace
+  let i = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    i = 3;
+  }
+  while (i < bytes.length && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) {
+    i++;
+  }
+  // "#EXTM3U" -> 0x23 0x45 0x58 0x54 0x4d 0x33 0x55
+  if (bytes.length - i < 7) {
+    return bytes.length > i && bytes[i] === 0x23; // Wait for next chunk if first chunk was tiny
+  }
+  return (
+    bytes[i] === 0x23 &&
+    bytes[i + 1] === 0x45 &&
+    bytes[i + 2] === 0x58 &&
+    bytes[i + 3] === 0x54 &&
+    bytes[i + 4] === 0x4d &&
+    bytes[i + 5] === 0x33 &&
+    bytes[i + 6] === 0x55
+  );
+}
+
+function isDefinitelyNotPlaylist(ct, pathNoQuery) {
+  if (
+    ct.includes("text/html") ||
+    ct.includes("text/css") ||
+    ct.includes("javascript") ||
+    ct.includes("application/json") ||
+    ct.includes("image/") ||
+    ct.includes("font/") ||
+    ct.includes("video/") ||
+    ct.includes("audio/") ||
+    ct.includes("application/wasm")
+  ) {
+    return true;
+  }
+  return /\.(js|css|png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf|mp4|webm|ts|m4s|key)$/.test(pathNoQuery);
+}
+
+function emitEvent(payload) {
+  try {
+    browser.runtime.sendNativeMessage(NATIVE_APP, payload);
+  } catch (e) {
+    // Ignore transient native messaging errors during page unload
+  }
+}
+
+function emitMedia(details, reqMeta, type, contentLength, rawM3u8Text, filteredReason) {
+  emitEvent({
+    url: details.url,
+    type,
+    pageUrl: (reqMeta && reqMeta.pageUrl) || details.documentUrl || details.originUrl || "",
+    headers: (reqMeta && reqMeta.headers) || {},
+    contentLength: contentLength !== null && contentLength !== undefined ? contentLength : -1,
+    rawM3u8Text: rawM3u8Text || null,
+    filteredReason: filteredReason || null,
+    timestamp: Date.now()
+  });
+}
+
+// 1. Capture complete outgoing request headers (Cookie, Referer, Origin, UA, auth headers)
+browser.webRequest.onSendHeaders.addListener(
+  (details) => {
+    pendingRequests.set(details.requestId, {
+      headers: headersToMap(details.requestHeaders),
+      pageUrl: details.documentUrl || details.originUrl || ""
+    });
+  },
+  { urls: ["<all_urls>"] },
+  ["requestHeaders"]
+);
+
+// 2. Classify MP4 / M3U8 (including obfuscated extensionless M3U8 via zero-overhead first-chunk peek)
+browser.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.statusCode < 200 || details.statusCode >= 300) {
+      return;
+    }
+
+    const reqMeta = pendingRequests.get(details.requestId);
+    const ct = getHeader(details.responseHeaders, "content-type").toLowerCase();
+    const urlLower = details.url.toLowerCase();
+    const pathNoQuery = urlLower.split("?")[0];
+    const contentRange = getHeader(details.responseHeaders, "content-range").toLowerCase();
+    const totalSize = parseTotalSize(details.responseHeaders);
+
+    // Case A: Direct MP4 video
+    const isMp4 =
+      ct.includes("video/mp4") ||
+      (pathNoQuery.endsWith(".mp4") && !ct.includes("text/html") && !ct.includes("application/json")) ||
+      (ct.includes("application/octet-stream") &&
+        contentRange.startsWith("bytes ") &&
+        !pathNoQuery.endsWith(".ts") &&
+        !pathNoQuery.endsWith(".m4s"));
+
+    if (isMp4) {
+      if (totalSize !== null && totalSize < MIN_MP4_BYTES) {
+        emitMedia(details, reqMeta, "MP4", totalSize, null, "small_clip");
+      } else {
+        emitMedia(details, reqMeta, "MP4", totalSize, null, null);
+      }
+      return;
+    }
+
+    // Case B1: Explicit M3U8 hint via Content-Type or URL
+    const explicitM3u8 =
+      ct.includes("mpegurl") ||
+      pathNoQuery.endsWith(".m3u8") ||
+      ((ct.includes("text/plain") || ct.includes("application/octet-stream")) && urlLower.includes("m3u8"));
+
+    // Case B2: Obfuscated / extensionless XHR or fetch playlist candidate (<= 2MB, non-asset MIME)
+    const obfuscatedCandidate =
+      !explicitM3u8 &&
+      (details.type === "xmlhttprequest" || details.type === "other" || details.type === "media") &&
+      (totalSize === null || totalSize <= MAX_M3U8_BYTES) &&
+      !isDefinitelyNotPlaylist(ct, pathNoQuery);
+
+    if (!explicitM3u8 && !obfuscatedCandidate) {
+      return;
+    }
+
+    let filter;
+    try {
+      filter = browser.webRequest.filterResponseData(details.requestId);
+    } catch (e) {
+      if (explicitM3u8) {
+        emitMedia(details, reqMeta, "M3U8", null, null, null);
+      }
+      return;
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+    let confirmedHeader = false;
+    let rejected = false;
+
+    filter.ondata = (event) => {
+      // Always forward immediately so playback incurs zero delay
+      filter.write(event.data);
+      if (rejected) return;
+
+      const copy = new Uint8Array(event.data.slice(0));
+      if (!confirmedHeader) {
+        if (!startsWithExtM3u(copy)) {
+          // Not an M3U8 playlist -> immediately detach filter to keep C++ fast-path zero-cost
+          rejected = true;
+          chunks.length = 0;
+          try {
+            filter.disconnect();
+          } catch (e) {}
+          return;
+        }
+        if (copy.byteLength >= 7) {
+          confirmedHeader = true;
+        }
+      }
+
+      totalBytes += copy.byteLength;
+      if (totalBytes <= MAX_M3U8_BYTES) {
+        chunks.push(copy);
+      } else {
+        rejected = true;
+        chunks.length = 0;
+        try {
+          filter.disconnect();
+        } catch (e) {}
+      }
+    };
+
+    filter.onstop = () => {
+      try {
+        filter.close();
+      } catch (e) {}
+      if (!rejected && totalBytes > 0) {
+        try {
+          const text = new TextDecoder("utf-8").decode(concatChunks(chunks, totalBytes));
+          if (text.trimStart().startsWith("#EXTM3U")) {
+            emitMedia(details, reqMeta, "M3U8", null, text, null);
+          }
+        } catch (e) {
+          // Non-UTF8 payload, ignore
+        }
+      }
+    };
+
+    filter.onerror = () => {
+      chunks.length = 0;
+    };
+  },
+  { urls: ["<all_urls>"] },
+  ["blocking", "responseHeaders"]
+);
+
+const cleanup = (details) => {
+  pendingRequests.delete(details.requestId);
+};
+browser.webRequest.onCompleted.addListener(cleanup, { urls: ["<all_urls>"] });
+browser.webRequest.onErrorOccurred.addListener(cleanup, { urls: ["<all_urls>"] });

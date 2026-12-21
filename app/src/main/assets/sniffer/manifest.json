@@ -1,0 +1,21 @@
+{
+  "manifest_version": 2,
+  "name": "noDownload Media Sniffer",
+  "version": "1.0.0",
+  "description": "Passively sniffs MP4 and M3U8 streams and captures request headers for native downloading.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "sniffer@nodownload.app"
+    }
+  },
+  "permissions": [
+    "webRequest",
+    "webRequestBlocking",
+    "geckoViewAddons",
+    "nativeMessaging",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  }
+}

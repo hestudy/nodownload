@@ -1,0 +1,71 @@
+package com.nodownload.app
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import com.nodownload.app.browser.BrowserController
+import com.nodownload.app.ui.NoDownloadApp
+import com.nodownload.app.ui.theme.NoDownloadTheme
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var browserController: BrowserController
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Notification is optional; downloads continue regardless */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+
+        requestNotificationPermissionIfNeeded()
+
+        val app = application as NoDownloadApplication
+        browserController = BrowserController(this, app.mediaRepository)
+        intent?.getStringExtra("open_url")?.takeIf { it.isNotBlank() }?.let { url ->
+            browserController.loadInput(url)
+        }
+
+        setContent {
+            NoDownloadTheme {
+                NoDownloadApp(
+                    browserController = browserController,
+                    mediaRepository = app.mediaRepository,
+                    downloadManager = app.downloadManager,
+                    settingsStore = app.settingsStore,
+                    thumbnailCache = app.thumbnailCache
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (::browserController.isInitialized) {
+            browserController.closeAll()
+        }
+        super.onDestroy()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+}

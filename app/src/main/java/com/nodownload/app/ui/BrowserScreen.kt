@@ -1,0 +1,708 @@
+package com.nodownload.app.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.nodownload.app.browser.BrowserController
+import com.nodownload.app.browser.BrowserUiState
+import com.nodownload.app.sniffer.SnifferUiState
+import com.nodownload.app.ui.theme.ObsidianColors
+import org.mozilla.geckoview.GeckoView
+
+@Composable
+fun BrowserScreen(
+    controller: BrowserController,
+    browserState: BrowserUiState,
+    snifferState: SnifferUiState,
+    activeDownloadCount: Int,
+    onOpenSnifferSheet: () -> Unit,
+    onOpenTabSwitcher: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    onOpenLibrary: () -> Unit
+) {
+    var urlInput by remember { mutableStateOf(browserState.currentUrl) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+
+    LaunchedEffect(browserState.currentUrl) {
+        urlInput = browserState.currentUrl
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianColors.Canvas)
+            .statusBarsPadding()
+    ) {
+        // 1. Viewport: GeckoView when a page is loaded, or Obsidian Start Hub when idle
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top hairline Gecko loading indicator
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp)
+                    .background(Color.White.copy(alpha = 0.04f))
+            ) {
+                if (browserState.isLoading && browserState.progress in 1..99) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(browserState.progress / 100f)
+                            .height(2.5.dp)
+                            .background(ObsidianColors.PrimaryGradient)
+                    )
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                // Keep GeckoView mounted so active playback & WebExtension sessions persist
+                AndroidView(
+                    factory = { ctx ->
+                        GeckoView(ctx).apply {
+                            setSession(controller.activeSession)
+                        }
+                    },
+                    update = { view ->
+                        view.visibility = if (browserState.hasLoadedPage) {
+                            android.view.View.VISIBLE
+                        } else {
+                            android.view.View.GONE
+                        }
+                        if (view.session != controller.activeSession) {
+                            view.releaseSession()
+                            view.setSession(controller.activeSession)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                if (!browserState.hasLoadedPage) {
+                    StartPageOverlay(
+                        useChromeUa = browserState.useChromeUa,
+                        onToggleUa = { controller.toggleChromeUa() },
+                        onNavigate = { target ->
+                            urlInput = target
+                            controller.loadInput(target)
+                        },
+                        onOpenLibrary = onOpenLibrary
+                    )
+                }
+            }
+        }
+
+        // 2. Signature Floating Sniffer Pill FAB (bottom-right thumb zone)
+        val fabBottomOffset by animateDpAsState(
+            targetValue = if (browserState.isBottomBarCollapsed) 20.dp else 122.dp,
+            label = "snifferFabBottom"
+        )
+        AnimatedVisibility(
+            visible = snifferState.items.isNotEmpty(),
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(end = 14.dp, bottom = fabBottomOffset)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .shadow(
+                        elevation = 16.dp,
+                        shape = RoundedCornerShape(999.dp),
+                        ambientColor = ObsidianColors.Blue,
+                        spotColor = ObsidianColors.Cyan
+                    )
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ObsidianColors.PrimaryGradient)
+                    .border(
+                        width = 1.5.dp,
+                        color = ObsidianColors.Cyan.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(999.dp)
+                    )
+                    .clickable(onClick = onOpenSnifferSheet)
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = "发现视频",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "发现视频",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(ObsidianColors.Canvas)
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "${snifferState.items.size}",
+                        color = ObsidianColors.Emerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+        }
+
+        // 2.5 Compact floating expand button when Bottom Dock is collapsed
+        AnimatedVisibility(
+            visible = browserState.isBottomBarCollapsed,
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(start = 14.dp, bottom = 20.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = ObsidianColors.ElevatedCard.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, ObsidianColors.BorderBright),
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clickable { controller.setBottomBarCollapsed(false) }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "展开地址栏",
+                        tint = ObsidianColors.TextPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+
+        // 3. Frosted Bottom Omnibox Dock (auto-hides on downward scroll)
+        AnimatedVisibility(
+            visible = !browserState.isBottomBarCollapsed,
+            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .fillMaxWidth()
+        ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = ObsidianColors.ElevatedCard.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, ObsidianColors.BorderBright),
+            shadowElevation = 18.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // URL Pill Input
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(horizontal = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (browserState.currentUrl.startsWith("https://")) {
+                            Icons.Rounded.Lock
+                        } else {
+                            Icons.Rounded.Public
+                        },
+                        contentDescription = null,
+                        tint = if (browserState.currentUrl.startsWith("https://")) {
+                            ObsidianColors.Emerald
+                        } else {
+                            ObsidianColors.TextSecondary
+                        },
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (urlInput.isEmpty()) {
+                            Text(
+                                text = "输入视频网址或搜索关键词...",
+                                color = ObsidianColors.TextMuted,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = urlInput,
+                            onValueChange = { urlInput = it.replace("\n", "") },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = ObsidianColors.TextPrimary,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = SolidColor(ObsidianColors.Cyan),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(
+                                onGo = {
+                                    focusManager.clearFocus()
+                                    controller.loadInput(urlInput)
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onPreviewKeyEvent { keyEvent ->
+                                    if (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) {
+                                        if (keyEvent.type == KeyEventType.KeyUp) {
+                                            focusManager.clearFocus()
+                                            controller.loadInput(urlInput)
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                        )
+                    }
+                    IconButton(
+                        onClick = { controller.reloadOrStop() },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (browserState.isLoading) {
+                                Icons.Rounded.Close
+                            } else {
+                                Icons.Rounded.Refresh
+                            },
+                            contentDescription = "刷新",
+                            tint = ObsidianColors.TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // Bottom Navigation Action Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { controller.goBack() },
+                        enabled = browserState.canGoBack,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "后退",
+                            tint = if (browserState.canGoBack) {
+                                ObsidianColors.TextPrimary
+                            } else {
+                                ObsidianColors.TextMuted.copy(alpha = 0.4f)
+                            },
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { controller.goForward() },
+                        enabled = browserState.canGoForward,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = "前进",
+                            tint = if (browserState.canGoForward) {
+                                ObsidianColors.TextPrimary
+                            } else {
+                                ObsidianColors.TextMuted.copy(alpha = 0.4f)
+                            },
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    // Downloads Icon with Live Dot
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onOpenDownloads)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "下载队列",
+                            tint = if (activeDownloadCount > 0) {
+                                ObsidianColors.Cyan
+                            } else {
+                                ObsidianColors.TextSecondary
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        if (activeDownloadCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 5.dp, end = 5.dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(ObsidianColors.Cyan)
+                            )
+                        }
+                    }
+
+                    // Library Icon
+                    IconButton(
+                        onClick = onOpenLibrary,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VideoLibrary,
+                            contentDescription = "视频库",
+                            tint = ObsidianColors.TextSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    // Tab Counter / Menu
+                    Box {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.5.dp, ObsidianColors.TextSecondary, RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onOpenTabSwitcher)
+                            ) {
+                                Text(
+                                    text = "${browserState.tabCount}",
+                                    color = ObsidianColors.TextPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreHoriz,
+                                    contentDescription = "更多",
+                                    tint = ObsidianColors.TextSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                            modifier = Modifier.background(ObsidianColors.SheetSurface)
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (browserState.useChromeUa) "当前 UA：Chrome (点击切 Gecko)" else "当前 UA：Gecko (点击切 Chrome)",
+                                        color = ObsidianColors.TextPrimary,
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    controller.toggleChromeUa()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text("查看已嗅探 (${snifferState.items.size})", color = ObsidianColors.Cyan, fontSize = 13.sp)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenSnifferSheet()
+                                }
+                            )
+                            if (browserState.hasLoadedPage) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text("收起底部地址栏", color = ObsidianColors.TextSecondary, fontSize = 13.sp)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        controller.setBottomBarCollapsed(true)
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text("返回起始页", color = ObsidianColors.TextSecondary, fontSize = 13.sp)
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Home, null, tint = ObsidianColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    controller.goHome()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun StartPageOverlay(
+    useChromeUa: Boolean,
+    onToggleUa: () -> Unit,
+    onNavigate: (String) -> Unit,
+    onOpenLibrary: () -> Unit
+) {
+    val quickSamples = listOf(
+        "Bilibili 移动版 (防盗链 MP4)" to "https://m.bilibili.com",
+        "TED Talks 演讲 (音视频分轨 HLS)" to "https://www.ted.com/talks/sir_ken_robinson_do_schools_kill_creativity",
+        "HLS.js 官方播放器 (多清晰度 M3U8)" to "https://hlsjs.video-dev.org/demo/"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianColors.Canvas)
+            .padding(horizontal = 20.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "noDownload",
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = ObsidianColors.TextPrimary
+                )
+                Text(
+                    text = "GeckoView 内核 · MP4 & M3U8 实时嗅探",
+                    fontSize = 12.sp,
+                    color = ObsidianColors.TextSecondary
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = ObsidianColors.InteractiveSurface,
+                border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+                modifier = Modifier.clickable(onClick = onToggleUa)
+            ) {
+                Text(
+                    text = if (useChromeUa) "Chrome UA" else "Gecko UA",
+                    color = ObsidianColors.Cyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        // Capability Highlights Card
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = ObsidianColors.ElevatedCard,
+            border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "浏览即可自动捕获视频流",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ObsidianColors.TextPrimary
+                )
+                Text(
+                    text = "内置 WebExtension 自动记录 Cookie/Referer 并被动截获 M3U8 正文；支持 Master 多清晰度选择、AES-128 解密、TS 伪装头剥离与无损转 MP4 入相册。",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = ObsidianColors.TextSecondary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InfoBadge("M3U8 / fMP4", ObsidianColors.Cyan)
+                    InfoBadge("MP4 多线程", ObsidianColors.Emerald)
+                    InfoBadge("AES-128", ObsidianColors.Amber)
+                }
+            }
+        }
+
+        // Quick Launch / Verification Samples
+        Text(
+            text = "快速访问与联调测试",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = ObsidianColors.TextSecondary
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            quickSamples.forEach { (label, url) ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = ObsidianColors.ElevatedCard,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onNavigate(url) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ObsidianColors.TextPrimary
+                            )
+                            Text(
+                                text = url,
+                                fontSize = 11.sp,
+                                color = ObsidianColors.TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = null,
+                            tint = ObsidianColors.Cyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = ObsidianColors.InteractiveSurface,
+            border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 132.dp)
+                .clickable(onClick = onOpenLibrary)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("查看已下载的离线视频库", color = ObsidianColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text("Movies/noDownload/", color = ObsidianColors.Emerald, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun InfoBadge(text: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(color.copy(alpha = 0.16f))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = text,
+            color = color,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
