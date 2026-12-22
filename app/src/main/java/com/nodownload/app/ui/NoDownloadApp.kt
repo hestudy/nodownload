@@ -51,6 +51,8 @@ import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.sniffer.MediaRepository
 import com.nodownload.app.ui.theme.ObsidianColors
+import com.nodownload.app.update.AppUpdateManager
+import com.nodownload.app.update.UpdateUiState
 import com.nodownload.app.vault.VaultMode
 import com.nodownload.app.vault.VaultRepository
 import kotlinx.coroutines.launch
@@ -79,6 +81,7 @@ fun NoDownloadApp(
     thumbnailCache: VideoThumbnailCache,
     previewEngine: VideoFramePreviewEngine,
     vaultRepository: VaultRepository,
+    appUpdateManager: AppUpdateManager,
     onSecureScreenChanged: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
@@ -94,6 +97,9 @@ fun NoDownloadApp(
     val recommendation by settingsStore.recommendation.collectAsState()
     val vaultMode by vaultRepository.mode.collectAsState()
     val vaultVideos by vaultRepository.videos.collectAsState()
+    val updateState by appUpdateManager.state.collectAsState()
+    val availableRelease by appUpdateManager.availableRelease.collectAsState()
+    val showUpdateDialog by appUpdateManager.dialogVisible.collectAsState()
 
     var destination by remember { mutableStateOf(AppDestination.BROWSER) }
     var showSnifferSheet by remember { mutableStateOf(false) }
@@ -187,6 +193,18 @@ fun NoDownloadApp(
                         browserState = browserState,
                         snifferState = snifferState,
                         activeDownloadCount = activeDownloadCount,
+                        currentVersion = appUpdateManager.currentVersionName,
+                        updateVersionBadge = availableRelease?.versionName,
+                        updateDownloadPercent = (updateState as? UpdateUiState.Downloading)?.let {
+                            (it.progressFraction * 100f).toInt()
+                        },
+                        onCheckUpdate = {
+                            if (availableRelease != null || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.ReadyToInstall) {
+                                appUpdateManager.openDialog()
+                            } else {
+                                appUpdateManager.checkForUpdates(silent = false)
+                            }
+                        },
                         onOpenSnifferSheet = { showSnifferSheet = true },
                         onOpenTabSwitcher = { showTabSwitcher = true },
                         onOpenDownloads = { destination = AppDestination.DOWNLOADS },
@@ -339,6 +357,15 @@ fun NoDownloadApp(
             vaultRepository = vaultRepository,
             onUnlocked = { showVaultUnlockDialog = false },
             onDismiss = { showVaultUnlockDialog = false }
+        )
+    }
+
+    if (showUpdateDialog) {
+        UpdateDialog(
+            state = updateState,
+            currentVersion = appUpdateManager.currentVersionName,
+            updateManager = appUpdateManager,
+            onDismiss = { appUpdateManager.dismissDialog() }
         )
     }
 

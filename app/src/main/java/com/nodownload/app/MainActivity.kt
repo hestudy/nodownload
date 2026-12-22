@@ -37,6 +37,16 @@ class MainActivity : FragmentActivity() {
         intent?.getStringExtra("open_url")?.takeIf { it.isNotBlank() }?.let { url ->
             browserController.loadInput(url)
         }
+        val testUpdateApiUrl = if (BuildConfig.DEBUG) {
+            intent?.getStringExtra("test_update_api_url")?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        if (testUpdateApiUrl != null) {
+            app.appUpdateManager.checkForUpdates(silent = false, overrideApiUrl = testUpdateApiUrl)
+        } else {
+            app.appUpdateManager.checkOnStartupIfDue()
+        }
 
         setContent {
             NoDownloadTheme {
@@ -48,6 +58,7 @@ class MainActivity : FragmentActivity() {
                     thumbnailCache = app.thumbnailCache,
                     previewEngine = app.previewEngine,
                     vaultRepository = app.vaultRepository,
+                    appUpdateManager = app.appUpdateManager,
                     onSecureScreenChanged = { secure ->
                         if (secure) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)

@@ -7,6 +7,7 @@ import com.nodownload.app.download.MediaStoreExporter
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.sniffer.MediaRepository
+import com.nodownload.app.update.AppUpdateManager
 import com.nodownload.app.vault.VaultRepository
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -34,6 +35,9 @@ class NoDownloadApplication : Application() {
     lateinit var downloadManager: DownloadManager
         private set
 
+    lateinit var appUpdateManager: AppUpdateManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         okHttpClient = OkHttpClient.Builder()
@@ -55,6 +59,10 @@ class NoDownloadApplication : Application() {
             settingsStore = settingsStore,
             thumbnailCache = thumbnailCache,
             vaultRepository = vaultRepository
+        )
+        appUpdateManager = AppUpdateManager(
+            context = this,
+            okHttpClient = okHttpClient
         )
     }
 }

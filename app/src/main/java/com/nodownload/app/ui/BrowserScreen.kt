@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -85,6 +86,10 @@ fun BrowserScreen(
     browserState: BrowserUiState,
     snifferState: SnifferUiState,
     activeDownloadCount: Int,
+    currentVersion: String,
+    updateVersionBadge: String?,
+    updateDownloadPercent: Int?,
+    onCheckUpdate: () -> Unit,
     onOpenSnifferSheet: () -> Unit,
     onOpenTabSwitcher: () -> Unit,
     onOpenDownloads: () -> Unit,
@@ -149,8 +154,12 @@ fun BrowserScreen(
                     StartPageOverlay(
                         useChromeUa = browserState.useChromeUa,
                         isPrivateMode = browserState.isPrivateMode,
+                        currentVersion = currentVersion,
+                        updateVersionBadge = updateVersionBadge,
+                        updateDownloadPercent = updateDownloadPercent,
                         onToggleUa = { controller.toggleChromeUa() },
                         onTogglePrivate = { controller.togglePrivateMode() },
+                        onCheckUpdate = onCheckUpdate,
                         onNavigate = { target ->
                             urlInput = target
                             controller.loadInput(target)
@@ -466,16 +475,28 @@ fun BrowserScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
-                            IconButton(
-                                onClick = { menuExpanded = true },
-                                modifier = Modifier.size(30.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.MoreHoriz,
-                                    contentDescription = "更多",
-                                    tint = ObsidianColors.TextSecondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            Box(contentAlignment = Alignment.Center) {
+                                IconButton(
+                                    onClick = { menuExpanded = true },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreHoriz,
+                                        contentDescription = "更多",
+                                        tint = ObsidianColors.TextSecondary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                if (updateVersionBadge != null || updateDownloadPercent != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(top = 4.dp, end = 4.dp)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(ObsidianColors.Emerald)
+                                    )
+                                }
                             }
                         }
 
@@ -484,6 +505,40 @@ fun BrowserScreen(
                             onDismissRequest = { menuExpanded = false },
                             modifier = Modifier.background(ObsidianColors.SheetSurface)
                         ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = when {
+                                            updateDownloadPercent != null -> "正在下载更新 ($updateDownloadPercent%)"
+                                            updateVersionBadge != null -> "发现新版本 v$updateVersionBadge · 立即更新"
+                                            else -> "检查更新 (v$currentVersion)"
+                                        },
+                                        color = if (updateVersionBadge != null || updateDownloadPercent != null) {
+                                            ObsidianColors.Emerald
+                                        } else {
+                                            ObsidianColors.TextPrimary
+                                        },
+                                        fontSize = 13.sp,
+                                        fontWeight = if (updateVersionBadge != null) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.SystemUpdate,
+                                        null,
+                                        tint = if (updateVersionBadge != null || updateDownloadPercent != null) {
+                                            ObsidianColors.Emerald
+                                        } else {
+                                            ObsidianColors.Cyan
+                                        },
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCheckUpdate()
+                                }
+                            )
                             DropdownMenuItem(
                                 text = {
                                     Text(
@@ -555,8 +610,12 @@ fun BrowserScreen(
 private fun StartPageOverlay(
     useChromeUa: Boolean,
     isPrivateMode: Boolean,
+    currentVersion: String,
+    updateVersionBadge: String?,
+    updateDownloadPercent: Int?,
     onToggleUa: () -> Unit,
     onTogglePrivate: () -> Unit,
+    onCheckUpdate: () -> Unit,
     onNavigate: (String) -> Unit,
     onOpenLibrary: () -> Unit
 ) {
@@ -579,12 +638,50 @@ private fun StartPageOverlay(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text(
-                    text = "noDownload",
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = ObsidianColors.TextPrimary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "noDownload",
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = ObsidianColors.TextPrimary
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (updateVersionBadge != null || updateDownloadPercent != null) {
+                            ObsidianColors.Emerald.copy(alpha = 0.18f)
+                        } else {
+                            ObsidianColors.InteractiveSurface
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (updateVersionBadge != null || updateDownloadPercent != null) {
+                                ObsidianColors.Emerald.copy(alpha = 0.55f)
+                            } else {
+                                ObsidianColors.BorderHairline
+                            }
+                        ),
+                        modifier = Modifier.clickable(onClick = onCheckUpdate)
+                    ) {
+                        Text(
+                            text = when {
+                                updateDownloadPercent != null -> "更新 $updateDownloadPercent%"
+                                updateVersionBadge != null -> "新版本 v$updateVersionBadge"
+                                else -> "v$currentVersion"
+                            },
+                            color = if (updateVersionBadge != null || updateDownloadPercent != null) {
+                                ObsidianColors.Emerald
+                            } else {
+                                ObsidianColors.TextSecondary
+                            },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "GeckoView 内核 · MP4 & M3U8 实时嗅探",
                     fontSize = 12.sp,
