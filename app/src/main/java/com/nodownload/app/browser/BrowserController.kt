@@ -45,7 +45,7 @@ data class BrowserUiState(
     val isLoading: Boolean = false,
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
-    val useChromeUa: Boolean = true,
+    val useChromeUa: Boolean = false,
     val tabCount: Int = 1,
     val hasLoadedPage: Boolean = false,
     val isBottomBarCollapsed: Boolean = false,
@@ -91,9 +91,16 @@ class BrowserController(
         createNewTab(switchTo = true)
     }
 
-    fun createNewTab(switchTo: Boolean = true, isPrivate: Boolean = false): GeckoSession {
+    fun createNewTab(
+        switchTo: Boolean = true,
+        isPrivate: Boolean = false,
+        openImmediately: Boolean = true
+    ): GeckoSession {
         val settings = GeckoSessionSettings.Builder()
             .usePrivateMode(isPrivate)
+            .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+            .useTrackingProtection(false)
+            .allowJavascript(true)
             .apply {
                 if (_uiState.value.useChromeUa) {
                     userAgentOverride(GeckoRuntimeHolder.CHROME_MOBILE_UA)
@@ -101,7 +108,9 @@ class BrowserController(
             }
             .build()
 
-        val session = GeckoSession(settings).apply { open(runtime) }
+        val session = GeckoSession(settings).apply {
+            if (openImmediately) open(runtime)
+        }
         val entry = TabEntry(session = session, isPrivate = isPrivate)
         attachDelegates(entry)
         tabs.add(entry)
@@ -205,7 +214,7 @@ class BrowserController(
         if (active.isLoading) {
             active.session.stop()
         } else if (active.url.isNotBlank()) {
-            active.session.loadUri(active.url)
+            active.session.reload()
         }
     }
 
@@ -303,6 +312,16 @@ class BrowserController(
                 if (tabs.getOrNull(activeIndex)?.id == entry.id) syncUiState()
             }
 
+            override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession> {
+                // GeckoView opens the returned session itself to preserve window.opener
+                val newSession = createNewTab(
+                    switchTo = true,
+                    isPrivate = entry.isPrivate,
+                    openImmediately = false
+                )
+                return GeckoResult.fromValue(newSession)
+            }
+
             override fun onLoadError(
                 session: GeckoSession,
                 uri: String?,
@@ -344,6 +363,24 @@ class BrowserController(
                     entry.title = title
                     syncUiState()
                 }
+            }
+        }
+
+        session.permissionDelegate = object : GeckoSession.PermissionDelegate {
+            override fun onContentPermissionRequest(
+                session: GeckoSession,
+                perm: GeckoSession.PermissionDelegate.ContentPermission
+            ): GeckoResult<Int> {
+                val decision = when (perm.permission) {
+                    GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS,
+                    GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE,
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE,
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE ->
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                    else ->
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+                }
+                return GeckoResult.fromValue(decision)
             }
         }
 

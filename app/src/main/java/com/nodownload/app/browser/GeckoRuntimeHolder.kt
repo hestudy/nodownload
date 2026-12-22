@@ -3,6 +3,7 @@ package com.nodownload.app.browser
 import android.content.Context
 import android.util.Log
 import com.nodownload.app.sniffer.SnifferBridge
+import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 
@@ -24,10 +25,19 @@ object GeckoRuntimeHolder {
             return existing
         }
         return synchronized(this) {
+            val contentBlocking = ContentBlocking.Settings.Builder()
+                .antiTracking(ContentBlocking.AntiTracking.NONE)
+                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.NONE)
+                .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_ALL)
+                .cookieBehaviorPrivateMode(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
+                .build()
+
             runtime ?: GeckoRuntime.create(
                 context.applicationContext,
                 GeckoRuntimeSettings.Builder()
                     .javaScriptEnabled(true)
+                    .webFontsEnabled(true)
+                    .contentBlocking(contentBlocking)
                     .consoleOutput(false)
                     .build()
             ).also { rt ->

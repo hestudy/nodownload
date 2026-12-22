@@ -68,17 +68,28 @@ function startsWithExtM3u(bytes) {
   );
 }
 
-function isDefinitelyNotPlaylist(ct, pathNoQuery) {
+function isDefinitelyNotPlaylist(ct, pathNoQuery, urlLower) {
   if (
     ct.includes("text/html") ||
     ct.includes("text/css") ||
     ct.includes("javascript") ||
     ct.includes("application/json") ||
+    ct.includes("text/event-stream") ||
+    ct.includes("multipart/") ||
+    ct.includes("application/x-www-form-urlencoded") ||
     ct.includes("image/") ||
     ct.includes("font/") ||
     ct.includes("video/") ||
     ct.includes("audio/") ||
     ct.includes("application/wasm")
+  ) {
+    return true;
+  }
+  if (
+    urlLower.includes("/cdn-cgi/") ||
+    urlLower.includes("challenges.cloudflare.com") ||
+    urlLower.includes("hcaptcha.com") ||
+    urlLower.includes("recaptcha")
   ) {
     return true;
   }
@@ -156,12 +167,14 @@ browser.webRequest.onHeadersReceived.addListener(
       pathNoQuery.endsWith(".m3u8") ||
       ((ct.includes("text/plain") || ct.includes("application/octet-stream")) && urlLower.includes("m3u8"));
 
-    // Case B2: Obfuscated / extensionless XHR or fetch playlist candidate (<= 2MB, non-asset MIME)
+    // Case B2: Obfuscated / extensionless GET XHR or fetch playlist candidate (<= 2MB, non-asset MIME)
+    const isGetMethod = !details.method || details.method.toUpperCase() === "GET";
     const obfuscatedCandidate =
       !explicitM3u8 &&
+      isGetMethod &&
       (details.type === "xmlhttprequest" || details.type === "other" || details.type === "media") &&
       (totalSize === null || totalSize <= MAX_M3U8_BYTES) &&
-      !isDefinitelyNotPlaylist(ct, pathNoQuery);
+      !isDefinitelyNotPlaylist(ct, pathNoQuery, urlLower);
 
     if (!explicitM3u8 && !obfuscatedCandidate) {
       return;
