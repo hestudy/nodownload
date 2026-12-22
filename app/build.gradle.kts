@@ -15,8 +15,8 @@ val hasReleaseSigning =
         releaseKeyAlias != null &&
         releaseKeyPassword != null
 
-val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.3.0"
-val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 7
+val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.4.0"
+val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 8
 
 android {
     namespace = "com.nodownload.app"
@@ -113,8 +113,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // In-app offline playback (Media3 ExoPlayer)
+    // In-app offline playback & online stream preview (Media3 ExoPlayer + HLS + OkHttp)
     implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
 
     // Biometric authentication (Fingerprint / Face unlock for Private Vault)

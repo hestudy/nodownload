@@ -39,21 +39,59 @@ class M3u8Downloader(
     suspend fun resolveMediaPlaylist(
         url: String,
         rawM3u8Text: String?,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        cacheFile: File? = null
     ): M3u8Playlist.Media = withContext(Dispatchers.IO) {
-        val text = rawM3u8Text?.takeIf { it.trimStart().startsWith("#EXTM3U") }
-            ?: fetchText(url, headers)
-        when (val parsed = M3u8Parser.parse(url, text)) {
-            is M3u8Playlist.Media -> parsed
+        val cachedEntry = cacheFile?.takeIf { it.exists() && it.length() > 0L }
+            ?.runCatching { readText(Charsets.UTF_8) }
+            ?.getOrNull()
+            ?.let { raw ->
+                if (raw.startsWith(CACHE_BASE_PREFIX)) {
+                    val nl = raw.indexOf('\n')
+                    if (nl > CACHE_BASE_PREFIX.length) {
+                        val savedBase = raw.substring(CACHE_BASE_PREFIX.length, nl).trim()
+                        val body = raw.substring(nl + 1)
+                        if (body.trimStart().startsWith("#EXTM3U")) savedBase to body else null
+                    } else null
+                } else if (raw.trimStart().startsWith("#EXTM3U")) {
+                    url to raw
+                } else null
+            }
+
+        val (sourceUrl, text) = when {
+            !rawM3u8Text.isNullOrBlank() && rawM3u8Text.trimStart().startsWith("#EXTM3U") ->
+                url to rawM3u8Text
+            cachedEntry != null -> cachedEntry
+            else -> url to fetchText(url, headers)
+        }
+
+        val resolvedPair: Pair<String, String> = when (val parsed = M3u8Parser.parse(sourceUrl, text)) {
+            is M3u8Playlist.Media -> sourceUrl to text
             is M3u8Playlist.Master -> {
                 val best = parsed.variants.firstOrNull()
                     ?: error("M3U8 Master Playlist 不包含可用清晰度流")
                 val childText = fetchText(best.url, headers)
-                val child = M3u8Parser.parse(best.url, childText)
-                check(child is M3u8Playlist.Media) { "嵌套 M3U8 未能解析出媒体分片" }
-                child
+                best.url to childText
             }
         }
+
+        val (effectiveBaseUrl, mediaText) = resolvedPair
+        val media = M3u8Parser.parse(effectiveBaseUrl, mediaText)
+        check(media is M3u8Playlist.Media) { "嵌套 M3U8 未能解析出媒体分片" }
+
+        // Cache resolved playlist + its true base URL so retries / restarts resume cleanly even on single-use token URLs
+        if (cacheFile != null && !cacheFile.exists()) {
+            runCatching {
+                cacheFile.parentFile?.mkdirs()
+                val payload = "$CACHE_BASE_PREFIX$effectiveBaseUrl\n$mediaText"
+                atomicWrite(cacheFile, payload.toByteArray(Charsets.UTF_8))
+            }
+        }
+        media
+    }
+
+    companion object {
+        private const val CACHE_BASE_PREFIX = "#NODOWNLOAD-BASE-URL:"
     }
 
     suspend fun download(
@@ -153,9 +191,10 @@ class M3u8Downloader(
     private suspend fun fetchBytesWithRetry(
         url: String,
         headers: Map<String, String>,
-        maxRetries: Int = 3
+        maxRetries: Int = 5
     ): ByteArray {
         var lastErr: Throwable? = null
+        val backoffsMs = longArrayOf(500L, 1200L, 2500L, 4500L)
         repeat(maxRetries) { attempt ->
             try {
                 return fetchBytes(url, headers)
@@ -164,7 +203,7 @@ class M3u8Downloader(
             } catch (t: Throwable) {
                 lastErr = t
                 if (attempt < maxRetries - 1) {
-                    delay(400L * (attempt + 1))
+                    delay(backoffsMs.getOrElse(attempt) { 4500L })
                 }
             }
         }

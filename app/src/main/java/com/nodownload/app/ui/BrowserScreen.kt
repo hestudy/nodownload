@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.nodownload.app.browser.BrowserController
 import com.nodownload.app.browser.BrowserUiState
+import com.nodownload.app.browser.VisitedPage
 import com.nodownload.app.sniffer.SnifferUiState
 import com.nodownload.app.ui.theme.ObsidianColors
 import org.mozilla.geckoview.GeckoView
@@ -89,7 +90,9 @@ import org.mozilla.geckoview.GeckoView
 fun BrowserScreen(
     controller: BrowserController,
     browserState: BrowserUiState,
+    history: List<VisitedPage>,
     snifferState: SnifferUiState,
+    isForeground: Boolean,
     activeDownloadCount: Int,
     currentVersion: String,
     updateVersionBadge: String?,
@@ -163,16 +166,23 @@ fun BrowserScreen(
                 AndroidView(
                     factory = { ctx ->
                         GeckoView(ctx).apply {
+                            coverUntilFirstPaint(0xFF0B0E14.toInt())
                             setSession(controller.activeSession)
                         }
                     },
                     update = { view ->
-                        view.visibility = if (browserState.hasLoadedPage) {
-                            android.view.View.VISIBLE
-                        } else {
-                            android.view.View.GONE
+                        val wasGone = view.visibility == android.view.View.GONE
+                        val targetVis = when {
+                            !browserState.hasLoadedPage -> android.view.View.GONE
+                            !isForeground -> android.view.View.INVISIBLE
+                            else -> android.view.View.VISIBLE
                         }
+                        if (wasGone && targetVis == android.view.View.VISIBLE) {
+                            view.coverUntilFirstPaint(0xFF0B0E14.toInt())
+                        }
+                        view.visibility = targetVis
                         if (view.session != controller.activeSession) {
+                            view.coverUntilFirstPaint(0xFF0B0E14.toInt())
                             view.releaseSession()
                             view.setSession(controller.activeSession)
                         }
@@ -187,6 +197,9 @@ fun BrowserScreen(
                         currentVersion = currentVersion,
                         updateVersionBadge = updateVersionBadge,
                         updateDownloadPercent = updateDownloadPercent,
+                        history = history,
+                        onClearHistory = { controller.clearHistory() },
+                        onRemoveHistoryItem = { controller.removeHistoryItem(it) },
                         onToggleUa = { controller.toggleChromeUa() },
                         onTogglePrivate = { controller.togglePrivateMode() },
                         onCheckUpdate = onCheckUpdate,
@@ -196,6 +209,64 @@ fun BrowserScreen(
                         },
                         onOpenLibrary = onOpenLibrary
                     )
+                }
+            }
+
+            // 2.5 History Autocomplete Suggestions while typing URL
+            val suggestions = remember(urlInput, isUrlFocused, history) {
+                if (isUrlFocused && urlInput.isNotBlank()) controller.suggestHistory(urlInput, limit = 4) else emptyList()
+            }
+            if (showBottomDock && suggestions.isNotEmpty()) {
+                Surface(
+                    color = ObsidianColors.SheetSurface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(ObsidianColors.BorderBright)
+                        )
+                        suggestions.forEach { item ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        focusManager.clearFocus()
+                                        urlInput = item.url
+                                        controller.loadInput(item.url)
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 9.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.displayTitle,
+                                        color = ObsidianColors.TextPrimary,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = item.url,
+                                        color = ObsidianColors.TextMuted,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                    contentDescription = null,
+                                    tint = ObsidianColors.Cyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -686,6 +757,9 @@ private fun StartPageOverlay(
     currentVersion: String,
     updateVersionBadge: String?,
     updateDownloadPercent: Int?,
+    history: List<VisitedPage>,
+    onClearHistory: () -> Unit,
+    onRemoveHistoryItem: (String) -> Unit,
     onToggleUa: () -> Unit,
     onTogglePrivate: () -> Unit,
     onCheckUpdate: () -> Unit,
@@ -838,6 +912,78 @@ private fun StartPageOverlay(
                     InfoBadge("M3U8 / fMP4", ObsidianColors.Cyan)
                     InfoBadge("MP4 多线程", ObsidianColors.Emerald)
                     InfoBadge("AES-128", ObsidianColors.Amber)
+                }
+            }
+        }
+
+        // Recent Visited History (non-private pages persisted locally)
+        if (history.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "最近访问 (${history.size})",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ObsidianColors.TextSecondary
+                )
+                Text(
+                    text = "清空记录",
+                    fontSize = 11.sp,
+                    color = ObsidianColors.TextMuted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClearHistory)
+                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                history.take(6).forEach { page ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianColors.ElevatedCard,
+                        border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onNavigate(page.url) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = page.displayTitle,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ObsidianColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = page.url,
+                                    fontSize = 11.sp,
+                                    color = ObsidianColors.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { onRemoveHistoryItem(page.url) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "删除记录",
+                                    tint = ObsidianColors.TextMuted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

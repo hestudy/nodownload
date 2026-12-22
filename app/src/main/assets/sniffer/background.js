@@ -2,6 +2,13 @@ const NATIVE_APP = "sniffer";
 const MIN_MP4_BYTES = 500 * 1024;
 const MAX_M3U8_BYTES = 2 * 1024 * 1024;
 
+// Exclude stylesheet / script / font / image / beacon / websocket so CSS & assets
+// never block on WebExtension IPC round-trips (eliminates FOUC / unstyled flashes).
+const SNIFF_REQUEST_FILTER = {
+  urls: ["<all_urls>"],
+  types: ["media", "xmlhttprequest", "other", "object", "sub_frame", "main_frame"]
+};
+
 // requestId -> { headers, pageUrl }
 const pendingRequests = new Map();
 
@@ -125,7 +132,7 @@ browser.webRequest.onSendHeaders.addListener(
       pageUrl: details.documentUrl || details.originUrl || ""
     });
   },
-  { urls: ["<all_urls>"] },
+  SNIFF_REQUEST_FILTER,
   ["requestHeaders"]
 );
 
@@ -248,12 +255,12 @@ browser.webRequest.onHeadersReceived.addListener(
       chunks.length = 0;
     };
   },
-  { urls: ["<all_urls>"] },
+  SNIFF_REQUEST_FILTER,
   ["blocking", "responseHeaders"]
 );
 
 const cleanup = (details) => {
   pendingRequests.delete(details.requestId);
 };
-browser.webRequest.onCompleted.addListener(cleanup, { urls: ["<all_urls>"] });
-browser.webRequest.onErrorOccurred.addListener(cleanup, { urls: ["<all_urls>"] });
+browser.webRequest.onCompleted.addListener(cleanup, SNIFF_REQUEST_FILTER);
+browser.webRequest.onErrorOccurred.addListener(cleanup, SNIFF_REQUEST_FILTER);

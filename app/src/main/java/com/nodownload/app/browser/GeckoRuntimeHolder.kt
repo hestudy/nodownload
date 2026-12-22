@@ -37,6 +37,7 @@ object GeckoRuntimeHolder {
                 GeckoRuntimeSettings.Builder()
                     .javaScriptEnabled(true)
                     .webFontsEnabled(true)
+                    .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM)
                     .contentBlocking(contentBlocking)
                     .consoleOutput(false)
                     .build()

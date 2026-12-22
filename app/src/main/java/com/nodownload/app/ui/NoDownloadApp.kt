@@ -59,6 +59,7 @@ import com.nodownload.app.update.UpdateUiState
 import com.nodownload.app.vault.VaultMode
 import com.nodownload.app.vault.VaultRepository
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 import java.io.File
 
 enum class AppDestination {
@@ -85,6 +86,7 @@ fun NoDownloadApp(
     previewEngine: VideoFramePreviewEngine,
     vaultRepository: VaultRepository,
     appUpdateManager: AppUpdateManager,
+    okHttpClient: OkHttpClient,
     onSecureScreenChanged: (Boolean) -> Unit,
     onKeepScreenOnChanged: (Boolean) -> Unit,
     onImmersiveLandscapeChanged: (Boolean) -> Unit
@@ -94,6 +96,7 @@ fun NoDownloadApp(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val browserState by browserController.uiState.collectAsState()
+    val browserHistory by browserController.history.collectAsState()
     val pendingPrompt by browserController.pendingPrompt.collectAsState()
     val pendingContextMenu by browserController.pendingContextMenu.collectAsState()
     val browserNotice by browserController.noticeEvent.collectAsState()
@@ -114,6 +117,7 @@ fun NoDownloadApp(
     var showTabSwitcher by remember { mutableStateOf(false) }
     var showConcurrencySheet by remember { mutableStateOf(false) }
     var showVaultUnlockDialog by remember { mutableStateOf(false) }
+    var streamPreviewRequest by remember { mutableStateOf<StreamPreviewRequest?>(null) }
     var playingMedia by remember { mutableStateOf<PlayingMedia?>(null) }
     var playerLandscape by remember { mutableStateOf(false) }
     var lastPlayed by remember { mutableStateOf<LibraryVideo?>(null) }
@@ -226,35 +230,39 @@ fun NoDownloadApp(
                 }
             )
         } else {
-            when (destination) {
-                AppDestination.BROWSER -> {
-                    BrowserScreen(
-                        controller = browserController,
-                        browserState = browserState,
-                        snifferState = snifferState,
-                        activeDownloadCount = activeDownloadCount,
-                        currentVersion = appUpdateManager.currentVersionName,
-                        updateVersionBadge = availableRelease?.versionName,
-                        updateDownloadPercent = (updateState as? UpdateUiState.Downloading)?.let {
-                            (it.progressFraction * 100f).toInt()
-                        },
-                        onCheckUpdate = {
-                            if (availableRelease != null || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.ReadyToInstall) {
-                                appUpdateManager.openDialog()
-                            } else {
-                                appUpdateManager.checkForUpdates(silent = false)
-                            }
-                        },
-                        onCopyCurrentUrl = { url -> copyTextToClipboard("url", url) },
-                        onOpenSnifferSheet = { showSnifferSheet = true },
-                        onOpenTabSwitcher = { showTabSwitcher = true },
-                        onOpenDownloads = { destination = AppDestination.DOWNLOADS },
-                        onOpenLibrary = {
-                            downloadManager.refreshLibrary()
-                            destination = AppDestination.LIBRARY
-                        }
-                    )
+            // Keep BrowserScreen mounted at all times so switching Browser <-> Downloads <-> Library
+            // never destroys/recreates GeckoView or drops page paint state.
+            BrowserScreen(
+                controller = browserController,
+                browserState = browserState,
+                history = browserHistory,
+                snifferState = snifferState,
+                isForeground = destination == AppDestination.BROWSER,
+                activeDownloadCount = activeDownloadCount,
+                currentVersion = appUpdateManager.currentVersionName,
+                updateVersionBadge = availableRelease?.versionName,
+                updateDownloadPercent = (updateState as? UpdateUiState.Downloading)?.let {
+                    (it.progressFraction * 100f).toInt()
+                },
+                onCheckUpdate = {
+                    if (availableRelease != null || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.ReadyToInstall) {
+                        appUpdateManager.openDialog()
+                    } else {
+                        appUpdateManager.checkForUpdates(silent = false)
+                    }
+                },
+                onCopyCurrentUrl = { url -> copyTextToClipboard("url", url) },
+                onOpenSnifferSheet = { showSnifferSheet = true },
+                onOpenTabSwitcher = { showTabSwitcher = true },
+                onOpenDownloads = { destination = AppDestination.DOWNLOADS },
+                onOpenLibrary = {
+                    downloadManager.refreshLibrary()
+                    destination = AppDestination.LIBRARY
                 }
+            )
+
+            when (destination) {
+                AppDestination.BROWSER -> Unit
                 AppDestination.DOWNLOADS -> {
                     DownloadsScreen(
                         tasks = tasks,
@@ -354,6 +362,13 @@ fun NoDownloadApp(
                 mediaRepository.clearForNewPage(browserState.activeTabId)
                 Toast.makeText(context, "已清空当前标签页嗅探记录", Toast.LENGTH_SHORT).show()
             },
+            onPreview = { media, variant, isPrivate ->
+                streamPreviewRequest = StreamPreviewRequest(
+                    media = media,
+                    variant = variant,
+                    isPrivateDownload = isPrivate
+                )
+            },
             onStartDownload = { media, variant, isPrivate ->
                 val enqueueResult = downloadManager.enqueue(
                     media = media,
@@ -370,6 +385,31 @@ fun NoDownloadApp(
                 }
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
+        )
+    }
+
+    streamPreviewRequest?.let { req ->
+        StreamPreviewDialog(
+            request = req,
+            okHttpClient = okHttpClient,
+            onConfirmDownload = {
+                val enqueueResult = downloadManager.enqueue(
+                    media = req.media,
+                    overrideUrl = req.variant?.url,
+                    audioUrl = req.variant?.audioUrl,
+                    qualityLabel = req.variant?.displayQuality,
+                    isPrivate = req.isPrivateDownload
+                )
+                val msg = when {
+                    enqueueResult.alreadyActive -> "该视频已在下载队列中"
+                    enqueueResult.errorMessage != null -> enqueueResult.errorMessage
+                    req.isPrivateDownload -> "已开启私密加密下载（不入相册）"
+                    else -> "已开始下载：${req.media.displayTitle}"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                showSnifferSheet = false
+            },
+            onDismiss = { streamPreviewRequest = null }
         )
     }
 

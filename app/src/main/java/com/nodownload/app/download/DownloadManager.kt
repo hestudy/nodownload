@@ -284,7 +284,8 @@ class DownloadManager(
         val rawVideoPlaylist = m3u8Downloader.resolveMediaPlaylist(
             url = task.url,
             rawM3u8Text = task.rawM3u8Text,
-            headers = task.headers
+            headers = task.headers,
+            cacheFile = File(videoDir, "playlist.m3u8")
         )
         val filtered = M3u8AdFilter.filterDiscontinuityAds(rawVideoPlaylist)
         val videoPlaylist = filtered.playlist
@@ -332,7 +333,8 @@ class DownloadManager(
             val audioPlaylist = m3u8Downloader.resolveMediaPlaylist(
                 url = task.audioUrl!!,
                 rawM3u8Text = null,
-                headers = task.headers
+                headers = task.headers,
+                cacheFile = File(audioDir, "playlist.m3u8")
             )
             m3u8Downloader.download(
                 playlist = audioPlaylist,

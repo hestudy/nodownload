@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -129,6 +130,7 @@ fun TabSwitcherSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 160.dp, max = 420.dp)
+                    .nestedScroll(ConsumeVerticalSheetDragConnection)
             ) {
                 items(tabs, key = { it.id }) { tab ->
                     TabPreviewCard(

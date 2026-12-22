@@ -5,12 +5,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicLong
 
@@ -77,13 +79,22 @@ class Mp4Downloader(
     ) {
         val partFile = File(workDir, "video.mp4.part")
         val metaFile = File(workDir, "chunks.json")
-        val effectiveChunks = chunkCount.coerceAtLeast(1)
 
-        if (!partFile.exists() || partFile.length() != totalBytes) {
+        val partMatchesSize = partFile.exists() && partFile.length() == totalBytes
+        if (!partMatchesSize) {
             RandomAccessFile(partFile, "rw").use { it.setLength(totalBytes) }
             metaFile.delete()
         }
 
+        // Preserve previously saved chunk layout so changing concurrency settings never wipes resume progress
+        val savedOffsets: LongArray? = if (partMatchesSize && metaFile.exists()) {
+            runCatching {
+                val arr = JSONArray(metaFile.readText())
+                if (arr.length() > 0) LongArray(arr.length()) { i -> arr.getLong(i) } else null
+            }.getOrNull()
+        } else null
+
+        val effectiveChunks = (savedOffsets?.size ?: chunkCount).coerceAtLeast(1)
         val chunkSize = totalBytes / effectiveChunks
         val ranges = (0 until effectiveChunks).map { idx ->
             val start = idx * chunkSize
@@ -91,18 +102,12 @@ class Mp4Downloader(
             start to end
         }
 
-        val chunkOffsets = LongArray(effectiveChunks) { idx -> ranges[idx].first }
-        if (metaFile.exists()) {
-            runCatching {
-                val arr = JSONArray(metaFile.readText())
-                if (arr.length() == effectiveChunks) {
-                    for (i in 0 until effectiveChunks) {
-                        val saved = arr.getLong(i)
-                        if (saved in ranges[i].first..(ranges[i].second + 1)) {
-                            chunkOffsets[i] = saved
-                        }
-                    }
-                }
+        val chunkOffsets = LongArray(effectiveChunks) { idx ->
+            val saved = savedOffsets?.getOrNull(idx)
+            if (saved != null && saved in ranges[idx].first..(ranges[idx].second + 1)) {
+                saved
+            } else {
+                ranges[idx].first
             }
         }
 
@@ -115,57 +120,83 @@ class Mp4Downloader(
 
         fun persistMeta() {
             synchronized(metaLock) {
-                val arr = JSONArray()
-                chunkOffsets.forEach { arr.put(it) }
-                metaFile.writeText(arr.toString())
+                runCatching {
+                    val arr = JSONArray()
+                    chunkOffsets.forEach { arr.put(it) }
+                    val tmp = File(workDir, "chunks.json.tmp")
+                    tmp.writeText(arr.toString())
+                    if (!tmp.renameTo(metaFile)) {
+                        metaFile.writeText(arr.toString())
+                        tmp.delete()
+                    }
+                }
             }
         }
 
+        var completedAll = false
         try {
             coroutineScope {
                 ranges.mapIndexed { idx, (_, end) ->
                     async {
                         var cursor = chunkOffsets[idx]
                         if (cursor > end) return@async
-                        val req = buildRequest(url, headers)
-                            .header("Range", "bytes=$cursor-$end")
-                            .build()
-                        client.newCall(req).execute().use { resp ->
-                            check(resp.isSuccessful) { "HTTP ${resp.code} Range $cursor-$end" }
-                            val stream = resp.body?.byteStream() ?: error("空 MP4 分片流")
-                            RandomAccessFile(partFile, "rw").use { raf ->
-                                raf.seek(cursor)
-                                val buf = ByteArray(32 * 1024)
-                                while (true) {
-                                    ensureActive()
-                                    val read = stream.read(buf)
-                                    if (read <= 0) break
-                                    raf.write(buf, 0, read)
-                                    cursor += read
-                                    chunkOffsets[idx] = cursor
-                                    val done = totalDownloaded.addAndGet(read.toLong())
-                                    val session = sessionBytes.addAndGet(read.toLong())
+                        var lastErr: Throwable? = null
+                        for (attempt in 0 until CHUNK_MAX_RETRIES) {
+                            try {
+                                ensureActive()
+                                val req = buildRequest(url, headers)
+                                    .header("Range", "bytes=$cursor-$end")
+                                    .build()
+                                client.newCall(req).execute().use { resp ->
+                                    check(resp.isSuccessful) { "HTTP ${resp.code} Range $cursor-$end" }
+                                    val stream = resp.body?.byteStream() ?: error("空 MP4 分片流")
+                                    RandomAccessFile(partFile, "rw").use { raf ->
+                                        raf.seek(cursor)
+                                        val buf = ByteArray(32 * 1024)
+                                        while (true) {
+                                            ensureActive()
+                                            val read = stream.read(buf)
+                                            if (read <= 0) break
+                                            raf.write(buf, 0, read)
+                                            cursor += read
+                                            chunkOffsets[idx] = cursor
+                                            val done = totalDownloaded.addAndGet(read.toLong())
+                                            val session = sessionBytes.addAndGet(read.toLong())
 
-                                    val now = System.currentTimeMillis()
-                                    val prev = lastReportMs.get()
-                                    if (now - prev >= 250L && lastReportMs.compareAndSet(prev, now)) {
-                                        persistMeta()
-                                        val elapsedSec = ((now - startMs).coerceAtLeast(250L)) / 1000.0
-                                        onProgress(
-                                            Mp4Progress(
-                                                downloadedBytes = done.coerceAtMost(totalBytes),
-                                                totalBytes = totalBytes,
-                                                speedBytesPerSec = (session / elapsedSec).toLong(),
-                                                threadCount = effectiveChunks
-                                            )
-                                        )
+                                            val now = System.currentTimeMillis()
+                                            val prev = lastReportMs.get()
+                                            if (now - prev >= 250L && lastReportMs.compareAndSet(prev, now)) {
+                                                persistMeta()
+                                                val elapsedSec = ((now - startMs).coerceAtLeast(250L)) / 1000.0
+                                                onProgress(
+                                                    Mp4Progress(
+                                                        downloadedBytes = done.coerceAtMost(totalBytes),
+                                                        totalBytes = totalBytes,
+                                                        speedBytesPerSec = (session / elapsedSec).toLong(),
+                                                        threadCount = effectiveChunks
+                                                    )
+                                                )
+                                            }
+                                        }
                                     }
+                                }
+                                lastErr = null
+                                break
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                lastErr = t
+                                persistMeta()
+                                if (attempt < CHUNK_MAX_RETRIES - 1) {
+                                    delay(500L * (1L shl attempt))
                                 }
                             }
                         }
+                        if (lastErr != null) throw lastErr
                     }
                 }.awaitAll()
             }
+            completedAll = true
             persistMeta()
             if (outputFile.exists()) outputFile.delete()
             if (!partFile.renameTo(outputFile)) {
@@ -181,9 +212,11 @@ class Mp4Downloader(
                     threadCount = effectiveChunks
                 )
             )
-        } catch (e: CancellationException) {
-            persistMeta()
-            throw e
+        } finally {
+            // Always flush chunk offsets on BOTH cancellation AND network failures
+            if (!completedAll) {
+                persistMeta()
+            }
         }
     }
 
@@ -195,53 +228,90 @@ class Mp4Downloader(
         onProgress: (Mp4Progress) -> Unit
     ) {
         val tmpFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
-        val req = buildRequest(url, headers).build()
-        val startMs = System.currentTimeMillis()
-        var lastReportMs = 0L
+        var lastErr: Throwable? = null
 
-        client.newCall(req).execute().use { resp ->
-            check(resp.isSuccessful) { "HTTP ${resp.code} ($url)" }
-            val total = resp.body?.contentLength()?.takeIf { it > 0L } ?: expectedTotal
-            val stream = resp.body?.byteStream() ?: error("空响应流")
-            var downloaded = 0L
+        for (attempt in 0 until CHUNK_MAX_RETRIES) {
+            try {
+                kotlin.coroutines.coroutineContext.ensureActive()
+                val existingBytes = if (tmpFile.exists()) tmpFile.length() else 0L
+                val reqBuilder = buildRequest(url, headers)
+                if (existingBytes > 0L) {
+                    reqBuilder.header("Range", "bytes=$existingBytes-")
+                }
+                val startMs = System.currentTimeMillis()
+                var lastReportMs = 0L
+                var sessionBytes = 0L
 
-            tmpFile.outputStream().use { out ->
-                val buf = ByteArray(32 * 1024)
-                while (true) {
-                    kotlin.coroutines.coroutineContext.ensureActive()
-                    val read = stream.read(buf)
-                    if (read <= 0) break
-                    out.write(buf, 0, read)
-                    downloaded += read
-                    val now = System.currentTimeMillis()
-                    if (now - lastReportMs >= 250L) {
-                        lastReportMs = now
-                        val elapsedSec = ((now - startMs).coerceAtLeast(250L)) / 1000.0
-                        onProgress(
-                            Mp4Progress(
-                                downloadedBytes = downloaded,
-                                totalBytes = total,
-                                speedBytesPerSec = (downloaded / elapsedSec).toLong(),
-                                threadCount = 1
-                            )
-                        )
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 416 && tmpFile.exists()) {
+                        tmpFile.delete()
+                        error("断点偏移超出范围，正在重新开始")
                     }
+                    check(resp.isSuccessful) { "HTTP ${resp.code} ($url)" }
+                    val appendMode = resp.code == 206 && existingBytes > 0L
+                    var downloaded = if (appendMode) existingBytes else 0L
+                    val bodyLen = resp.body?.contentLength() ?: -1L
+                    val total = when {
+                        appendMode && bodyLen > 0L -> existingBytes + bodyLen
+                        bodyLen > 0L -> bodyLen
+                        else -> expectedTotal
+                    }
+                    val stream = resp.body?.byteStream() ?: error("空响应流")
+
+                    FileOutputStream(tmpFile, appendMode).use { out ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            kotlin.coroutines.coroutineContext.ensureActive()
+                            val read = stream.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            downloaded += read
+                            sessionBytes += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 250L) {
+                                lastReportMs = now
+                                val elapsedSec = ((now - startMs).coerceAtLeast(250L)) / 1000.0
+                                onProgress(
+                                    Mp4Progress(
+                                        downloadedBytes = downloaded,
+                                        totalBytes = total,
+                                        speedBytesPerSec = (sessionBytes / elapsedSec).toLong(),
+                                        threadCount = 1
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    if (outputFile.exists()) outputFile.delete()
+                    if (!tmpFile.renameTo(outputFile)) {
+                        tmpFile.copyTo(outputFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    onProgress(
+                        Mp4Progress(
+                            downloadedBytes = downloaded,
+                            totalBytes = if (total > 0L) total else downloaded,
+                            speedBytesPerSec = 0L,
+                            threadCount = 1
+                        )
+                    )
+                }
+                lastErr = null
+                break
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastErr = t
+                if (attempt < CHUNK_MAX_RETRIES - 1) {
+                    delay(500L * (1L shl attempt))
                 }
             }
-            if (outputFile.exists()) outputFile.delete()
-            if (!tmpFile.renameTo(outputFile)) {
-                tmpFile.copyTo(outputFile, overwrite = true)
-                tmpFile.delete()
-            }
-            onProgress(
-                Mp4Progress(
-                    downloadedBytes = downloaded,
-                    totalBytes = if (total > 0L) total else downloaded,
-                    speedBytesPerSec = 0L,
-                    threadCount = 1
-                )
-            )
         }
+        if (lastErr != null) throw lastErr
+    }
+
+    companion object {
+        private const val CHUNK_MAX_RETRIES = 4
     }
 
     private fun buildRequest(url: String, headers: Map<String, String>): Request.Builder {

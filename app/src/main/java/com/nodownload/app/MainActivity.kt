@@ -63,6 +63,7 @@ class MainActivity : FragmentActivity() {
                     previewEngine = app.previewEngine,
                     vaultRepository = app.vaultRepository,
                     appUpdateManager = app.appUpdateManager,
+                    okHttpClient = app.okHttpClient,
                     onSecureScreenChanged = { secure ->
                         if (secure) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)

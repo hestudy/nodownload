@@ -20,11 +20,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -40,9 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodownload.app.download.Formatters
@@ -54,6 +61,21 @@ import com.nodownload.app.ui.theme.ObsidianColors
 
 private enum class SnifferFilter { ALL, M3U8, MP4 }
 
+/**
+ * Consumes leftover vertical scroll/fling inside the scrollable sheet list so
+ * scrolling up/down in the list never leaks into ModalBottomSheet swipe-to-dismiss.
+ */
+internal val ConsumeVerticalSheetDragConnection = object : NestedScrollConnection {
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource
+    ): Offset = available.copy(x = 0f)
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+        available.copy(x = 0f)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SnifferBottomSheet(
@@ -61,6 +83,7 @@ fun SnifferBottomSheet(
     defaultPrivateDownload: Boolean,
     onDismiss: () -> Unit,
     onClearAll: () -> Unit,
+    onPreview: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit,
     onStartDownload: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -147,6 +170,14 @@ fun SnifferBottomSheet(
                                 color = ObsidianColors.Danger
                             )
                         }
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭列表",
+                            tint = ObsidianColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             }
@@ -245,11 +276,15 @@ fun SnifferBottomSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(380.dp)
+                        .nestedScroll(ConsumeVerticalSheetDragConnection)
                 ) {
                     items(filteredItems, key = { it.id }) { item ->
                         if (item.variants.isNotEmpty()) {
                             MasterM3u8HeroCard(
                                 media = item,
+                                onPreview = { variant ->
+                                    onPreview(item, variant, isPrivateDownload)
+                                },
                                 onDownload = { variant ->
                                     onStartDownload(item, variant, isPrivateDownload)
                                     onDismiss()
@@ -258,6 +293,9 @@ fun SnifferBottomSheet(
                         } else {
                             CompactMediaCard(
                                 media = item,
+                                onPreview = {
+                                    onPreview(item, null, isPrivateDownload)
+                                },
                                 onDownload = {
                                     onStartDownload(item, null, isPrivateDownload)
                                     onDismiss()
@@ -324,6 +362,7 @@ private fun FilterChipPill(label: String, selected: Boolean, onClick: () -> Unit
 @Composable
 private fun MasterM3u8HeroCard(
     media: DetectedMedia,
+    onPreview: (Variant) -> Unit,
     onDownload: (Variant) -> Unit
 ) {
     var selectedIdx by remember(media.id) { mutableIntStateOf(0) }
@@ -350,13 +389,22 @@ private fun MasterM3u8HeroCard(
                         .size(width = 74.dp, height = 48.dp)
                         .clip(RoundedCornerShape(11.dp))
                         .background(ObsidianColors.PrimaryGradient)
+                        .clickable { onPreview(activeVariant) }
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "预览播放",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "试播",
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
@@ -431,35 +479,68 @@ private fun MasterM3u8HeroCard(
                 }
             }
 
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(ObsidianColors.PrimaryGradient)
-                    .clickable { onDownload(activeVariant) }
-                    .padding(vertical = 11.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(ObsidianColors.InteractiveSurface)
+                        .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.4f), RoundedCornerShape(13.dp))
+                        .clickable { onPreview(activeVariant) }
+                        .padding(horizontal = 14.dp, vertical = 11.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = null,
-                        tint = Color.White,
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "预览",
+                        tint = ObsidianColors.Cyan,
                         modifier = Modifier.size(16.dp)
                     )
+                    Spacer(Modifier.width(3.dp))
                     Text(
-                        text = if (activeVariant.hasSeparateAudio) {
-                            "立即下载 ${activeVariant.displayQuality} (音视频无损合流 MP4)"
-                        } else {
-                            "立即下载 ${activeVariant.displayQuality} (无损转 MP4)"
-                        },
-                        color = Color.White,
+                        text = "预览",
+                        color = ObsidianColors.Cyan,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
+                }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(ObsidianColors.PrimaryGradient)
+                        .clickable { onDownload(activeVariant) }
+                        .padding(vertical = 11.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (activeVariant.hasSeparateAudio) {
+                                "下载 ${activeVariant.displayQuality} (音视频合流)"
+                            } else {
+                                "立即下载 ${activeVariant.displayQuality} (MP4)"
+                            },
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -469,6 +550,7 @@ private fun MasterM3u8HeroCard(
 @Composable
 private fun CompactMediaCard(
     media: DetectedMedia,
+    onPreview: () -> Unit,
     onDownload: () -> Unit
 ) {
     val accent = if (media.type == MediaType.MP4) ObsidianColors.Emerald else ObsidianColors.Cyan
@@ -526,21 +608,43 @@ private fun CompactMediaCard(
                 }
             }
 
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(accent.copy(alpha = 0.14f))
-                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                    .clickable(onClick = onDownload)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = "下载",
-                    tint = accent,
-                    modifier = Modifier.size(18.dp)
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(ObsidianColors.InteractiveSurface)
+                        .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.4f), RoundedCornerShape(11.dp))
+                        .clickable(onClick = onPreview)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "预览播放",
+                        tint = ObsidianColors.Cyan,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(11.dp))
+                        .clickable(onClick = onDownload)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "下载",
+                        tint = accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }

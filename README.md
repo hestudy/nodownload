@@ -9,13 +9,13 @@
 ### 1. 内核级流媒体嗅探（GeckoView + 内置 MV2 WebExtension）
 - **跨 `<iframe>` 全量拦截**：通过 [assets/sniffer/background.js](app/src/main/assets/sniffer/background.js) 监听 `webRequest.onSendHeaders` 与 `onHeadersReceived`，完整快照 `Cookie / Referer / Origin / User-Agent` 与鉴权请求头。
 - **被动截获防 Token 失效**：使用 `filterResponseData` 透传读取 `#EXTM3U` 正文，避免二次请求导致一次性 Token 失效；支持**无后缀 / 混淆 MIME 的 M3U8 首包探测**（非 M3U8 立即 `disconnect()` 零开销放行）。
-- **智能去重、切集分组与直播识别**：自动滤除 `< 500 KB` 贴片广告/短预览；Master Playlist 就位时自动折叠下属子流；同域名切集时自动区分「当前页 / 历史页」并支持一键清空，实时直播流（无 `#EXT-X-ENDLIST`）自动标注提醒。
-- **网页兼容性与交互完善**：默认原生一致的 Gecko/Firefox 移动版 UA（支持一键切换 Chrome UA）；内置唤端协议拦截（`intent://` 自动提取 `browser_fallback_url` 留存浏览器内打开）、网页视频全屏自动横屏、原生 Obsidian Dark 风格 JS 弹窗与 `<select>` 下拉框、以及长按链接菜单与一键复制网址。
+- **智能去重、切集分组、直播识别与在线试播**：自动滤除 `< 500 KB` 贴片广告/短预览；Master Playlist 就位时自动折叠下属子流；同域名切集自动区分「当前页 / 历史页」并支持一键清空，实时直播流自动标注；**待下载列表支持一键在线流式预览播放**（复用完整防盗链 Header，试看确认后直接下载）。
+- **网页兼容性与流畅浏览**：`webRequest` 阻塞监听精确排除 CSS/字体/脚本/图片消除无样式闪烁（FOUC），配合 `coverUntilFirstPaint` 暗色首帧遮罩；默认原生一致的 Gecko/Firefox 移动版 UA（支持一键切换 Chrome UA）；内置唤端协议拦截（`intent://` 自动提取 `browser_fallback_url`）、网页全屏自动横屏、原生 JS 弹窗与 `<select>` 下拉框、长按链接菜单、切 Tab 零重载保活，以及非无痕标签页冷重启自动恢复与起始页「最近访问」历史联想。
 
 ### 2. MP4 + M3U8 并发下载与防盗链对抗
-- **M3U8 引擎**：协程并发拉取分片、断点续传、支持 `#EXT-X-MAP`（fMP4）、**AES-128-CBC 自动解密**（兼容显式 IV 与 `MEDIA-SEQUENCE` 默认 IV）、**伪装 PNG / JPEG / GIF 文件头加解密前后双向剥离**，以及基于 `#EXT-X-DISCONTINUITY` 的中途插播广告分片过滤。
+- **M3U8 引擎**：协程并发拉取分片、本地缓存 `playlist.m3u8` 防一次性 Token 重试失效、5 次指数退避抗弱网重试、支持 `#EXT-X-MAP`（fMP4）、**AES-128-CBC 自动解密**（兼容显式 IV 与 `MEDIA-SEQUENCE` 默认 IV）、**伪装 PNG / JPEG / GIF 文件头加解密前后双向剥离**，以及基于 `#EXT-X-DISCONTINUITY` 的中途插播广告分片过滤。
 - **HLS 音视频分轨无损合流**：解析 `#EXT-X-MEDIA:TYPE=AUDIO` 独立音轨，基于 Android 原生 `MediaExtractor + MediaMuxer` 按时间戳双轨交织写入并平滑补偿断点 PTS，无损封装为标准有声 `.mp4`。
-- **MP4 引擎**：自动探测 `Range` 支持，多线程分片并发下载并持久化断点进度，不支持 `206` 时自动降级单流。
+- **MP4 引擎**：自动探测 `Range` 支持，多线程分片并发下载并原子持久化断点进度（失败/改并发数不丢进度 + 块内自动重试），不支持多块时单流模式同样支持 `Range` 断点续传。
 - **智能并发推荐与下载健壮性**：实时评估当前网络与设备硬件推荐最佳 M3U8 协程数与 MP4 线程数（支持滑块自定义）；内置纯函数下载状态机防并发竞态、重复任务自动去重、入队前磁盘空间预检、启动自动清理孤儿临时分片目录，以及下载页电池优化引导。
 
 ### 3. Obsidian Dark 现代移动端 UI（Jetpack Compose + Material 3）

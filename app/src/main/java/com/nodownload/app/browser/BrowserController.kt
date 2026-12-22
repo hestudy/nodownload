@@ -14,6 +14,7 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.WebRequestError
+import java.io.File
 import java.net.URI
 import java.net.URLEncoder
 import java.util.UUID
@@ -133,8 +134,15 @@ class BrowserController(
         var canGoBack: Boolean = false,
         var canGoForward: Boolean = false,
         var lastScrollY: Int = 0,
-        var lastDockToggleMs: Long = 0L
+        var lastDockToggleMs: Long = 0L,
+        var sessionStateJson: String? = null
     )
+
+    private val historyStore = BrowserHistoryStore(
+        historyFile = File(context.filesDir, "browser_history.json"),
+        tabsFile = File(context.filesDir, "browser_tabs.json")
+    )
+    val history: StateFlow<List<VisitedPage>> = historyStore.history
 
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
@@ -193,7 +201,69 @@ class BrowserController(
         get() = tabs[activeIndex].session
 
     init {
-        createNewTab(switchTo = true)
+        restorePersistedTabsOrStartFresh()
+    }
+
+    fun suggestHistory(query: String, limit: Int = 4): List<VisitedPage> =
+        historyStore.suggest(query, limit)
+
+    fun clearHistory() = historyStore.clearHistory()
+
+    fun removeHistoryItem(url: String) = historyStore.removeHistoryItem(url)
+
+    private fun restorePersistedTabsOrStartFresh() {
+        val snapshot = historyStore.loadTabs()
+        if (snapshot.tabs.isEmpty()) {
+            createNewTab(switchTo = true)
+            return
+        }
+        snapshot.tabs.forEach { saved ->
+            val settings = GeckoSessionSettings.Builder()
+                .usePrivateMode(false)
+                .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                .useTrackingProtection(false)
+                .allowJavascript(true)
+                .build()
+            val session = GeckoSession(settings).apply { open(runtime) }
+            val entry = TabEntry(
+                id = saved.id,
+                session = session,
+                isPrivate = false,
+                url = saved.url,
+                title = saved.title,
+                hasLoadedPage = true,
+                sessionStateJson = saved.sessionState
+            )
+            attachDelegates(entry)
+            tabs.add(entry)
+            val restoredState = saved.sessionState?.let {
+                runCatching { GeckoSession.SessionState.fromString(it) }.getOrNull()
+            }
+            if (restoredState != null) {
+                session.restoreState(restoredState)
+            } else {
+                session.loadUri(saved.url)
+            }
+        }
+        val targetIdx = snapshot.activeTabId?.let { id -> tabs.indexOfFirst { it.id == id } } ?: -1
+        activeIndex = if (targetIdx >= 0) targetIdx else tabs.lastIndex
+        mediaRepository.setActiveTab(tabs[activeIndex].id)
+        syncActiveSessionStates()
+        syncUiState(resetCollapse = true)
+    }
+
+    private fun persistNormalTabs() {
+        val normalTabs = tabs
+            .filter { !it.isPrivate && it.hasLoadedPage && it.url.startsWith("http", true) }
+            .map { PersistedTab(it.id, it.url, it.title, it.sessionStateJson) }
+        val activeId = tabs.getOrNull(activeIndex)?.takeIf { !it.isPrivate }?.id
+        historyStore.saveTabs(normalTabs, activeId)
+    }
+
+    private fun syncActiveSessionStates() {
+        tabs.forEachIndexed { idx, tab ->
+            runCatching { tab.session.setActive(idx == activeIndex) }
+        }
     }
 
     fun createNewTab(
@@ -224,6 +294,7 @@ class BrowserController(
             activeIndex = tabs.lastIndex
             mediaRepository.setActiveTab(entry.id)
         }
+        syncActiveSessionStates()
         syncUiState(resetCollapse = switchTo)
         return session
     }
@@ -253,6 +324,8 @@ class BrowserController(
         activeIndex = targetIdx
         val active = tabs[activeIndex]
         mediaRepository.setActiveTab(active.id)
+        syncActiveSessionStates()
+        persistNormalTabs()
         syncUiState(resetCollapse = true)
     }
 
@@ -264,6 +337,7 @@ class BrowserController(
         mediaRepository.removeTab(removed.id)
 
         if (tabs.isEmpty()) {
+            persistNormalTabs()
             createNewTab(switchTo = true)
             return
         }
@@ -275,6 +349,8 @@ class BrowserController(
         }
         val active = tabs[activeIndex]
         mediaRepository.setActiveTab(active.id)
+        syncActiveSessionStates()
+        persistNormalTabs()
         syncUiState(resetCollapse = true)
     }
 
@@ -285,6 +361,7 @@ class BrowserController(
             it.session.close()
             mediaRepository.removeTab(it.id)
         }
+        persistNormalTabs()
         createNewTab(switchTo = true)
     }
 
@@ -342,13 +419,16 @@ class BrowserController(
         active.hasLoadedPage = false
         active.url = ""
         active.title = ""
+        active.sessionStateJson = null
         active.progress = 0
         active.isLoading = false
         active.lastScrollY = 0
+        persistNormalTabs()
         syncUiState(resetCollapse = true)
     }
 
     fun closeAll() {
+        persistNormalTabs()
         tabs.forEach { it.session.close() }
         tabs.clear()
     }
@@ -422,6 +502,10 @@ class BrowserController(
                 }
                 entry.url = url
                 entry.hasLoadedPage = true
+                if (!entry.isPrivate) {
+                    historyStore.recordVisit(url, entry.title)
+                    persistNormalTabs()
+                }
                 syncUiState()
             }
 
@@ -478,12 +562,26 @@ class BrowserController(
                 entry.progress = 100
                 if (tabs.getOrNull(activeIndex)?.id == entry.id) syncUiState()
             }
+
+            override fun onSessionStateChange(
+                session: GeckoSession,
+                sessionState: GeckoSession.SessionState
+            ) {
+                if (!entry.isPrivate) {
+                    entry.sessionStateJson = sessionState.toString()
+                    persistNormalTabs()
+                }
+            }
         }
 
         session.contentDelegate = object : GeckoSession.ContentDelegate {
             override fun onTitleChange(session: GeckoSession, title: String?) {
                 if (!title.isNullOrBlank()) {
                     entry.title = title
+                    if (!entry.isPrivate && entry.url.isNotBlank()) {
+                        historyStore.updateTitle(entry.url, title)
+                        persistNormalTabs()
+                    }
                     syncUiState()
                 }
             }
