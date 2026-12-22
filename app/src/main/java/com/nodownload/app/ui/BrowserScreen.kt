@@ -17,19 +17,27 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -59,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
@@ -66,6 +75,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -96,11 +106,15 @@ fun BrowserScreen(
     onOpenLibrary: () -> Unit
 ) {
     var urlInput by remember { mutableStateOf(browserState.currentUrl) }
+    var isUrlFocused by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     LaunchedEffect(browserState.currentUrl) {
-        urlInput = browserState.currentUrl
+        if (!isUrlFocused) {
+            urlInput = browserState.currentUrl
+        }
     }
 
     Box(
@@ -128,7 +142,12 @@ fun BrowserScreen(
                 }
             }
 
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .then(if (browserState.hasLoadedPage && !isUrlFocused) Modifier.imePadding() else Modifier)
+            ) {
                 // Keep GeckoView mounted so active playback & WebExtension sessions persist
                 AndroidView(
                     factory = { ctx ->
@@ -176,7 +195,7 @@ fun BrowserScreen(
             label = "snifferFabBottom"
         )
         AnimatedVisibility(
-            visible = snifferState.items.isNotEmpty(),
+            visible = snifferState.items.isNotEmpty() && !isImeVisible,
             enter = fadeIn() + scaleIn(initialScale = 0.85f),
             exit = fadeOut() + scaleOut(targetScale = 0.85f),
             modifier = Modifier
@@ -235,7 +254,7 @@ fun BrowserScreen(
 
         // 2.5 Compact floating expand button when Bottom Dock is collapsed
         AnimatedVisibility(
-            visible = browserState.isBottomBarCollapsed,
+            visible = browserState.isBottomBarCollapsed && !isImeVisible,
             enter = fadeIn() + scaleIn(initialScale = 0.85f),
             exit = fadeOut() + scaleOut(targetScale = 0.85f),
             modifier = Modifier
@@ -263,14 +282,16 @@ fun BrowserScreen(
             }
         }
 
-        // 3. Frosted Bottom Omnibox Dock (auto-hides on downward scroll)
+        // 3. Frosted Bottom Omnibox Dock (auto-hides on downward scroll; rises smoothly above IME when editing URL)
+        val showBottomDock = !browserState.isBottomBarCollapsed && (!isImeVisible || isUrlFocused)
+        val compactForUrlEditing = isUrlFocused && isImeVisible
         AnimatedVisibility(
-            visible = !browserState.isBottomBarCollapsed,
+            visible = showBottomDock,
             enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
             exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                 .padding(horizontal = 12.dp, vertical = 10.dp)
                 .fillMaxWidth()
         ) {
@@ -341,6 +362,9 @@ fun BrowserScreen(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    isUrlFocused = focusState.isFocused
+                                }
                                 .onPreviewKeyEvent { keyEvent ->
                                     if (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) {
                                         if (keyEvent.type == KeyEventType.KeyUp) {
@@ -354,24 +378,39 @@ fun BrowserScreen(
                                 }
                         )
                     }
-                    IconButton(
-                        onClick = { controller.reloadOrStop() },
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (browserState.isLoading) {
-                                Icons.Rounded.Close
-                            } else {
-                                Icons.Rounded.Refresh
-                            },
-                            contentDescription = "刷新",
-                            tint = ObsidianColors.TextSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
+                    if (isUrlFocused && urlInput.isNotEmpty()) {
+                        IconButton(
+                            onClick = { urlInput = "" },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清空网址",
+                                tint = ObsidianColors.TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { controller.reloadOrStop() },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (browserState.isLoading) {
+                                    Icons.Rounded.Close
+                                } else {
+                                    Icons.Rounded.Refresh
+                                },
+                                contentDescription = "刷新",
+                                tint = ObsidianColors.TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
 
-                // Bottom Navigation Action Row
+                // Bottom Navigation Action Row (hidden while typing URL so input stays compact above keyboard)
+                if (!compactForUrlEditing) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceAround,
@@ -600,6 +639,7 @@ fun BrowserScreen(
                         }
                     }
                 }
+                }
             }
         }
         }
@@ -629,66 +669,77 @@ private fun StartPageOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianColors.Canvas)
-            .padding(horizontal = 20.dp, vertical = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "noDownload",
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = ObsidianColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(Modifier.width(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (updateVersionBadge != null || updateDownloadPercent != null) {
+                        ObsidianColors.Emerald.copy(alpha = 0.18f)
+                    } else {
+                        ObsidianColors.InteractiveSurface
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (updateVersionBadge != null || updateDownloadPercent != null) {
+                            ObsidianColors.Emerald.copy(alpha = 0.55f)
+                        } else {
+                            ObsidianColors.BorderHairline
+                        }
+                    ),
+                    modifier = Modifier.clickable(onClick = onCheckUpdate)
                 ) {
                     Text(
-                        text = "noDownload",
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = ObsidianColors.TextPrimary
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (updateVersionBadge != null || updateDownloadPercent != null) {
-                            ObsidianColors.Emerald.copy(alpha = 0.18f)
-                        } else {
-                            ObsidianColors.InteractiveSurface
+                        text = when {
+                            updateDownloadPercent != null -> "更新 $updateDownloadPercent%"
+                            updateVersionBadge != null -> "新版本 v$updateVersionBadge"
+                            else -> "v$currentVersion"
                         },
-                        border = BorderStroke(
-                            1.dp,
-                            if (updateVersionBadge != null || updateDownloadPercent != null) {
-                                ObsidianColors.Emerald.copy(alpha = 0.55f)
-                            } else {
-                                ObsidianColors.BorderHairline
-                            }
-                        ),
-                        modifier = Modifier.clickable(onClick = onCheckUpdate)
-                    ) {
-                        Text(
-                            text = when {
-                                updateDownloadPercent != null -> "更新 $updateDownloadPercent%"
-                                updateVersionBadge != null -> "新版本 v$updateVersionBadge"
-                                else -> "v$currentVersion"
-                            },
-                            color = if (updateVersionBadge != null || updateDownloadPercent != null) {
-                                ObsidianColors.Emerald
-                            } else {
-                                ObsidianColors.TextSecondary
-                            },
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
+                        color = if (updateVersionBadge != null || updateDownloadPercent != null) {
+                            ObsidianColors.Emerald
+                        } else {
+                            ObsidianColors.TextSecondary
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
                 }
-                Text(
-                    text = "GeckoView 内核 · MP4 & M3U8 实时嗅探",
-                    fontSize = 12.sp,
-                    color = ObsidianColors.TextSecondary
-                )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+            Text(
+                text = "GeckoView 内核 · MP4 & M3U8 实时嗅探",
+                fontSize = 12.sp,
+                color = ObsidianColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            // Quick Mode Pills Row (dedicated row prevents wrapping/misalignment on narrow screens)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = if (isPrivateMode) Color(0xFF7C3AED).copy(alpha = 0.25f) else ObsidianColors.InteractiveSurface,
@@ -699,25 +750,29 @@ private fun StartPageOverlay(
                     modifier = Modifier.clickable(onClick = onTogglePrivate)
                 ) {
                     Text(
-                        text = if (isPrivateMode) "无痕中" else "无痕",
+                        text = if (isPrivateMode) "无痕浏览中" else "无痕模式",
                         color = if (isPrivateMode) Color(0xFFD8B4FE) else ObsidianColors.TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = ObsidianColors.InteractiveSurface,
-                    border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+                    border = BorderStroke(1.dp, ObsidianColors.Cyan.copy(alpha = 0.28f)),
                     modifier = Modifier.clickable(onClick = onToggleUa)
                 ) {
                     Text(
-                        text = if (useChromeUa) "Chrome UA" else "Gecko UA",
+                        text = if (useChromeUa) "UA：Chrome" else "UA：Gecko",
                         color = ObsidianColors.Cyan,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
             }
@@ -802,7 +857,7 @@ private fun StartPageOverlay(
             }
         }
 
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.height(4.dp))
 
         Surface(
             shape = RoundedCornerShape(14.dp),
