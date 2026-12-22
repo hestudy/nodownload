@@ -1,0 +1,369 @@
+package com.nodownload.app.vault
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.util.Base64
+import com.nodownload.app.download.LibraryVideo
+import com.nodownload.app.download.MediaStoreExporter
+import com.nodownload.app.download.VideoThumbnailCache
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
+
+enum class VaultMode {
+    LOCKED,
+    REAL,
+    DECOY
+}
+
+enum class PinVerifyResult {
+    REAL,
+    DECOY,
+    INVALID
+}
+
+data class VaultVideo(
+    val id: String,
+    val title: String,
+    val encryptedFilePath: String,
+    val encryptedThumbPath: String?,
+    val sizeBytes: Long,
+    val durationMs: Long,
+    val resolutionLabel: String,
+    val addedAt: Long,
+    val isDecoySpace: Boolean = false
+)
+
+class VaultRepository(
+    private val context: Context,
+    private val exporter: MediaStoreExporter,
+    private val publicThumbCache: VideoThumbnailCache
+) {
+    private val prefs = context.getSharedPreferences("nodownload_vault_auth", Context.MODE_PRIVATE)
+    private val keyManager = AndroidVaultKeyManager(context)
+
+    private val vaultRoot = File(context.filesDir, "vault").apply { mkdirs() }
+    private val mediaDir = File(vaultRoot, "blobs").apply { mkdirs() }
+    private val thumbsDir = File(vaultRoot, "thumbs").apply { mkdirs() }
+    private val realIndexFile = File(vaultRoot, "index_r.enc")
+    private val decoyIndexFile = File(vaultRoot, "index_d.enc")
+
+    private val _mode = MutableStateFlow(VaultMode.LOCKED)
+    val mode: StateFlow<VaultMode> = _mode.asStateFlow()
+
+    private val _videos = MutableStateFlow<List<VaultVideo>>(emptyList())
+    val videos: StateFlow<List<VaultVideo>> = _videos.asStateFlow()
+
+    val isConfigured: Boolean
+        get() = !prefs.getString(KEY_REAL_HASH, null).isNullOrBlank()
+
+    val hasDecoyPin: Boolean
+        get() = !prefs.getString(KEY_DECOY_HASH, null).isNullOrBlank()
+
+    val isBiometricEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BIOMETRIC, true)
+
+    fun dataKey(): ByteArray = keyManager.getOrCreateDataKey()
+
+    fun setupPins(realPin: String, decoyPin: String?, enableBiometric: Boolean) {
+        require(realPin.length == 6) { "密码必须为 6 位数字" }
+        if (!decoyPin.isNullOrBlank()) {
+            require(decoyPin.length == 6 && decoyPin != realPin) { "诱饵密码必须为 6 位且与主密码不同" }
+        }
+
+        val realSalt = VaultCipher.generateSalt()
+        val realHash = VaultCipher.hashPin(realPin, realSalt)
+
+        val editor = prefs.edit()
+            .putString(KEY_REAL_SALT, Base64.encodeToString(realSalt, Base64.NO_WRAP))
+            .putString(KEY_REAL_HASH, Base64.encodeToString(realHash, Base64.NO_WRAP))
+            .putBoolean(KEY_BIOMETRIC, enableBiometric)
+
+        if (!decoyPin.isNullOrBlank()) {
+            val decoySalt = VaultCipher.generateSalt()
+            val decoyHash = VaultCipher.hashPin(decoyPin, decoySalt)
+            editor
+                .putString(KEY_DECOY_SALT, Base64.encodeToString(decoySalt, Base64.NO_WRAP))
+                .putString(KEY_DECOY_HASH, Base64.encodeToString(decoyHash, Base64.NO_WRAP))
+        } else {
+            editor.remove(KEY_DECOY_SALT).remove(KEY_DECOY_HASH)
+        }
+        editor.apply()
+
+        // Ensure data key exists and unlock into REAL vault immediately
+        keyManager.getOrCreateDataKey()
+        unlock(VaultMode.REAL)
+    }
+
+    fun verifyPinAndUnlock(pin: String): PinVerifyResult {
+        val realSaltB64 = prefs.getString(KEY_REAL_SALT, null)
+        val realHashB64 = prefs.getString(KEY_REAL_HASH, null)
+        if (realSaltB64 != null && realHashB64 != null) {
+            val ok = VaultCipher.verifyPinHash(
+                pin,
+                Base64.decode(realSaltB64, Base64.NO_WRAP),
+                Base64.decode(realHashB64, Base64.NO_WRAP)
+            )
+            if (ok) {
+                unlock(VaultMode.REAL)
+                return PinVerifyResult.REAL
+            }
+        }
+
+        val decoySaltB64 = prefs.getString(KEY_DECOY_SALT, null)
+        val decoyHashB64 = prefs.getString(KEY_DECOY_HASH, null)
+        if (decoySaltB64 != null && decoyHashB64 != null) {
+            val ok = VaultCipher.verifyPinHash(
+                pin,
+                Base64.decode(decoySaltB64, Base64.NO_WRAP),
+                Base64.decode(decoyHashB64, Base64.NO_WRAP)
+            )
+            if (ok) {
+                unlock(VaultMode.DECOY)
+                return PinVerifyResult.DECOY
+            }
+        }
+        return PinVerifyResult.INVALID
+    }
+
+    fun unlockViaBiometric() {
+        if (isConfigured) {
+            unlock(VaultMode.REAL)
+        }
+    }
+
+    fun lock() {
+        _mode.value = VaultMode.LOCKED
+        _videos.value = emptyList()
+    }
+
+    private fun unlock(targetMode: VaultMode) {
+        _mode.value = targetMode
+        _videos.value = loadIndex(isDecoy = targetMode == VaultMode.DECOY)
+    }
+
+    /**
+     * Encrypts a freshly downloaded MP4 straight into the real vault without touching MediaStore.
+     */
+    suspend fun ingestMp4Directly(
+        sourceMp4: File,
+        title: String,
+        qualityLabel: String?
+    ): VaultVideo = withContext(Dispatchers.IO) {
+        val (durationMs, metaRes) = exporter.inspectVideoMetadata(sourceMp4)
+        val resLabel = qualityLabel?.takeIf { it.isNotBlank() } ?: metaRes
+        val id = UUID.randomUUID().toString()
+        val encVideoFile = File(mediaDir, "$id.enc")
+        val encThumbFile = File(thumbsDir, "$id.tenc")
+        val key = keyManager.getOrCreateDataKey()
+
+        // 1. Encrypt thumbnail in memory (never leaves plaintext JPG in cacheDir)
+        val thumbSaved = extractAndEncryptThumbnail(sourceMp4, durationMs, encThumbFile, key)
+
+        // 2. Full-file AES-256-CTR encryption
+        sourceMp4.inputStream().buffered().use { input ->
+            encVideoFile.outputStream().buffered().use { output ->
+                VaultCipher.encryptStreamToFile(input, sourceMp4.length(), output, key)
+            }
+        }
+
+        val entry = VaultVideo(
+            id = id,
+            title = title,
+            encryptedFilePath = encVideoFile.absolutePath,
+            encryptedThumbPath = if (thumbSaved) encThumbFile.absolutePath else null,
+            sizeBytes = sourceMp4.length(),
+            durationMs = durationMs,
+            resolutionLabel = resLabel,
+            addedAt = System.currentTimeMillis(),
+            isDecoySpace = false
+        )
+
+        val current = loadIndex(isDecoy = false)
+        val updated = listOf(entry) + current
+        saveIndex(updated, isDecoy = false)
+        if (_mode.value == VaultMode.REAL) {
+            _videos.value = updated
+        }
+        entry
+    }
+
+    /**
+     * Moves an existing public LibraryVideo into the encrypted Vault and deletes its public Gallery copy.
+     */
+    suspend fun hideExistingLibraryVideo(video: LibraryVideo): VaultVideo = withContext(Dispatchers.IO) {
+        val srcFile = File(video.filePath)
+        require(srcFile.exists()) { "原视频文件不存在" }
+
+        val entry = ingestMp4Directly(
+            sourceMp4 = srcFile,
+            title = video.title,
+            qualityLabel = video.resolutionLabel
+        )
+
+        // Remove local public copy + public thumbnail + MediaStore gallery copy
+        srcFile.delete()
+        publicThumbCache.invalidate(video.filePath)
+        video.mediaStoreUri?.let { uriStr ->
+            runCatching {
+                context.contentResolver.delete(Uri.parse(uriStr), null, null)
+            }
+        }
+        // Also best-effort remove any matching filename in Movies/noDownload/ via MediaStore query
+        runCatching {
+            val fileName = srcFile.name
+            context.contentResolver.delete(
+                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                "${android.provider.MediaStore.Video.Media.DISPLAY_NAME} = ?",
+                arrayOf(fileName)
+            )
+        }
+        entry
+    }
+
+    /**
+     * Decrypts a vault video back out to Movies/noDownload/ and removes the encrypted vault blob.
+     */
+    suspend fun unhideToGallery(video: VaultVideo) = withContext(Dispatchers.IO) {
+        val encFile = File(video.encryptedFilePath)
+        require(encFile.exists()) { "加密文件不存在" }
+        val key = keyManager.getOrCreateDataKey()
+        val tempFile = File(context.cacheDir, "unhide_${video.id}.mp4")
+        try {
+            encFile.inputStream().buffered().use { input ->
+                tempFile.outputStream().buffered().use { output ->
+                    VaultCipher.decryptFileToStream(input, output, key)
+                }
+            }
+            exporter.exportToGallery(tempFile, video.title)
+        } finally {
+            tempFile.delete()
+        }
+        deleteVaultVideo(video)
+    }
+
+    suspend fun deleteVaultVideo(video: VaultVideo) = withContext(Dispatchers.IO) {
+        File(video.encryptedFilePath).delete()
+        video.encryptedThumbPath?.let { File(it).delete() }
+        val isDecoy = video.isDecoySpace || _mode.value == VaultMode.DECOY
+        val updated = loadIndex(isDecoy = isDecoy).filterNot { it.id == video.id }
+        saveIndex(updated, isDecoy = isDecoy)
+        if ((isDecoy && _mode.value == VaultMode.DECOY) || (!isDecoy && _mode.value == VaultMode.REAL)) {
+            _videos.value = updated
+        }
+    }
+
+    suspend fun loadDecryptedThumbnail(video: VaultVideo): Bitmap? = withContext(Dispatchers.IO) {
+        val path = video.encryptedThumbPath ?: return@withContext null
+        val file = File(path)
+        if (!file.exists()) return@withContext null
+        runCatching {
+            val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), keyManager.getOrCreateDataKey())
+            BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
+        }.getOrNull()
+    }
+
+    private fun extractAndEncryptThumbnail(
+        sourceMp4: File,
+        durationMs: Long,
+        targetEncThumb: File,
+        key: ByteArray
+    ): Boolean {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(sourceMp4.absolutePath)
+            val sampleUs = when {
+                durationMs > 10_000L -> minOf((durationMs * 0.15).toLong(), 8_000L) * 1000L
+                durationMs > 2_000L -> (durationMs / 3L) * 1000L
+                else -> 500_000L
+            }
+            val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(sampleUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
+                    ?: retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
+            } else {
+                retriever.getFrameAtTime(sampleUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } ?: return false
+
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos)
+            bmp.recycle()
+            val enc = VaultCipher.encryptGcm(baos.toByteArray(), key)
+            targetEncThumb.writeBytes(enc)
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun loadIndex(isDecoy: Boolean): List<VaultVideo> {
+        val file = if (isDecoy) decoyIndexFile else realIndexFile
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val plain = VaultCipher.decryptGcm(file.readBytes(), keyManager.getOrCreateDataKey())
+            val arr = JSONArray(plain.toString(Charsets.UTF_8))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val path = o.getString("encryptedFilePath")
+                    if (File(path).exists()) {
+                        add(
+                            VaultVideo(
+                                id = o.getString("id"),
+                                title = o.getString("title"),
+                                encryptedFilePath = path,
+                                encryptedThumbPath = o.optString("encryptedThumbPath").takeIf { it.isNotBlank() && it != "null" },
+                                sizeBytes = o.getLong("sizeBytes"),
+                                durationMs = o.getLong("durationMs"),
+                                resolutionLabel = o.optString("resolutionLabel", "MP4"),
+                                addedAt = o.getLong("addedAt"),
+                                isDecoySpace = isDecoy
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveIndex(list: List<VaultVideo>, isDecoy: Boolean) {
+        val file = if (isDecoy) decoyIndexFile else realIndexFile
+        val arr = JSONArray()
+        list.forEach { v ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", v.id)
+                    put("title", v.title)
+                    put("encryptedFilePath", v.encryptedFilePath)
+                    put("encryptedThumbPath", v.encryptedThumbPath ?: JSONObject.NULL)
+                    put("sizeBytes", v.sizeBytes)
+                    put("durationMs", v.durationMs)
+                    put("resolutionLabel", v.resolutionLabel)
+                    put("addedAt", v.addedAt)
+                }
+            )
+        }
+        val enc = VaultCipher.encryptGcm(arr.toString().toByteArray(Charsets.UTF_8), keyManager.getOrCreateDataKey())
+        file.writeBytes(enc)
+    }
+
+    companion object {
+        private const val KEY_REAL_SALT = "real_pin_salt"
+        private const val KEY_REAL_HASH = "real_pin_hash"
+        private const val KEY_DECOY_SALT = "decoy_pin_salt"
+        private const val KEY_DECOY_HASH = "decoy_pin_hash"
+        private const val KEY_BIOMETRIC = "biometric_enabled"
+    }
+}

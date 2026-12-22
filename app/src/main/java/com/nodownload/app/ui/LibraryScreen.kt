@@ -2,10 +2,12 @@ package com.nodownload.app.ui
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,14 +28,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,8 +56,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.LibraryVideo
+import com.nodownload.app.download.SpriteSheet
+import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.ui.theme.ObsidianColors
+import kotlinx.coroutines.delay
 
 private val CoverGradients = listOf(
     Brush.linearGradient(listOf(Color(0xFF1D4ED8), Color(0xFF06B6D4))),
@@ -57,16 +69,23 @@ private val CoverGradients = listOf(
     Brush.linearGradient(listOf(Color(0xFFB45309), Color(0xFFF97316)))
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     videos: List<LibraryVideo>,
     thumbnailCache: VideoThumbnailCache,
+    previewEngine: VideoFramePreviewEngine,
     lastPlayedVideo: LibraryVideo?,
     onPlay: (LibraryVideo) -> Unit,
+    onHideToVault: (LibraryVideo) -> Unit,
     onShare: (LibraryVideo) -> Unit,
-    onDelete: (LibraryVideo) -> Unit
+    onDelete: (LibraryVideo) -> Unit,
+    onOpenVaultStealth: () -> Unit
 ) {
     val totalBytes = videos.sumOf { it.sizeBytes }
+    var tapCount by remember { mutableIntStateOf(0) }
+    var lastTapMs by remember { mutableLongStateOf(0L) }
+    var previewingVideoId by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -83,11 +102,27 @@ fun LibraryScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // Stealth vault trigger: long-press title OR tap 5 times quickly
             Text(
                 text = "离线视频库",
                 fontSize = 22.sp,
                 fontWeight = FontWeight.ExtraBold,
-                color = ObsidianColors.TextPrimary
+                color = ObsidianColors.TextPrimary,
+                modifier = Modifier.combinedClickable(
+                    onClick = {
+                        val now = System.currentTimeMillis()
+                        tapCount = if (now - lastTapMs <= 1200L) tapCount + 1 else 1
+                        lastTapMs = now
+                        if (tapCount >= 5) {
+                            tapCount = 0
+                            onOpenVaultStealth()
+                        }
+                    },
+                    onLongClick = {
+                        tapCount = 0
+                        onOpenVaultStealth()
+                    }
+                )
             )
             Box(
                 modifier = Modifier
@@ -173,10 +208,19 @@ fun LibraryScreen(
                     LibraryVideoCard(
                         video = video,
                         thumbnailCache = thumbnailCache,
-                        coverBrush = CoverGradients[idx % CoverGradients.size],
-                        onPlay = { onPlay(video) },
+                        previewEngine = previewEngine,
+                        isPreviewing = previewingVideoId == video.id,
+                        onTogglePreview = {
+                            previewingVideoId = if (previewingVideoId == video.id) null else video.id
+                        },
+                        onPlay = {
+                            previewingVideoId = null
+                            onPlay(video)
+                        },
+                        onHideToVault = { onHideToVault(video) },
                         onShare = { onShare(video) },
-                        onDelete = { onDelete(video) }
+                        onDelete = { onDelete(video) },
+                        coverBrush = CoverGradients[idx % CoverGradients.size]
                     )
                 }
             }
@@ -261,12 +305,17 @@ fun LibraryScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LibraryVideoCard(
     video: LibraryVideo,
     thumbnailCache: VideoThumbnailCache,
+    previewEngine: VideoFramePreviewEngine,
+    isPreviewing: Boolean,
+    onTogglePreview: () -> Unit,
     coverBrush: Brush,
     onPlay: () -> Unit,
+    onHideToVault: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -274,13 +323,42 @@ private fun LibraryVideoCard(
         value = thumbnailCache.getOrExtract(video.filePath, video.durationMs)
     }
 
+    var sprite by remember(video.id) { mutableStateOf<SpriteSheet?>(null) }
+    var previewFrameIdx by remember(video.id) { mutableIntStateOf(0) }
+
+    // Long-press cycles through the 24-frame Sprite Sheet right on the cover
+    LaunchedEffect(isPreviewing, video.filePath) {
+        if (!isPreviewing) {
+            previewFrameIdx = 0
+            return@LaunchedEffect
+        }
+        val ready = sprite ?: previewEngine.getOrGenerateSprite(
+            filePath = video.filePath,
+            durationMs = video.durationMs,
+            isEncryptedVault = false
+        ).also { sprite = it } ?: return@LaunchedEffect
+
+        while (isPreviewing) {
+            for (i in 0 until ready.frameCount) {
+                previewFrameIdx = i
+                delay(520L)
+            }
+        }
+    }
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = ObsidianColors.ElevatedCard,
-        border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+        border = BorderStroke(
+            width = if (isPreviewing) 1.5.dp else 1.dp,
+            color = if (isPreviewing) ObsidianColors.Cyan else ObsidianColors.BorderHairline
+        ),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPlay)
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = onTogglePreview
+            )
     ) {
         Column {
             Box(
@@ -289,7 +367,29 @@ private fun LibraryVideoCard(
                     .height(104.dp)
                     .background(coverBrush)
             ) {
-                if (thumbnail != null) {
+                val activeSprite = sprite
+                if (isPreviewing && activeSprite != null) {
+                    SpriteTileCanvas(
+                        sprite = activeSprite,
+                        tile = activeSprite.tileForIndex(previewFrameIdx),
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    // Bottom progress hairline during multi-frame preview
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(Color.Black.copy(alpha = 0.5f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth((previewFrameIdx + 1).toFloat() / activeSprite.frameCount.toFloat())
+                                .height(3.dp)
+                                .background(ObsidianColors.Cyan)
+                        )
+                    }
+                } else if (thumbnail != null) {
                     Image(
                         bitmap = thumbnail!!.asImageBitmap(),
                         contentDescription = video.title,
@@ -318,8 +418,13 @@ private fun LibraryVideoCard(
                         .padding(8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    DarkPillTag(video.resolutionLabel)
-                    DarkPillTag(Formatters.formatDurationSeconds(video.durationMs / 1000L))
+                    DarkPillTag(if (isPreviewing) "多帧巡览" else video.resolutionLabel)
+                    val shownSec = if (isPreviewing && activeSprite != null) {
+                        activeSprite.timestampForIndex(previewFrameIdx) / 1000L
+                    } else {
+                        video.durationMs / 1000L
+                    }
+                    DarkPillTag(Formatters.formatDurationSeconds(shownSec))
                 }
 
                 Box(
@@ -363,6 +468,14 @@ private fun LibraryVideoCard(
                         color = ObsidianColors.TextMuted
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "隐藏到私密空间",
+                            tint = ObsidianColors.Amber,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .clickable(onClick = onHideToVault)
+                        )
                         Icon(
                             imageVector = Icons.Rounded.Share,
                             contentDescription = "分享",

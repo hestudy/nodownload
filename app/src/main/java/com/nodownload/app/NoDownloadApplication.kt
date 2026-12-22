@@ -3,8 +3,11 @@ package com.nodownload.app
 import android.app.Application
 import com.nodownload.app.download.DownloadManager
 import com.nodownload.app.download.DownloadSettingsStore
+import com.nodownload.app.download.MediaStoreExporter
+import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.sniffer.MediaRepository
+import com.nodownload.app.vault.VaultRepository
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -22,6 +25,12 @@ class NoDownloadApplication : Application() {
     lateinit var thumbnailCache: VideoThumbnailCache
         private set
 
+    lateinit var previewEngine: VideoFramePreviewEngine
+        private set
+
+    lateinit var vaultRepository: VaultRepository
+        private set
+
     lateinit var downloadManager: DownloadManager
         private set
 
@@ -37,11 +46,15 @@ class NoDownloadApplication : Application() {
         mediaRepository = MediaRepository()
         settingsStore = DownloadSettingsStore(this)
         thumbnailCache = VideoThumbnailCache(this)
+        previewEngine = VideoFramePreviewEngine(this)
+        val exporter = MediaStoreExporter(this)
+        vaultRepository = VaultRepository(this, exporter, thumbnailCache)
         downloadManager = DownloadManager(
             context = this,
             okHttpClient = okHttpClient,
             settingsStore = settingsStore,
-            thumbnailCache = thumbnailCache
+            thumbnailCache = thumbnailCache,
+            vaultRepository = vaultRepository
         )
     }
 }

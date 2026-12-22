@@ -54,6 +54,7 @@ fun TabSwitcherSheet(
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onNewTab: () -> Unit,
+    onNewPrivateTab: () -> Unit,
     onCloseAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -142,35 +143,60 @@ fun TabSwitcherSheet(
                 }
             }
 
-            // Bottom Action Bar: + New Tab CTA
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(ObsidianColors.PrimaryGradient)
-                    .clickable {
-                        onNewTab()
-                        onDismiss()
-                    }
-                    .padding(vertical = 12.dp)
+            // Bottom Action Bar: + New Tab & + Private Tab
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF7C3AED).copy(alpha = 0.22f))
+                        .border(1.dp, Color(0xFFC084FC).copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .clickable {
+                            onNewPrivateTab()
+                            onDismiss()
+                        }
+                        .padding(vertical = 12.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = "新建标签页",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
                     Text(
-                        text = "新建标签页",
-                        color = Color.White,
-                        fontSize = 13.5.sp,
+                        text = "+ 无痕标签",
+                        color = Color(0xFFD8B4FE),
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ObsidianColors.PrimaryGradient)
+                        .clickable {
+                            onNewTab()
+                            onDismiss()
+                        }
+                        .padding(vertical = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "新建标签页",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "新建标签页",
+                            color = Color.White,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -277,8 +303,13 @@ private fun TabPreviewCard(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (tab.isActive) {
-                        InfoBadge("当前标签", ObsidianColors.Cyan)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (tab.isActive) {
+                            InfoBadge("当前标签", ObsidianColors.Cyan)
+                        }
+                        if (tab.isPrivate) {
+                            InfoBadge("无痕", Color(0xFFC084FC))
+                        }
                     }
                     Text(
                         text = if (tab.hasLoadedPage) tab.displayTitle else "noDownload 起始页",

@@ -9,6 +9,8 @@ import com.nodownload.app.download.remux.AndroidMediaMuxerRemuxer
 import com.nodownload.app.download.remux.VideoRemuxer
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaType
+import com.nodownload.app.vault.VaultRepository
+import com.nodownload.app.vault.VaultVideo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +32,7 @@ class DownloadManager(
     private val okHttpClient: OkHttpClient,
     private val settingsStore: DownloadSettingsStore,
     private val thumbnailCache: VideoThumbnailCache,
+    private val vaultRepository: VaultRepository,
     private val remuxer: VideoRemuxer = AndroidMediaMuxerRemuxer()
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -54,7 +57,8 @@ class DownloadManager(
         media: DetectedMedia,
         overrideUrl: String? = null,
         audioUrl: String? = null,
-        qualityLabel: String? = null
+        qualityLabel: String? = null,
+        isPrivate: Boolean = false
     ): String {
         val targetUrl = overrideUrl ?: media.url
         val task = DownloadTask(
@@ -68,13 +72,40 @@ class DownloadManager(
             totalBytes = media.contentLength ?: -1L,
             isAesEncrypted = media.isAesEncrypted,
             isFmp4 = media.isFmp4,
+            isPrivate = isPrivate,
             status = DownloadStatus.QUEUED,
-            statusDetail = if (audioUrl != null) "已加入队列（音视频双轨合流）" else "已加入队列"
+            statusDetail = when {
+                isPrivate -> "私密下载队列（加密不入相册）"
+                audioUrl != null -> "已加入队列（音视频双轨合流）"
+                else -> "已加入队列"
+            }
         )
         _tasks.update { listOf(task) + it }
         persistTasks()
         startTask(task.id)
         return task.id
+    }
+
+    fun hideLibraryVideoToVault(video: LibraryVideo, onComplete: (Result<Unit>) -> Unit = {}) {
+        scope.launch {
+            val res = runCatching {
+                vaultRepository.hideExistingLibraryVideo(video)
+                _library.update { it.filterNot { item -> item.id == video.id } }
+                _tasks.update { it.filterNot { t -> t.outputFilePath == video.filePath } }
+                persistTasks()
+            }
+            onComplete(res)
+        }
+    }
+
+    fun unhideVaultVideoToGallery(video: VaultVideo, onComplete: (Result<Unit>) -> Unit = {}) {
+        scope.launch {
+            val res = runCatching {
+                vaultRepository.unhideToGallery(video)
+                refreshLibrary()
+            }
+            onComplete(res)
+        }
     }
 
     fun startTask(taskId: String) {
@@ -299,22 +330,7 @@ class DownloadManager(
             }
         }
 
-        val exported = exporter.exportToGallery(tempMp4, task.title)
-        workDir.deleteRecursively()
-
-        updateTask(task.id) {
-            it.copy(
-                status = DownloadStatus.COMPLETED,
-                progress = 1f,
-                downloadedBytes = exported.localFile.length(),
-                totalBytes = exported.localFile.length(),
-                speedBytesPerSec = 0L,
-                outputFilePath = exported.localFile.absolutePath,
-                mediaStoreUri = exported.mediaStoreUri?.toString(),
-                statusDetail = if (exported.syncedToGallery) "已完成 · 已同步至相册" else "已完成"
-            )
-        }
-        refreshLibrary()
+        finalizeOutput(task, tempMp4, workDir)
     }
 
     private suspend fun executeMp4(task: DownloadTask) {
@@ -352,6 +368,21 @@ class DownloadManager(
             }
         }
 
+        finalizeOutput(task, tempMp4, workDir)
+    }
+
+    private suspend fun finalizeOutput(task: DownloadTask, tempMp4: File, workDir: File) {
+        if (task.isPrivate) {
+            updateTask(task.id) {
+                it.copy(status = DownloadStatus.REMUXING, statusDetail = "AES-256 加密写入私密空间...")
+            }
+            vaultRepository.ingestMp4Directly(tempMp4, task.title, task.qualityLabel)
+            workDir.deleteRecursively()
+            _tasks.update { list -> list.filterNot { it.id == task.id } }
+            persistTasks()
+            return
+        }
+
         val exported = exporter.exportToGallery(tempMp4, task.title)
         workDir.deleteRecursively()
 
@@ -379,7 +410,7 @@ class DownloadManager(
     private fun persistTasks() {
         runCatching {
             val arr = JSONArray()
-            _tasks.value.forEach { t ->
+            _tasks.value.filterNot { it.isPrivate }.forEach { t ->
                 val obj = JSONObject().apply {
                     put("id", t.id)
                     put("title", t.title)

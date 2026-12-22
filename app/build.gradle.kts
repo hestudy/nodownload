@@ -15,8 +15,8 @@ val hasReleaseSigning =
         releaseKeyAlias != null &&
         releaseKeyPassword != null
 
-val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
-val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 1
+val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.1.0"
+val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 2
 
 android {
     namespace = "com.nodownload.app"
@@ -116,6 +116,10 @@ dependencies {
     // In-app offline playback (Media3 ExoPlayer)
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
+
+    // Biometric authentication (Fingerprint / Face unlock for Private Vault)
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    implementation("androidx.biometric:biometric:1.1.0")
 
     // Unit Tests
     testImplementation("junit:junit:4.13.2")

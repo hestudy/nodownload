@@ -22,7 +22,8 @@ data class BrowserTabInfo(
     val title: String,
     val url: String,
     val hasLoadedPage: Boolean,
-    val isActive: Boolean
+    val isActive: Boolean,
+    val isPrivate: Boolean = false
 ) {
     val displayTitle: String
         get() = when {
@@ -47,7 +48,8 @@ data class BrowserUiState(
     val useChromeUa: Boolean = true,
     val tabCount: Int = 1,
     val hasLoadedPage: Boolean = false,
-    val isBottomBarCollapsed: Boolean = false
+    val isBottomBarCollapsed: Boolean = false,
+    val isPrivateMode: Boolean = false
 )
 
 class BrowserController(
@@ -57,6 +59,7 @@ class BrowserController(
     private class TabEntry(
         val id: String = UUID.randomUUID().toString(),
         val session: GeckoSession,
+        val isPrivate: Boolean = false,
         var url: String = "",
         var title: String = "",
         var hasLoadedPage: Boolean = false,
@@ -88,8 +91,9 @@ class BrowserController(
         createNewTab(switchTo = true)
     }
 
-    fun createNewTab(switchTo: Boolean = true): GeckoSession {
+    fun createNewTab(switchTo: Boolean = true, isPrivate: Boolean = false): GeckoSession {
         val settings = GeckoSessionSettings.Builder()
+            .usePrivateMode(isPrivate)
             .apply {
                 if (_uiState.value.useChromeUa) {
                     userAgentOverride(GeckoRuntimeHolder.CHROME_MOBILE_UA)
@@ -98,7 +102,7 @@ class BrowserController(
             .build()
 
         val session = GeckoSession(settings).apply { open(runtime) }
-        val entry = TabEntry(session = session)
+        val entry = TabEntry(session = session, isPrivate = isPrivate)
         attachDelegates(entry)
         tabs.add(entry)
 
@@ -108,6 +112,25 @@ class BrowserController(
         }
         syncUiState(resetCollapse = switchTo)
         return session
+    }
+
+    fun togglePrivateMode() {
+        val currentlyPrivate = tabs.getOrNull(activeIndex)?.isPrivate == true
+        if (currentlyPrivate) {
+            val normalTab = tabs.firstOrNull { !it.isPrivate }
+            if (normalTab != null) {
+                switchToTab(normalTab.id)
+            } else {
+                createNewTab(switchTo = true, isPrivate = false)
+            }
+        } else {
+            val existingPrivate = tabs.firstOrNull { it.isPrivate }
+            if (existingPrivate != null) {
+                switchToTab(existingPrivate.id)
+            } else {
+                createNewTab(switchTo = true, isPrivate = true)
+            }
+        }
     }
 
     fun switchToTab(tabId: String) {
@@ -224,7 +247,8 @@ class BrowserController(
                 title = t.title,
                 url = t.url,
                 hasLoadedPage = t.hasLoadedPage,
-                isActive = i == activeIndex
+                isActive = i == activeIndex,
+                isPrivate = t.isPrivate
             )
         }
         _uiState.update { prev ->
@@ -239,6 +263,7 @@ class BrowserController(
                 canGoForward = active.canGoForward,
                 tabCount = tabs.size,
                 hasLoadedPage = active.hasLoadedPage,
+                isPrivateMode = active.isPrivate,
                 isBottomBarCollapsed = if (resetCollapse) false else prev.isBottomBarCollapsed
             )
         }

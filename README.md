@@ -19,15 +19,28 @@
 
 ### 3. Obsidian Dark 现代移动端 UI（Jetpack Compose + Material 3）
 - **单手浏览体验**：底部悬浮毛玻璃地址栏（支持滚动自动收起 / 一键展开、Chrome/Gecko UA 切换、物理回车键兼容）+ 右下角悬浮嗅探胶囊。
-- **多标签页预览面板**：2 列标签卡片网格展示页面标题、域名、站点色标与各标签已嗅探视频数，支持一键新建、切换与关闭。
+- **多标签页预览面板**：2 列标签卡片网格展示页面标题、域名、站点色标与各标签已嗅探视频数，支持普通 / 无痕标签一键新建、切换与关闭。
 - **离线视频库与相册同步**：下载完成后通过 `MediaStore` 自动写入 `Movies/noDownload/` 同步至系统相册；支持异步抽帧真实视频封面（避开片头黑屏，内存 + 磁盘双缓存）与内置 Media3 ExoPlayer 离线播放。
+
+### 4. 私密保险箱与无痕浏览
+- **无痕标签页与脱敏下载**：基于 GeckoView `usePrivateMode(true)` 隔离 Cookie 与浏览历史；无痕标签嗅探的视频默认走私密加密通道，前台通知栏自动脱敏隐藏标题，且不写入系统相册与公共下载列表。
+- **隐蔽入口与双重认证**：长按或连点 5 次「离线视频库」标题呼出保险箱；支持系统生物识别（指纹/面容）与 6 位 PIN 码（PBKDF2-HMAC-SHA256），并可选配**伪装诱饵密码**（输入诱饵 PIN 展示空保险箱）。
+- **整文件硬件绑定加密存储**：通过 `AndroidKeyStore` 硬件主密钥封装 256 位数据密钥；视频采用 `AES-256-CTR` 整文件加密（`.enc`，支持任意字节偏移随机 Seek），索引与缩略图采用 `AES-256-GCM` 加密；支持从离线库一键隐藏入库（同步删除相册公开副本）与一键移出恢复。
+- **零临时文件安全播放与防泄密**：自定义 Media3 `EncryptedFileDataSource` 实现纯内存流式解密播放；进入保险箱或无痕浏览时动态启用 `FLAG_SECURE` 禁止系统截屏与多任务预览泄露，切后台自动上锁并清空内存缓存，清单强制禁用系统云备份（`allowBackup="false"`）。
+
+### 5. 视频帧预览与 24 帧交互式故事板
+- **渐进式 A+B 帧预览引擎**：后台异步生成 `4×6`（24 帧）雪碧图缓存，拖动进度条直接裁切绘制实现 60fps 零延迟跟手预览；雪碧图就绪前自动通过单线程常驻 `RealtimeFrameExtractor` 实时抽帧兜底。
+- **密文零落盘抽帧**：通过自定义 `EncryptedMediaDataSource`（`android.media.MediaDataSource`）直接对保险箱 `.enc` 视频流式抽帧，生成的雪碧图经 `AES-256-GCM` 加密存为 `.senc`，磁盘全程不落明文。
+- **升级版全屏播放器 HUD**：自定义进度条 + 跟手悬浮帧预览气泡、倍速切换（`0.75x ~ 2.0x`）、±10 秒快进/快退，以及一键展开的 **24 帧全片故事板**（点击任意关键帧精准跳转）。
+- **卡片长按多帧巡览**：离线视频库与私密保险箱中的任意视频卡片均支持长按开启多帧循环预览（`多帧巡览` / `密文巡览`），轻点直接播放。
 
 ## 技术栈
 
 - **语言与 UI**：Kotlin 2.0、Jetpack Compose、Material 3
 - **浏览器内核**：Mozilla GeckoView (`geckoview-arm64-v8a`) + 内置 Manifest V2 WebExtension
 - **网络与并发**：OkHttp 4、Kotlin Coroutines、ForegroundService (`dataSync`)
-- **媒体处理与播放**：Android `MediaExtractor` / `MediaMuxer` / `MediaMetadataRetriever`、AndroidX Media3 ExoPlayer
+- **媒体处理与播放**：Android `MediaExtractor` / `MediaMuxer` / `MediaMetadataRetriever` / `MediaDataSource`、AndroidX Media3 ExoPlayer
+- **安全与隐私**：`AndroidKeyStore`、`AES-256-CTR` / `AES-256-GCM`、`PBKDF2WithHmacSHA256`、AndroidX `BiometricPrompt`、`FLAG_SECURE`
 
 ## 本地构建与测试
 

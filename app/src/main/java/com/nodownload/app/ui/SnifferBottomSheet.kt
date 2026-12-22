@@ -21,11 +21,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -55,11 +58,13 @@ private enum class SnifferFilter { ALL, M3U8, MP4 }
 @Composable
 fun SnifferBottomSheet(
     snifferState: SnifferUiState,
+    defaultPrivateDownload: Boolean,
     onDismiss: () -> Unit,
-    onStartDownload: (media: DetectedMedia, variant: Variant?) -> Unit
+    onStartDownload: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var filter by remember { mutableStateOf(SnifferFilter.ALL) }
+    var isPrivateDownload by remember(defaultPrivateDownload) { mutableStateOf(defaultPrivateDownload) }
 
     val m3u8Count = snifferState.items.count { it.type == MediaType.M3U8 }
     val mp4Count = snifferState.items.count { it.type == MediaType.MP4 }
@@ -123,6 +128,62 @@ fun SnifferBottomSheet(
                 }
             }
 
+            // Private Vault direct-download toggle (auto-enabled in Private Browsing mode)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (isPrivateDownload) ObsidianColors.Amber.copy(alpha = 0.12f)
+                        else Color.White.copy(alpha = 0.04f)
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (isPrivateDownload) ObsidianColors.Amber.copy(alpha = 0.4f) else ObsidianColors.BorderHairline,
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    .clickable { isPrivateDownload = !isPrivateDownload }
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = if (isPrivateDownload) ObsidianColors.Amber else ObsidianColors.TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "私密下载（AES-256 加密 · 不入相册）",
+                            color = if (isPrivateDownload) ObsidianColors.Amber else ObsidianColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (isPrivateDownload) "完成后直接加密入私密空间，通知栏与历史脱敏" else "普通下载将同步至系统相册 Movies/noDownload/",
+                            color = ObsidianColors.TextMuted,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+                Switch(
+                    checked = isPrivateDownload,
+                    onCheckedChange = { isPrivateDownload = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = ObsidianColors.Amber,
+                        uncheckedThumbColor = ObsidianColors.TextSecondary,
+                        uncheckedTrackColor = ObsidianColors.InteractiveSurface
+                    )
+                )
+            }
+
             // Filter Pills
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChipPill(
@@ -167,7 +228,7 @@ fun SnifferBottomSheet(
                             MasterM3u8HeroCard(
                                 media = item,
                                 onDownload = { variant ->
-                                    onStartDownload(item, variant)
+                                    onStartDownload(item, variant, isPrivateDownload)
                                     onDismiss()
                                 }
                             )
@@ -175,7 +236,7 @@ fun SnifferBottomSheet(
                             CompactMediaCard(
                                 media = item,
                                 onDownload = {
-                                    onStartDownload(item, null)
+                                    onStartDownload(item, null, isPrivateDownload)
                                     onDismiss()
                                 }
                             )

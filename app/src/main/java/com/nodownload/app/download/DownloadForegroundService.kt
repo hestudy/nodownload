@@ -55,14 +55,19 @@ class DownloadForegroundService : Service() {
                     stopSelf()
                 } else {
                     val primary = active.first()
+                    val hasPrivate = active.any { it.isPrivate }
                     val totalSpeed = active.sumOf { it.speedBytesPerSec }
                     val percent = (primary.progress * 100f).toInt().coerceIn(0, 100)
-                    val title = if (active.size == 1) {
-                        primary.title
-                    } else {
-                        "正在下载 ${active.size} 个视频"
+                    val title = when {
+                        hasPrivate -> "后台数据同步中"
+                        active.size == 1 -> primary.title
+                        else -> "正在下载 ${active.size} 个视频"
                     }
-                    val detail = "${primary.statusDetail} · ${Formatters.formatSpeed(totalSpeed)}"
+                    val detail = if (hasPrivate) {
+                        "正在处理队列 (${percent}%) · ${Formatters.formatSpeed(totalSpeed)}"
+                    } else {
+                        "${primary.statusDetail} · ${Formatters.formatSpeed(totalSpeed)}"
+                    }
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(
                         NOTIFICATION_ID,

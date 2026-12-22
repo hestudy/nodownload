@@ -148,7 +148,9 @@ fun BrowserScreen(
                 if (!browserState.hasLoadedPage) {
                     StartPageOverlay(
                         useChromeUa = browserState.useChromeUa,
+                        isPrivateMode = browserState.isPrivateMode,
                         onToggleUa = { controller.toggleChromeUa() },
+                        onTogglePrivate = { controller.togglePrivateMode() },
                         onNavigate = { target ->
                             urlInput = target
                             controller.loadInput(target)
@@ -265,8 +267,11 @@ fun BrowserScreen(
         ) {
         Surface(
             shape = RoundedCornerShape(22.dp),
-            color = ObsidianColors.ElevatedCard.copy(alpha = 0.94f),
-            border = BorderStroke(1.dp, ObsidianColors.BorderBright),
+            color = if (browserState.isPrivateMode) Color(0xF21B1528) else ObsidianColors.ElevatedCard.copy(alpha = 0.94f),
+            border = BorderStroke(
+                1.dp,
+                if (browserState.isPrivateMode) Color(0xFF9333EA).copy(alpha = 0.55f) else ObsidianColors.BorderBright
+            ),
             shadowElevation = 18.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -482,6 +487,19 @@ fun BrowserScreen(
                             DropdownMenuItem(
                                 text = {
                                     Text(
+                                        text = if (browserState.isPrivateMode) "退出无痕模式" else "开启无痕浏览（自动私密下载）",
+                                        color = if (browserState.isPrivateMode) ObsidianColors.Amber else Color(0xFFC084FC),
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    controller.togglePrivateMode()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
                                         text = if (browserState.useChromeUa) "当前 UA：Chrome (点击切 Gecko)" else "当前 UA：Gecko (点击切 Chrome)",
                                         color = ObsidianColors.TextPrimary,
                                         fontSize = 13.sp
@@ -536,7 +554,9 @@ fun BrowserScreen(
 @Composable
 private fun StartPageOverlay(
     useChromeUa: Boolean,
+    isPrivateMode: Boolean,
     onToggleUa: () -> Unit,
+    onTogglePrivate: () -> Unit,
     onNavigate: (String) -> Unit,
     onOpenLibrary: () -> Unit
 ) {
@@ -571,19 +591,38 @@ private fun StartPageOverlay(
                     color = ObsidianColors.TextSecondary
                 )
             }
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = ObsidianColors.InteractiveSurface,
-                border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
-                modifier = Modifier.clickable(onClick = onToggleUa)
-            ) {
-                Text(
-                    text = if (useChromeUa) "Chrome UA" else "Gecko UA",
-                    color = ObsidianColors.Cyan,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isPrivateMode) Color(0xFF7C3AED).copy(alpha = 0.25f) else ObsidianColors.InteractiveSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPrivateMode) Color(0xFFC084FC).copy(alpha = 0.6f) else ObsidianColors.BorderHairline
+                    ),
+                    modifier = Modifier.clickable(onClick = onTogglePrivate)
+                ) {
+                    Text(
+                        text = if (isPrivateMode) "无痕中" else "无痕",
+                        color = if (isPrivateMode) Color(0xFFD8B4FE) else ObsidianColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = ObsidianColors.InteractiveSurface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
+                    modifier = Modifier.clickable(onClick = onToggleUa)
+                ) {
+                    Text(
+                        text = if (useChromeUa) "Chrome UA" else "Gecko UA",
+                        color = ObsidianColors.Cyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
             }
         }
 

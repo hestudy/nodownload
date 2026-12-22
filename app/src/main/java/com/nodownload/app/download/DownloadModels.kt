@@ -30,6 +30,7 @@ data class DownloadTask(
     val totalSegments: Int = 0,
     val isAesEncrypted: Boolean = false,
     val isFmp4: Boolean = false,
+    val isPrivate: Boolean = false,
     val speedBytesPerSec: Long = 0L,
     val statusDetail: String = "等待下载",
     val outputFilePath: String? = null,
