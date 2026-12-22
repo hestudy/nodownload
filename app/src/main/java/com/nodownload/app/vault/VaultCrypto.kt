@@ -57,6 +57,7 @@ object VaultCipher {
      */
     fun computeCtrIv(baseIv: ByteArray, blockIndex: Long): ByteArray {
         require(baseIv.size == 16) { "CTR IV must be 16 bytes" }
+        require(blockIndex >= 0L) { "CTR blockIndex must be non-negative" }
         val out = baseIv.copyOf()
         var carry = blockIndex
         var idx = 15
@@ -73,6 +74,7 @@ object VaultCipher {
      * Creates an AES-256-CTR Cipher aligned to an exact arbitrary byte position in the plaintext stream.
      */
     fun createCtrCipherAtOffset(keyBytes: ByteArray, baseIv: ByteArray, byteOffset: Long): Cipher {
+        require(byteOffset >= 0L) { "byteOffset must be non-negative" }
         val blockIndex = byteOffset / 16L
         val intraBlockOffset = (byteOffset % 16L).toInt()
         val counterIv = computeCtrIv(baseIv, blockIndex)
@@ -166,7 +168,7 @@ object VaultCipher {
     }
 
     fun decryptGcm(blob: ByteArray, keyBytes: ByteArray): ByteArray {
-        require(blob.size > GCM_IV_SIZE + 16) { "Corrupt GCM blob" }
+        require(blob.size >= GCM_IV_SIZE + 16) { "Corrupt GCM blob" }
         val iv = blob.copyOfRange(0, GCM_IV_SIZE)
         val ciphertext = blob.copyOfRange(GCM_IV_SIZE, blob.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -94,6 +95,7 @@ fun BrowserScreen(
     updateVersionBadge: String?,
     updateDownloadPercent: Int?,
     onCheckUpdate: () -> Unit,
+    onCopyCurrentUrl: (String) -> Unit,
     onOpenSnifferSheet: () -> Unit,
     onOpenTabSwitcher: () -> Unit,
     onOpenDownloads: () -> Unit,
@@ -111,32 +113,43 @@ fun BrowserScreen(
         }
     }
 
-    val showBottomDock = !browserState.isBottomBarCollapsed && (!isImeVisible || isUrlFocused)
+    val showBottomDock = !browserState.isWebFullscreen &&
+        !browserState.isBottomBarCollapsed &&
+        (!isImeVisible || isUrlFocused)
     val compactForUrlEditing = isUrlFocused && isImeVisible
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianColors.Canvas)
-            .statusBarsPadding()
-            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+            .then(
+                if (browserState.isWebFullscreen) {
+                    Modifier
+                } else {
+                    Modifier
+                        .statusBarsPadding()
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                }
+            )
     ) {
         // Vertical layout: Viewport strictly ABOVE the docked bottom bar (0px webpage obstruction)
         Column(modifier = Modifier.fillMaxSize()) {
             // 1. Top hairline Gecko loading indicator
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .background(Color.White.copy(alpha = 0.04f))
-            ) {
-                if (browserState.isLoading && browserState.progress in 1..99) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(browserState.progress / 100f)
-                            .height(2.5.dp)
-                            .background(ObsidianColors.PrimaryGradient)
-                    )
+            if (!browserState.isWebFullscreen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                        .background(Color.White.copy(alpha = 0.04f))
+                ) {
+                    if (browserState.isLoading && browserState.progress in 1..99) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(browserState.progress / 100f)
+                                .height(2.5.dp)
+                                .background(ObsidianColors.PrimaryGradient)
+                        )
+                    }
                 }
             }
 
@@ -557,7 +570,19 @@ fun BrowserScreen(
                                     onOpenSnifferSheet()
                                 }
                             )
-                            if (browserState.hasLoadedPage) {
+                            if (browserState.hasLoadedPage && browserState.currentUrl.isNotBlank()) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text("复制当前网址", color = ObsidianColors.TextPrimary, fontSize = 13.sp)
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.ContentCopy, null, tint = ObsidianColors.Cyan, modifier = Modifier.size(16.dp))
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onCopyCurrentUrl(browserState.currentUrl)
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = {
                                         Text("收起底部地址栏", color = ObsidianColors.TextSecondary, fontSize = 13.sp)
@@ -592,7 +617,7 @@ fun BrowserScreen(
 
         // 4. Compact translucent corner handle ONLY when Bottom Bar is collapsed during fullscreen scroll
         AnimatedVisibility(
-            visible = browserState.isBottomBarCollapsed && !isImeVisible,
+            visible = !browserState.isWebFullscreen && browserState.isBottomBarCollapsed && !isImeVisible,
             enter = fadeIn() + scaleIn(initialScale = 0.85f),
             exit = fadeOut() + scaleOut(targetScale = 0.85f),
             modifier = Modifier

@@ -18,7 +18,8 @@ sealed interface M3u8Playlist {
     data class Media(
         val segments: List<Segment>,
         val initMapUrl: String? = null,
-        val totalDurationSec: Double = segments.sumOf { it.durationSec }
+        val totalDurationSec: Double = segments.sumOf { it.durationSec },
+        val isLiveStream: Boolean = false
     ) : M3u8Playlist {
         val isFmp4: Boolean get() = initMapUrl != null
         val hasAesEncryption: Boolean get() = segments.any { it.key != null }

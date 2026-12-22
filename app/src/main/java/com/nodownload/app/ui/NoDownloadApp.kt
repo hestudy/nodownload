@@ -1,5 +1,8 @@
 package com.nodownload.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -82,13 +85,18 @@ fun NoDownloadApp(
     previewEngine: VideoFramePreviewEngine,
     vaultRepository: VaultRepository,
     appUpdateManager: AppUpdateManager,
-    onSecureScreenChanged: (Boolean) -> Unit
+    onSecureScreenChanged: (Boolean) -> Unit,
+    onKeepScreenOnChanged: (Boolean) -> Unit,
+    onImmersiveLandscapeChanged: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val browserState by browserController.uiState.collectAsState()
+    val pendingPrompt by browserController.pendingPrompt.collectAsState()
+    val pendingContextMenu by browserController.pendingContextMenu.collectAsState()
+    val browserNotice by browserController.noticeEvent.collectAsState()
     val snifferState by mediaRepository.state.collectAsState()
     val tabSniffedCounts by mediaRepository.tabSniffedCounts.collectAsState()
     val tasks by downloadManager.tasks.collectAsState()
@@ -107,6 +115,7 @@ fun NoDownloadApp(
     var showConcurrencySheet by remember { mutableStateOf(false) }
     var showVaultUnlockDialog by remember { mutableStateOf(false) }
     var playingMedia by remember { mutableStateOf<PlayingMedia?>(null) }
+    var playerLandscape by remember { mutableStateOf(false) }
     var lastPlayed by remember { mutableStateOf<LibraryVideo?>(null) }
 
     val isVaultUnlocked = vaultMode != VaultMode.LOCKED
@@ -117,8 +126,33 @@ fun NoDownloadApp(
         browserState.isPrivateMode ||
         playingMedia?.isEncryptedVault == true
 
+    val needKeepScreenOn = browserState.isWebFullscreen || playingMedia != null
+    val needImmersiveLandscape = browserState.isWebFullscreen || (playingMedia != null && playerLandscape)
+
     LaunchedEffect(needSecureFlag) {
         onSecureScreenChanged(needSecureFlag)
+    }
+
+    LaunchedEffect(needKeepScreenOn) {
+        onKeepScreenOnChanged(needKeepScreenOn)
+    }
+
+    LaunchedEffect(needImmersiveLandscape) {
+        onImmersiveLandscapeChanged(needImmersiveLandscape)
+    }
+
+    LaunchedEffect(browserNotice) {
+        val msg = browserNotice
+        if (!msg.isNullOrBlank()) {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            browserController.consumeNoticeEvent()
+        }
+    }
+
+    fun copyTextToClipboard(label: String, text: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(context, "已复制链接", Toast.LENGTH_SHORT).show()
     }
 
     // Auto-lock Private Vault immediately when app moves to background
@@ -144,8 +178,14 @@ fun NoDownloadApp(
         "$mode · M3U8 $m3u8 / MP4 $mp4"
     }
 
-    BackHandler(enabled = isVaultUnlocked || destination != AppDestination.BROWSER || browserState.canGoBack) {
+    BackHandler(
+        enabled = browserState.isWebFullscreen ||
+            isVaultUnlocked ||
+            destination != AppDestination.BROWSER ||
+            browserState.canGoBack
+    ) {
         when {
+            browserState.isWebFullscreen -> browserController.exitWebFullscreen()
             isVaultUnlocked -> vaultRepository.lock()
             destination != AppDestination.BROWSER -> destination = AppDestination.BROWSER
             browserState.canGoBack -> browserController.goBack()
@@ -205,6 +245,7 @@ fun NoDownloadApp(
                                 appUpdateManager.checkForUpdates(silent = false)
                             }
                         },
+                        onCopyCurrentUrl = { url -> copyTextToClipboard("url", url) },
                         onOpenSnifferSheet = { showSnifferSheet = true },
                         onOpenTabSwitcher = { showTabSwitcher = true },
                         onOpenDownloads = { destination = AppDestination.DOWNLOADS },
@@ -309,19 +350,25 @@ fun NoDownloadApp(
             snifferState = snifferState,
             defaultPrivateDownload = browserState.isPrivateMode,
             onDismiss = { showSnifferSheet = false },
+            onClearAll = {
+                mediaRepository.clearForNewPage(browserState.activeTabId)
+                Toast.makeText(context, "已清空当前标签页嗅探记录", Toast.LENGTH_SHORT).show()
+            },
             onStartDownload = { media, variant, isPrivate ->
-                downloadManager.enqueue(
+                val enqueueResult = downloadManager.enqueue(
                     media = media,
                     overrideUrl = variant?.url,
                     audioUrl = variant?.audioUrl,
                     qualityLabel = variant?.displayQuality,
                     isPrivate = isPrivate
                 )
-                Toast.makeText(
-                    context,
-                    if (isPrivate) "已开启私密加密下载（不入相册）" else "已开始下载：${media.displayTitle}",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val msg = when {
+                    enqueueResult.alreadyActive -> "该视频已在下载队列中"
+                    enqueueResult.errorMessage != null -> enqueueResult.errorMessage
+                    isPrivate -> "已开启私密加密下载（不入相册）"
+                    else -> "已开始下载：${media.displayTitle}"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
         )
     }
@@ -369,6 +416,24 @@ fun NoDownloadApp(
         )
     }
 
+    pendingPrompt?.let { promptReq ->
+        WebPromptDialog(
+            request = promptReq,
+            onResolved = { browserController.clearPendingPrompt() }
+        )
+    }
+
+    pendingContextMenu?.let { menuReq ->
+        WebContextMenuDialog(
+            request = menuReq,
+            onOpenInNewTab = { url, isPrivate ->
+                browserController.openUrlInNewTab(url, isPrivate)
+            },
+            onCopyLink = { url -> copyTextToClipboard("link", url) },
+            onDismiss = { browserController.clearContextMenu() }
+        )
+    }
+
     playingMedia?.let { media ->
         VideoPlayerDialog(
             title = media.title,
@@ -378,7 +443,12 @@ fun NoDownloadApp(
             isEncryptedVault = media.isEncryptedVault,
             vaultKeyBytes = if (media.isEncryptedVault) vaultRepository.dataKey() else null,
             vaultVideoId = media.vaultVideoId,
-            onDismiss = { playingMedia = null }
+            isLandscape = playerLandscape,
+            onToggleLandscape = { playerLandscape = !playerLandscape },
+            onDismiss = {
+                playerLandscape = false
+                playingMedia = null
+            }
         )
     }
 }

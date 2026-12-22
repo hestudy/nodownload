@@ -39,14 +39,14 @@ interface VideoRemuxer {
  */
 class AndroidMediaMuxerRemuxer : VideoRemuxer {
 
-    private class TrackPtsNormalizer(private val defaultStepUs: Long) {
+    internal class TrackPtsNormalizer(private val defaultStepUs: Long) {
         private var lastRawPts: Long = -1L
         private var lastOutPts: Long = -1L
         private var offsetUs: Long = 0L
 
         fun normalize(rawPtsUs: Long): Long {
             val safeRaw = rawPtsUs.coerceAtLeast(0L)
-            if (lastRawPts >= 0L && safeRaw + 500_000L < lastRawPts) {
+            if (lastRawPts >= 0L && lastRawPts > safeRaw && (lastRawPts - safeRaw) > 500_000L) {
                 // Backward jump across #EXT-X-DISCONTINUITY: shift offset smoothly forward
                 offsetUs = (lastOutPts + defaultStepUs) - safeRaw
             }

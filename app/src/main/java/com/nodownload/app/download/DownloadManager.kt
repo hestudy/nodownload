@@ -27,6 +27,12 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+data class EnqueueResult(
+    val taskId: String?,
+    val alreadyActive: Boolean = false,
+    val errorMessage: String? = null
+)
+
 class DownloadManager(
     private val context: Context,
     private val okHttpClient: OkHttpClient,
@@ -41,6 +47,7 @@ class DownloadManager(
     private val workRoot: File = File(context.cacheDir, "download_work").apply { mkdirs() }
     private val tasksStoreFile: File = File(context.filesDir, "download_tasks.json")
     private val runningJobs = ConcurrentHashMap<String, Job>()
+    private val taskGenerations = ConcurrentHashMap<String, Long>()
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
@@ -50,6 +57,7 @@ class DownloadManager(
 
     init {
         loadPersistedTasks()
+        cleanupOrphanWorkDirs()
         refreshLibrary()
     }
 
@@ -59,8 +67,26 @@ class DownloadManager(
         audioUrl: String? = null,
         qualityLabel: String? = null,
         isPrivate: Boolean = false
-    ): String {
+    ): EnqueueResult {
         val targetUrl = overrideUrl ?: media.url
+        val targetCanonical = DetectedMedia.canonicalizeUrl(media.type, targetUrl)
+        val duplicate = _tasks.value.firstOrNull { existing ->
+            existing.isActive &&
+                existing.isPrivate == isPrivate &&
+                DetectedMedia.canonicalizeUrl(existing.type, existing.url) == targetCanonical
+        }
+        if (duplicate != null) {
+            return EnqueueResult(taskId = duplicate.id, alreadyActive = true)
+        }
+
+        val spaceError = checkDiskSpaceError(
+            expectedBytes = media.contentLength ?: -1L,
+            isM3u8 = media.type == MediaType.M3U8
+        )
+        if (spaceError != null) {
+            return EnqueueResult(taskId = null, errorMessage = spaceError)
+        }
+
         val task = DownloadTask(
             title = media.displayTitle,
             url = targetUrl,
@@ -83,7 +109,39 @@ class DownloadManager(
         _tasks.update { listOf(task) + it }
         persistTasks()
         startTask(task.id)
-        return task.id
+        return EnqueueResult(taskId = task.id)
+    }
+
+    private fun cleanupOrphanWorkDirs() {
+        scope.launch {
+            runCatching {
+                val activeIds = _tasks.value
+                    .filter { it.status != DownloadStatus.COMPLETED }
+                    .map { it.id }
+                    .toSet()
+                workRoot.listFiles()?.forEach { child ->
+                    if (child.name !in activeIds) {
+                        child.deleteRecursively()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun checkDiskSpaceError(expectedBytes: Long, isM3u8: Boolean): String? {
+        val usable = workRoot.usableSpace
+        if (usable <= 0L) return null
+        val required = if (expectedBytes > 0L) {
+            val multiplier = if (isM3u8) 2L else 1L
+            expectedBytes * multiplier + MIN_DISK_BUFFER_BYTES
+        } else {
+            MIN_UNKNOWN_SIZE_DISK_BYTES
+        }
+        return if (usable < required) {
+            "可用存储空间不足（剩余 ${Formatters.formatBytes(usable)}，需预留约 ${Formatters.formatBytes(required)}）"
+        } else {
+            null
+        }
     }
 
     fun hideLibraryVideoToVault(video: LibraryVideo, onComplete: (Result<Unit>) -> Unit = {}) {
@@ -111,32 +169,36 @@ class DownloadManager(
     fun startTask(taskId: String) {
         if (runningJobs[taskId]?.isActive == true) return
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
-        if (task.status == DownloadStatus.COMPLETED) return
+        if (DownloadStateMachine.transition(task.status, DownloadEvent.START) == null) return
+
+        val runGen = nextGeneration(taskId)
+        updateTaskByEvent(taskId, DownloadEvent.START, expectedGen = runGen) {
+            it.copy(errorMessage = null)
+        }
 
         runCatching { DownloadForegroundService.start(context) }
 
         val job = scope.launch {
             try {
+                checkDiskSpaceError(task.totalBytes, task.type == MediaType.M3U8)?.let { err ->
+                    throw IllegalStateException(err)
+                }
                 if (task.type == MediaType.M3U8) {
-                    executeM3u8(task)
+                    executeM3u8(task, runGen)
                 } else {
-                    executeMp4(task)
+                    executeMp4(task, runGen)
                 }
             } catch (_: CancellationException) {
-                updateTask(taskId) {
-                    if (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED) {
-                        it.copy(
-                            status = DownloadStatus.PAUSED,
-                            speedBytesPerSec = 0L,
-                            statusDetail = "已暂停（断点已保存）"
-                        )
-                    } else it
+                updateTaskByEvent(taskId, DownloadEvent.PAUSE, expectedGen = runGen) {
+                    it.copy(
+                        speedBytesPerSec = 0L,
+                        statusDetail = "已暂停（断点已保存）"
+                    )
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Download failed for ${task.title}", t)
-                updateTask(taskId) {
+                updateTaskByEvent(taskId, DownloadEvent.FAIL, expectedGen = runGen) {
                     it.copy(
-                        status = DownloadStatus.FAILED,
                         speedBytesPerSec = 0L,
                         errorMessage = t.message ?: "下载失败",
                         statusDetail = "失败：${t.message ?: "网络异常"}"
@@ -151,9 +213,9 @@ class DownloadManager(
     }
 
     fun pauseTask(taskId: String) {
-        updateTask(taskId) {
+        nextGeneration(taskId)
+        updateTaskByEvent(taskId, DownloadEvent.PAUSE) {
             it.copy(
-                status = DownloadStatus.PAUSED,
                 speedBytesPerSec = 0L,
                 statusDetail = "已暂停（断点已保存）"
             )
@@ -163,9 +225,11 @@ class DownloadManager(
     }
 
     fun deleteTask(taskId: String) {
+        nextGeneration(taskId)
         runningJobs.remove(taskId)?.cancel()
         val task = _tasks.value.firstOrNull { it.id == taskId }
         _tasks.update { it.filterNot { item -> item.id == taskId } }
+        taskGenerations.remove(taskId)
         File(workRoot, taskId).deleteRecursively()
         if (task?.status != DownloadStatus.COMPLETED && !task?.outputFilePath.isNullOrBlank()) {
             File(task!!.outputFilePath!!).delete()
@@ -206,15 +270,15 @@ class DownloadManager(
         }
     }
 
-    private suspend fun executeM3u8(task: DownloadTask) {
+    private suspend fun executeM3u8(task: DownloadTask, runGen: Long) {
         val workDir = File(workRoot, task.id).apply { mkdirs() }
         val hasAudioTrack = !task.audioUrl.isNullOrBlank()
         val videoDir = if (hasAudioTrack) File(workDir, "video").apply { mkdirs() } else workDir
         val m3u8Concurrency = settingsStore.effectiveM3u8Concurrency()
         val m3u8Downloader = M3u8Downloader(okHttpClient, concurrency = m3u8Concurrency)
 
-        updateTask(task.id) {
-            it.copy(status = DownloadStatus.DOWNLOADING, statusDetail = "解析 M3U8 索引 ($m3u8Concurrency 协程)...")
+        updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
+            it.copy(statusDetail = "解析 M3U8 索引 ($m3u8Concurrency 协程)...")
         }
 
         val rawVideoPlaylist = m3u8Downloader.resolveMediaPlaylist(
@@ -228,7 +292,7 @@ class DownloadManager(
             "（已跳过 ${filtered.removedSegmentCount} 个插播广告分片）"
         } else ""
 
-        updateTask(task.id) {
+        updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
             it.copy(
                 totalSegments = videoPlaylist.segments.size,
                 isAesEncrypted = videoPlaylist.hasAesEncryption,
@@ -248,9 +312,8 @@ class DownloadManager(
                 if (p.isAesEncrypted) append(" · AES-128 解密中")
                 else if (p.isFmp4) append(" · fMP4 流")
             }
-            updateTask(task.id) {
+            updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
                 it.copy(
-                    status = DownloadStatus.DOWNLOADING,
                     completedSegments = p.completedSegments,
                     totalSegments = p.totalSegments,
                     downloadedBytes = p.downloadedBytes,
@@ -263,7 +326,7 @@ class DownloadManager(
 
         val audioResult = if (hasAudioTrack) {
             val audioDir = File(workDir, "audio").apply { mkdirs() }
-            updateTask(task.id) {
+            updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
                 it.copy(statusDetail = "解析伴随音轨 M3U8...")
             }
             val audioPlaylist = m3u8Downloader.resolveMediaPlaylist(
@@ -276,9 +339,8 @@ class DownloadManager(
                 headers = task.headers,
                 workDir = audioDir
             ) { p ->
-                updateTask(task.id) {
+                updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
                     it.copy(
-                        status = DownloadStatus.DOWNLOADING,
                         downloadedBytes = videoResult.totalBytes + p.downloadedBytes,
                         speedBytesPerSec = p.speedBytesPerSec,
                         progress = 0.7f + (p.completedSegments.toFloat() / p.totalSegments.coerceAtLeast(1)) * 0.2f,
@@ -288,9 +350,8 @@ class DownloadManager(
             }
         } else null
 
-        updateTask(task.id) {
+        updateTaskByEvent(task.id, DownloadEvent.ENTER_REMUX, expectedGen = runGen) {
             it.copy(
-                status = DownloadStatus.REMUXING,
                 speedBytesPerSec = 0L,
                 progress = 0.9f,
                 statusDetail = if (audioResult != null) "无损音视频合流 MP4 中..." else "无损封装 MP4 中..."
@@ -307,7 +368,7 @@ class DownloadManager(
                 workDir = workDir,
                 outputMp4 = tempMp4
             ) { muxProgress ->
-                updateTask(task.id) {
+                updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
                     it.copy(
                         progress = 0.9f + muxProgress * 0.09f,
                         statusDetail = "无损音视频合流 MP4 (${(muxProgress * 100).toInt()}%)..."
@@ -321,7 +382,7 @@ class DownloadManager(
                 workDir = workDir,
                 outputMp4 = tempMp4
             ) { muxProgress ->
-                updateTask(task.id) {
+                updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
                     it.copy(
                         progress = 0.9f + muxProgress * 0.09f,
                         statusDetail = "无损封装 MP4 (${(muxProgress * 100).toInt()}%)..."
@@ -330,17 +391,17 @@ class DownloadManager(
             }
         }
 
-        finalizeOutput(task, tempMp4, workDir)
+        finalizeOutput(task, tempMp4, workDir, runGen)
     }
 
-    private suspend fun executeMp4(task: DownloadTask) {
+    private suspend fun executeMp4(task: DownloadTask, runGen: Long) {
         val workDir = File(workRoot, task.id).apply { mkdirs() }
         val tempMp4 = File(workDir, "raw.mp4")
         val mp4Threads = settingsStore.effectiveMp4Threads()
         val mp4Downloader = Mp4Downloader(okHttpClient, chunkCount = mp4Threads)
 
-        updateTask(task.id) {
-            it.copy(status = DownloadStatus.DOWNLOADING, statusDetail = "探测 Range 多线程支持 ($mp4Threads 线程)...")
+        updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
+            it.copy(statusDetail = "探测 Range 多线程支持 ($mp4Threads 线程)...")
         }
 
         mp4Downloader.download(
@@ -352,9 +413,8 @@ class DownloadManager(
             val progress = if (p.totalBytes > 0L) {
                 (p.downloadedBytes.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 0.98f)
             } else 0f
-            updateTask(task.id) {
+            updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
                 it.copy(
-                    status = DownloadStatus.DOWNLOADING,
                     downloadedBytes = p.downloadedBytes,
                     totalBytes = p.totalBytes,
                     speedBytesPerSec = p.speedBytesPerSec,
@@ -368,17 +428,18 @@ class DownloadManager(
             }
         }
 
-        finalizeOutput(task, tempMp4, workDir)
+        finalizeOutput(task, tempMp4, workDir, runGen)
     }
 
-    private suspend fun finalizeOutput(task: DownloadTask, tempMp4: File, workDir: File) {
+    private suspend fun finalizeOutput(task: DownloadTask, tempMp4: File, workDir: File, runGen: Long) {
         if (task.isPrivate) {
-            updateTask(task.id) {
-                it.copy(status = DownloadStatus.REMUXING, statusDetail = "AES-256 加密写入私密空间...")
+            updateTaskByEvent(task.id, DownloadEvent.ENTER_REMUX, expectedGen = runGen) {
+                it.copy(statusDetail = "AES-256 加密写入私密空间...")
             }
             vaultRepository.ingestMp4Directly(tempMp4, task.title, task.qualityLabel)
             workDir.deleteRecursively()
             _tasks.update { list -> list.filterNot { it.id == task.id } }
+            taskGenerations.remove(task.id)
             persistTasks()
             return
         }
@@ -386,9 +447,8 @@ class DownloadManager(
         val exported = exporter.exportToGallery(tempMp4, task.title)
         workDir.deleteRecursively()
 
-        updateTask(task.id) {
+        updateTaskByEvent(task.id, DownloadEvent.COMPLETE, expectedGen = runGen) {
             it.copy(
-                status = DownloadStatus.COMPLETED,
                 progress = 1f,
                 downloadedBytes = exported.localFile.length(),
                 totalBytes = exported.localFile.length(),
@@ -401,9 +461,30 @@ class DownloadManager(
         refreshLibrary()
     }
 
-    private fun updateTask(taskId: String, transform: (DownloadTask) -> DownloadTask) {
+    private fun nextGeneration(taskId: String): Long {
+        return taskGenerations.compute(taskId) { _, prev -> (prev ?: 0L) + 1L } ?: 1L
+    }
+
+    private fun updateTaskByEvent(
+        taskId: String,
+        event: DownloadEvent,
+        expectedGen: Long? = null,
+        transform: (DownloadTask) -> DownloadTask
+    ) {
+        if (expectedGen != null && taskGenerations[taskId] != expectedGen) return
         _tasks.update { list ->
-            list.map { if (it.id == taskId) transform(it) else it }
+            list.map { item ->
+                if (item.id != taskId) {
+                    item
+                } else {
+                    val nextStatus = DownloadStateMachine.transition(item.status, event)
+                    if (nextStatus == null) {
+                        item
+                    } else {
+                        transform(item).copy(status = nextStatus)
+                    }
+                }
+            }
         }
     }
 
@@ -450,10 +531,8 @@ class DownloadManager(
                     val rawStatus = runCatching { DownloadStatus.valueOf(o.getString("status")) }
                         .getOrDefault(DownloadStatus.PAUSED)
                     // Any active task interrupted by process death resumes cleanly as PAUSED
-                    val safeStatus = if (rawStatus == DownloadStatus.DOWNLOADING ||
-                        rawStatus == DownloadStatus.QUEUED ||
-                        rawStatus == DownloadStatus.REMUXING
-                    ) DownloadStatus.PAUSED else rawStatus
+                    val safeStatus = DownloadStateMachine.transition(rawStatus, DownloadEvent.PROCESS_RESTART)
+                        ?: DownloadStatus.PAUSED
 
                     val headersObj = o.optJSONObject("headers")
                     val headers = buildMap {
@@ -491,5 +570,7 @@ class DownloadManager(
 
     companion object {
         private const val TAG = "DownloadManager"
+        private const val MIN_DISK_BUFFER_BYTES = 50L * 1024L * 1024L
+        private const val MIN_UNKNOWN_SIZE_DISK_BYTES = 180L * 1024L * 1024L
     }
 }

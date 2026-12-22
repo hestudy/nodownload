@@ -9,18 +9,19 @@
 ### 1. 内核级流媒体嗅探（GeckoView + 内置 MV2 WebExtension）
 - **跨 `<iframe>` 全量拦截**：通过 [assets/sniffer/background.js](app/src/main/assets/sniffer/background.js) 监听 `webRequest.onSendHeaders` 与 `onHeadersReceived`，完整快照 `Cookie / Referer / Origin / User-Agent` 与鉴权请求头。
 - **被动截获防 Token 失效**：使用 `filterResponseData` 透传读取 `#EXTM3U` 正文，避免二次请求导致一次性 Token 失效；支持**无后缀 / 混淆 MIME 的 M3U8 首包探测**（非 M3U8 立即 `disconnect()` 零开销放行）。
-- **智能去重与子流折叠**：自动滤除 `< 500 KB` 贴片广告/短预览；Master Playlist 就位时自动折叠下属子视频/子音频 M3U8，按标签页独立隔离嗅探记录。
+- **智能去重、切集分组与直播识别**：自动滤除 `< 500 KB` 贴片广告/短预览；Master Playlist 就位时自动折叠下属子流；同域名切集时自动区分「当前页 / 历史页」并支持一键清空，实时直播流（无 `#EXT-X-ENDLIST`）自动标注提醒。
+- **网页兼容性与交互完善**：默认原生一致的 Gecko/Firefox 移动版 UA（支持一键切换 Chrome UA）；内置唤端协议拦截（`intent://` 自动提取 `browser_fallback_url` 留存浏览器内打开）、网页视频全屏自动横屏、原生 Obsidian Dark 风格 JS 弹窗与 `<select>` 下拉框、以及长按链接菜单与一键复制网址。
 
 ### 2. MP4 + M3U8 并发下载与防盗链对抗
 - **M3U8 引擎**：协程并发拉取分片、断点续传、支持 `#EXT-X-MAP`（fMP4）、**AES-128-CBC 自动解密**（兼容显式 IV 与 `MEDIA-SEQUENCE` 默认 IV）、**伪装 PNG / JPEG / GIF 文件头加解密前后双向剥离**，以及基于 `#EXT-X-DISCONTINUITY` 的中途插播广告分片过滤。
 - **HLS 音视频分轨无损合流**：解析 `#EXT-X-MEDIA:TYPE=AUDIO` 独立音轨，基于 Android 原生 `MediaExtractor + MediaMuxer` 按时间戳双轨交织写入并平滑补偿断点 PTS，无损封装为标准有声 `.mp4`。
 - **MP4 引擎**：自动探测 `Range` 支持，多线程分片并发下载并持久化断点进度，不支持 `206` 时自动降级单流。
-- **智能并发推荐与自定义**：实时评估当前网络类型（高速 Wi-Fi / Wi-Fi / 蜂窝 / 计费状态 / 估计下行带宽）与设备硬件（CPU 核心数、内存、省电模式），自动推荐最佳 M3U8 协程数与 MP4 线程数，亦支持手动滑块微调。
+- **智能并发推荐与下载健壮性**：实时评估当前网络与设备硬件推荐最佳 M3U8 协程数与 MP4 线程数（支持滑块自定义）；内置纯函数下载状态机防并发竞态、重复任务自动去重、入队前磁盘空间预检、启动自动清理孤儿临时分片目录，以及下载页电池优化引导。
 
 ### 3. Obsidian Dark 现代移动端 UI（Jetpack Compose + Material 3）
-- **单手浏览体验**：底部悬浮毛玻璃地址栏（支持滚动自动收起 / 一键展开、Chrome/Gecko UA 切换、物理回车键兼容）+ 右下角悬浮嗅探胶囊。
+- **无遮挡单手浏览体验**：底部紧凑停靠地址栏（紧贴视口下方 0 像素遮挡网页，支持滚动防抖自动收起、软键盘自动避让、一键清空与复制网址），嗅探到视频时在底栏内嵌高亮渐变下载按钮（`↓ N`）。
 - **多标签页预览面板**：2 列标签卡片网格展示页面标题、域名、站点色标与各标签已嗅探视频数，支持普通 / 无痕标签一键新建、切换与关闭。
-- **离线视频库与相册同步**：下载完成后通过 `MediaStore` 自动写入 `Movies/noDownload/` 同步至系统相册；支持异步抽帧真实视频封面（避开片头黑屏，内存 + 磁盘双缓存）与内置 Media3 ExoPlayer 离线播放。
+- **离线视频库与增强播放器**：下载完成后通过 `MediaStore` 自动写入 `Movies/noDownload/` 同步至系统相册；支持真实视频封面抽帧与内置 Media3 ExoPlayer 离线播放（支持防息屏常亮、音频焦点/拔耳机自动暂停、一键横屏全屏）。
 
 ### 4. 私密保险箱与无痕浏览
 - **无痕标签页与脱敏下载**：基于 GeckoView `usePrivateMode(true)` 隔离 Cookie 与浏览历史；无痕标签嗅探的视频默认走私密加密通道，前台通知栏自动脱敏隐藏标题，且不写入系统相册与公共下载列表。

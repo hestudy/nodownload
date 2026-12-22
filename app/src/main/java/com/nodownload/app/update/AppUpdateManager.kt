@@ -209,6 +209,13 @@ class AppUpdateManager(
 
                 val existingPartBytes = if (partFile.exists()) partFile.length() else 0L
                 val totalExpected = release.apkSizeBytes.coerceAtLeast(0L)
+                val remainingBytes = (totalExpected - existingPartBytes).coerceAtLeast(0L)
+                val requiredSpace = (remainingBytes + 50L * 1024L * 1024L).coerceAtLeast(120L * 1024L * 1024L)
+                val usableSpace = updatesDir.usableSpace
+                if (usableSpace > 0L && usableSpace < requiredSpace) {
+                    throw IllegalStateException("存储空间不足，无法下载更新包（剩余不足 ${requiredSpace / (1024 * 1024)} MB）")
+                }
+
                 _state.value = UpdateUiState.Downloading(
                     release = release,
                     downloadedBytes = existingPartBytes,

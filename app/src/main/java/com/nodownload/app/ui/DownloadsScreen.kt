@@ -1,5 +1,9 @@
 package com.nodownload.app.ui
 
+import android.content.Context
+import android.content.Intent
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,6 +24,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -29,8 +35,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,10 +46,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nodownload.app.download.DownloadStatus
 import com.nodownload.app.download.DownloadTask
 import com.nodownload.app.download.Formatters
@@ -58,7 +70,26 @@ fun DownloadsScreen(
     onDelete: (String) -> Unit,
     onPlayCompleted: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var tabIndex by remember { mutableIntStateOf(0) }
+    var dismissedBatteryTip by remember { mutableStateOf(false) }
+    var ignoringBatteryOpt by remember {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                ignoringBatteryOpt = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val activeTasks = remember(tasks) { tasks.filter { it.status != DownloadStatus.COMPLETED } }
     val completedTasks = remember(tasks) { tasks.filter { it.status == DownloadStatus.COMPLETED } }
     val totalSpeed = remember(activeTasks) { activeTasks.sumOf { it.speedBytesPerSec } }
@@ -145,7 +176,61 @@ fun DownloadsScreen(
             )
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
+
+        if (!ignoringBatteryOpt && !dismissedBatteryTip) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianColors.Amber.copy(alpha = 0.11f))
+                    .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.32f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BatterySaver,
+                    contentDescription = null,
+                    tint = ObsidianColors.Amber,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "息屏下大视频若被系统限流断流，可关闭本应用电池优化",
+                    color = ObsidianColors.TextPrimary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "去设置",
+                    color = ObsidianColors.Amber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ObsidianColors.Amber.copy(alpha = 0.16f))
+                        .clickable {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "关闭提示",
+                    tint = ObsidianColors.TextMuted,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable { dismissedBatteryTip = true }
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
 
         if (displayList.isEmpty()) {
             Box(

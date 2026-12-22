@@ -73,6 +73,8 @@ class MediaRepository {
                     durationSec = media.durationSec ?: existing.durationSec,
                     isAesEncrypted = media.isAesEncrypted || existing.isAesEncrypted,
                     isFmp4 = media.isFmp4 || existing.isFmp4,
+                    isLiveStream = media.isLiveStream,
+                    fromPreviousPage = false,
                     timestamp = media.timestamp
                 )
                 current.items.toMutableList().apply { set(existingIdx, merged) }
@@ -93,13 +95,30 @@ class MediaRepository {
                         item.canonicalKey() in childKeysOwnedByMasters
                 }
                 .sortedWith(
-                    compareByDescending<DetectedMedia> { it.variants.isNotEmpty() }
+                    compareBy<DetectedMedia> { it.fromPreviousPage }
+                        .thenByDescending { it.variants.isNotEmpty() }
                         .thenByDescending { it.type == MediaType.M3U8 }
                         .thenByDescending { it.contentLength ?: 0L }
                         .thenByDescending { it.timestamp }
                 )
 
             val updated = current.copy(items = collapsed.take(40))
+            tabStates[tabId] = updated
+            if (tabId == activeTabId) {
+                _state.value = updated
+            }
+            publishCountsLocked()
+        }
+    }
+
+    fun markExistingAsPreviousPage(tabId: String = activeTabId) {
+        synchronized(lock) {
+            val current = tabStates[tabId] ?: return
+            if (current.items.isEmpty()) return
+            val demoted = current.items
+                .map { it.copy(fromPreviousPage = true) }
+                .take(10)
+            val updated = current.copy(items = demoted)
             tabStates[tabId] = updated
             if (tabId == activeTabId) {
                 _state.value = updated

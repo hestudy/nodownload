@@ -91,10 +91,14 @@ object M3u8Parser {
         var currentKey: KeyInfo? = null
         var initMapUrl: String? = null
         var pendingDuration = 0.0
+        var hasEndList = false
         val segments = mutableListOf<Segment>()
 
         for (line in lines) {
             when {
+                line == "#EXT-X-ENDLIST" || line.equals("#EXT-X-PLAYLIST-TYPE:VOD", ignoreCase = true) -> {
+                    hasEndList = true
+                }
                 line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
                     mediaSequence = line.substringAfter(":").trim().toLongOrNull() ?: 0L
                 }
@@ -146,7 +150,8 @@ object M3u8Parser {
 
         return M3u8Playlist.Media(
             segments = segments,
-            initMapUrl = initMapUrl
+            initMapUrl = initMapUrl,
+            isLiveStream = segments.isNotEmpty() && !hasEndList
         )
     }
 

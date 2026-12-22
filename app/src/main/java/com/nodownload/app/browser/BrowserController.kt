@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
@@ -16,6 +17,69 @@ import org.mozilla.geckoview.WebRequestError
 import java.net.URI
 import java.net.URLEncoder
 import java.util.UUID
+
+sealed interface WebPromptRequest {
+    fun dismiss()
+
+    class Alert(
+        val prompt: GeckoSession.PromptDelegate.AlertPrompt,
+        private val result: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>
+    ) : WebPromptRequest {
+        override fun dismiss() {
+            result.complete(prompt.dismiss())
+        }
+    }
+
+    class Confirm(
+        val prompt: GeckoSession.PromptDelegate.ButtonPrompt,
+        private val result: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>
+    ) : WebPromptRequest {
+        fun confirm(buttonType: Int) {
+            result.complete(prompt.confirm(buttonType))
+        }
+        override fun dismiss() {
+            result.complete(prompt.dismiss())
+        }
+    }
+
+    class TextInput(
+        val prompt: GeckoSession.PromptDelegate.TextPrompt,
+        private val result: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>
+    ) : WebPromptRequest {
+        fun confirm(text: String) {
+            result.complete(prompt.confirm(text))
+        }
+        override fun dismiss() {
+            result.complete(prompt.dismiss())
+        }
+    }
+
+    class Choice(
+        val prompt: GeckoSession.PromptDelegate.ChoicePrompt,
+        private val result: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>
+    ) : WebPromptRequest {
+        fun confirmSingle(choice: GeckoSession.PromptDelegate.ChoicePrompt.Choice) {
+            result.complete(prompt.confirm(choice))
+        }
+        fun confirmMultiple(ids: Array<String>) {
+            result.complete(prompt.confirm(ids))
+        }
+        override fun dismiss() {
+            result.complete(prompt.dismiss())
+        }
+    }
+}
+
+data class WebContextMenuRequest(
+    val targetUrl: String,
+    val title: String?,
+    val textContent: String?
+) {
+    val displayTitle: String
+        get() = title?.takeIf { it.isNotBlank() }
+            ?: textContent?.takeIf { it.isNotBlank() }
+            ?: "链接操作"
+}
 
 data class BrowserTabInfo(
     val id: String,
@@ -49,7 +113,8 @@ data class BrowserUiState(
     val tabCount: Int = 1,
     val hasLoadedPage: Boolean = false,
     val isBottomBarCollapsed: Boolean = false,
-    val isPrivateMode: Boolean = false
+    val isPrivateMode: Boolean = false,
+    val isWebFullscreen: Boolean = false
 )
 
 class BrowserController(
@@ -73,6 +138,45 @@ class BrowserController(
 
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
+
+    private val _pendingPrompt = MutableStateFlow<WebPromptRequest?>(null)
+    val pendingPrompt: StateFlow<WebPromptRequest?> = _pendingPrompt.asStateFlow()
+
+    private val _pendingContextMenu = MutableStateFlow<WebContextMenuRequest?>(null)
+    val pendingContextMenu: StateFlow<WebContextMenuRequest?> = _pendingContextMenu.asStateFlow()
+
+    private val _noticeEvent = MutableStateFlow<String?>(null)
+    val noticeEvent: StateFlow<String?> = _noticeEvent.asStateFlow()
+
+    fun clearPendingPrompt() {
+        _pendingPrompt.value = null
+    }
+
+    fun clearContextMenu() {
+        _pendingContextMenu.value = null
+    }
+
+    fun consumeNoticeEvent() {
+        _noticeEvent.value = null
+    }
+
+    fun exitWebFullscreen() {
+        if (_uiState.value.isWebFullscreen) {
+            activeSession.exitFullScreen()
+            _uiState.update { it.copy(isWebFullscreen = false) }
+        }
+    }
+
+    fun openUrlInNewTab(url: String, isPrivate: Boolean = false) {
+        val session = createNewTab(switchTo = true, isPrivate = isPrivate)
+        val active = tabs[activeIndex]
+        active.url = url
+        active.hasLoadedPage = true
+        active.isLoading = true
+        active.progress = 10
+        syncUiState(resetCollapse = true)
+        session.loadUri(url)
+    }
 
     private val snifferBridge = SnifferBridge(
         currentPageTitle = { _uiState.value.pageTitle },
@@ -282,6 +386,23 @@ class BrowserController(
     private fun attachDelegates(entry: TabEntry) {
         val session = entry.session
         session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+            override fun onLoadRequest(
+                session: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest
+            ): GeckoResult<AllowOrDeny> {
+                return when (val decision = UrlNavigationGuard.evaluate(request.uri)) {
+                    NavigationDecision.Allow -> GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                    is NavigationDecision.LoadFallbackUrl -> {
+                        session.loadUri(decision.fallbackUrl)
+                        GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                    is NavigationDecision.Block -> {
+                        _noticeEvent.value = "已拦截外部应用跳转（${decision.scheme}://）"
+                        GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                }
+            }
+
             override fun onLocationChange(
                 session: GeckoSession,
                 url: String?,
@@ -291,16 +412,17 @@ class BrowserController(
                 if (url.isNullOrBlank() || url == "about:blank") return
                 val previousHost = runCatching { URI(entry.url).host }.getOrNull()
                 val newHost = runCatching { URI(url).host }.getOrNull()
-                if (previousHost != null && newHost != null && previousHost != newHost) {
-                    mediaRepository.clearForNewPage(entry.id)
+                when {
+                    previousHost != null && newHost != null && previousHost != newHost -> {
+                        mediaRepository.clearForNewPage(entry.id)
+                    }
+                    entry.url.isNotBlank() && !UrlNavigationGuard.isSamePageRoute(entry.url, url) -> {
+                        mediaRepository.markExistingAsPreviousPage(entry.id)
+                    }
                 }
                 entry.url = url
                 entry.hasLoadedPage = true
-                if (tabs.getOrNull(activeIndex)?.id == entry.id) {
-                    syncUiState()
-                } else {
-                    syncUiState()
-                }
+                syncUiState()
             }
 
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
@@ -364,6 +486,70 @@ class BrowserController(
                     entry.title = title
                     syncUiState()
                 }
+            }
+
+            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                if (tabs.getOrNull(activeIndex)?.id == entry.id || !fullScreen) {
+                    _uiState.update { it.copy(isWebFullscreen = fullScreen) }
+                }
+            }
+
+            override fun onContextMenu(
+                session: GeckoSession,
+                screenX: Int,
+                screenY: Int,
+                element: GeckoSession.ContentDelegate.ContextElement
+            ) {
+                val url = element.linkUri?.takeIf { it.startsWith("http", true) }
+                    ?: element.srcUri?.takeIf { it.startsWith("http", true) }
+                    ?: return
+                _pendingContextMenu.value = WebContextMenuRequest(
+                    targetUrl = url,
+                    title = element.title,
+                    textContent = element.textContent
+                )
+            }
+        }
+
+        session.promptDelegate = object : GeckoSession.PromptDelegate {
+            override fun onAlertPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.AlertPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val res = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                _pendingPrompt.value?.dismiss()
+                _pendingPrompt.value = WebPromptRequest.Alert(prompt, res)
+                return res
+            }
+
+            override fun onButtonPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.ButtonPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val res = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                _pendingPrompt.value?.dismiss()
+                _pendingPrompt.value = WebPromptRequest.Confirm(prompt, res)
+                return res
+            }
+
+            override fun onTextPrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.TextPrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val res = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                _pendingPrompt.value?.dismiss()
+                _pendingPrompt.value = WebPromptRequest.TextInput(prompt, res)
+                return res
+            }
+
+            override fun onChoicePrompt(
+                session: GeckoSession,
+                prompt: GeckoSession.PromptDelegate.ChoicePrompt
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val res = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                _pendingPrompt.value?.dismiss()
+                _pendingPrompt.value = WebPromptRequest.Choice(prompt, res)
+                return res
             }
         }
 

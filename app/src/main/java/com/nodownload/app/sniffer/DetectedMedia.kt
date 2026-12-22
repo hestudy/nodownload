@@ -26,6 +26,8 @@ data class DetectedMedia(
     val durationSec: Double? = null,
     val isAesEncrypted: Boolean = false,
     val isFmp4: Boolean = false,
+    val isLiveStream: Boolean = false,
+    val fromPreviousPage: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 ) {
     val hasSeparatedAudioTracks: Boolean
@@ -66,7 +68,8 @@ data class DetectedMedia(
                         segmentCount = parsed.segments.size,
                         durationSec = parsed.totalDurationSec,
                         isAesEncrypted = parsed.hasAesEncryption,
-                        isFmp4 = parsed.isFmp4
+                        isFmp4 = parsed.isFmp4,
+                        isLiveStream = parsed.isLiveStream
                     )
                 }
             }.getOrDefault(raw)

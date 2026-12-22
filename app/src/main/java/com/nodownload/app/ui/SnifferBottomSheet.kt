@@ -60,6 +60,7 @@ fun SnifferBottomSheet(
     snifferState: SnifferUiState,
     defaultPrivateDownload: Boolean,
     onDismiss: () -> Unit,
+    onClearAll: () -> Unit,
     onStartDownload: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -112,18 +113,40 @@ fun SnifferBottomSheet(
                     fontWeight = FontWeight.Bold,
                     color = ObsidianColors.TextPrimary
                 )
-                if (snifferState.filteredAdCount > 0) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color.White.copy(alpha = 0.06f))
-                            .padding(horizontal = 9.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = "已滤除 ${snifferState.filteredAdCount} 个短广告",
-                            fontSize = 10.sp,
-                            color = ObsidianColors.TextMuted
-                        )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (snifferState.filteredAdCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "已滤除 ${snifferState.filteredAdCount} 个广告",
+                                fontSize = 10.sp,
+                                color = ObsidianColors.TextMuted
+                            )
+                        }
+                    }
+                    if (snifferState.items.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(ObsidianColors.Danger.copy(alpha = 0.14f))
+                                .border(1.dp, ObsidianColors.Danger.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                                .clickable(onClick = onClearAll)
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "清空",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ObsidianColors.Danger
+                            )
+                        }
                     }
                 }
             }
@@ -345,10 +368,15 @@ private fun MasterM3u8HeroCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (media.fromPreviousPage) {
+                            InfoBadge("历史页", ObsidianColors.TextMuted)
+                        } else {
+                            InfoBadge("当前页", ObsidianColors.Emerald)
+                        }
                         InfoBadge("M3U8", ObsidianColors.Cyan)
                         if (activeVariant.hasSeparateAudio) InfoBadge("音视频合流", ObsidianColors.Emerald)
                         if (media.isAesEncrypted) InfoBadge("AES-128", ObsidianColors.Amber)
-                        InfoBadge("${media.variants.size} 档清晰度", ObsidianColors.TextSecondary)
+                        InfoBadge("${media.variants.size} 档", ObsidianColors.TextSecondary)
                     }
                 }
             }
@@ -465,13 +493,19 @@ private fun CompactMediaCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (media.fromPreviousPage) {
+                        InfoBadge("历史页", ObsidianColors.TextMuted)
+                    } else {
+                        InfoBadge("当前页", ObsidianColors.Emerald)
+                    }
                     InfoBadge(
                         text = when {
                             media.type == MediaType.MP4 -> "MP4 直链"
+                            media.isLiveStream -> "直播流"
                             media.isFmp4 -> "M3U8 · fMP4"
                             else -> "M3U8"
                         },
-                        color = accent
+                        color = if (media.isLiveStream) ObsidianColors.Amber else accent
                     )
                     if (media.isAesEncrypted) {
                         InfoBadge("AES-128", ObsidianColors.Amber)
@@ -482,6 +516,13 @@ private fun CompactMediaCard(
                         else -> "已捕获 Header"
                     }
                     InfoBadge(metaText, ObsidianColors.TextSecondary)
+                }
+                if (media.isLiveStream) {
+                    Text(
+                        text = "提示：实时直播 M3U8 下载仅会截取当前窗口切片",
+                        fontSize = 10.sp,
+                        color = ObsidianColors.Amber
+                    )
                 }
             }
 

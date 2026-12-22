@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -73,6 +74,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -120,11 +123,19 @@ fun VideoPlayerDialog(
     isEncryptedVault: Boolean = false,
     vaultKeyBytes: ByteArray? = null,
     vaultVideoId: String? = null,
+    isLandscape: Boolean = false,
+    onToggleLandscape: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val player = remember(filePath, isEncryptedVault) {
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
         val builder = ExoPlayer.Builder(context)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
         if (isEncryptedVault && vaultKeyBytes != null) {
             builder.setMediaSourceFactory(
                 DefaultMediaSourceFactory(EncryptedFileDataSource.Factory(vaultKeyBytes))
@@ -222,7 +233,11 @@ fun VideoPlayerDialog(
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = false
+                        keepScreenOn = true
                     }
+                },
+                update = { view ->
+                    view.keepScreenOn = isPlaying
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -335,6 +350,31 @@ fun VideoPlayerDialog(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
+                            }
+
+                            // Rotate / Landscape Fullscreen Toggle
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isLandscape) ObsidianColors.Cyan.copy(alpha = 0.24f)
+                                        else Color.White.copy(alpha = 0.12f)
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (isLandscape) ObsidianColors.Cyan else ObsidianColors.BorderBright,
+                                        CircleShape
+                                    )
+                                    .clickable(onClick = onToggleLandscape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ScreenRotation,
+                                    contentDescription = if (isLandscape) "切换竖屏" else "横屏全屏",
+                                    tint = if (isLandscape) ObsidianColors.Cyan else ObsidianColors.TextPrimary,
+                                    modifier = Modifier.size(15.dp)
+                                )
                             }
 
                             IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
