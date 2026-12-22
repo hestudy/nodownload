@@ -74,7 +74,40 @@ class VaultRepository(
     val isBiometricEnabled: Boolean
         get() = prefs.getBoolean(KEY_BIOMETRIC, true)
 
+    val hasRemoteVaultPinBinding: Boolean
+        get() = !prefs.getString(KEY_WRAPPED_REAL_PIN, null).isNullOrBlank()
+
     fun dataKey(): ByteArray = keyManager.getOrCreateDataKey()
+
+    /**
+     * Derives the portable 256-bit Remote Vault key from the user's 6-digit real PIN and
+     * the router's 16-byte public salt (PBKDF2-HMAC-SHA256, 100k iterations).
+     * Never returns a key when locked/decoy if [requireRealUnlocked] is true.
+     */
+    fun deriveRemoteVaultKey(routerSalt: ByteArray, requireRealUnlocked: Boolean = false): ByteArray? {
+        if (routerSalt.size != 16) return null
+        if (requireRealUnlocked && _mode.value != VaultMode.REAL) return null
+        val wrappedB64 = prefs.getString(KEY_WRAPPED_REAL_PIN, null) ?: return null
+        return runCatching {
+            val plainPin = VaultCipher.decryptGcm(
+                Base64.decode(wrappedB64, Base64.NO_WRAP),
+                keyManager.getOrCreateDataKey()
+            ).toString(Charsets.UTF_8)
+            VaultCipher.hashPin(plainPin, routerSalt)
+        }.getOrNull()
+    }
+
+    private fun storeWrappedRealPin(realPin: String) {
+        runCatching {
+            val enc = VaultCipher.encryptGcm(
+                realPin.toByteArray(Charsets.UTF_8),
+                keyManager.getOrCreateDataKey()
+            )
+            prefs.edit()
+                .putString(KEY_WRAPPED_REAL_PIN, Base64.encodeToString(enc, Base64.NO_WRAP))
+                .apply()
+        }
+    }
 
     fun setupPins(realPin: String, decoyPin: String?, enableBiometric: Boolean) {
         require(realPin.length == 6) { "密码必须为 6 位数字" }
@@ -101,8 +134,9 @@ class VaultRepository(
         }
         editor.apply()
 
-        // Ensure data key exists and unlock into REAL vault immediately
+        // Ensure data key exists, cache wrapped PIN for remote vault key derivation, and unlock REAL vault
         keyManager.getOrCreateDataKey()
+        storeWrappedRealPin(realPin)
         unlock(VaultMode.REAL)
     }
 
@@ -116,6 +150,7 @@ class VaultRepository(
                 Base64.decode(realHashB64, Base64.NO_WRAP)
             )
             if (ok) {
+                storeWrappedRealPin(pin)
                 unlock(VaultMode.REAL)
                 return PinVerifyResult.REAL
             }
@@ -190,6 +225,45 @@ class VaultRepository(
             isDecoySpace = false
         )
 
+        val current = loadIndex(isDecoy = false)
+        val updated = listOf(entry) + current
+        saveIndex(updated, isDecoy = false)
+        if (_mode.value == VaultMode.REAL) {
+            _videos.value = updated
+        }
+        entry
+    }
+
+    /**
+     * Streams plaintext bytes directly into a locally encrypted VaultVideo without writing
+     * any plaintext file to disk or MediaStore (used for zero-plaintext remote vault pull-back).
+     */
+    suspend fun ingestDecryptedStreamDirectly(
+        plaintextStream: java.io.InputStream,
+        plaintextLength: Long,
+        title: String,
+        durationMs: Long,
+        resolutionLabel: String
+    ): VaultVideo = withContext(Dispatchers.IO) {
+        val id = UUID.randomUUID().toString()
+        val encVideoFile = File(mediaDir, "$id.enc")
+        val key = keyManager.getOrCreateDataKey()
+
+        encVideoFile.outputStream().buffered().use { output ->
+            VaultCipher.encryptStreamToFile(plaintextStream, plaintextLength, output, key)
+        }
+
+        val entry = VaultVideo(
+            id = id,
+            title = title,
+            encryptedFilePath = encVideoFile.absolutePath,
+            encryptedThumbPath = null,
+            sizeBytes = plaintextLength,
+            durationMs = durationMs,
+            resolutionLabel = resolutionLabel.ifBlank { "MP4" },
+            addedAt = System.currentTimeMillis(),
+            isDecoySpace = false
+        )
         val current = loadIndex(isDecoy = false)
         val updated = listOf(entry) + current
         saveIndex(updated, isDecoy = false)
@@ -365,5 +439,6 @@ class VaultRepository(
         private const val KEY_DECOY_SALT = "decoy_pin_salt"
         private const val KEY_DECOY_HASH = "decoy_pin_hash"
         private const val KEY_BIOMETRIC = "biometric_enabled"
+        private const val KEY_WRAPPED_REAL_PIN = "wrapped_real_pin_gcm"
     }
 }

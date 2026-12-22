@@ -116,7 +116,7 @@ fun SnifferBottomSheet(
     onStartDownload: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit,
     remoteConfigured: Boolean = false,
     defaultRemoteDownload: Boolean = false,
-    onStartRemoteDownload: ((media: DetectedMedia, variant: Variant?) -> Unit)? = null
+    onStartRemoteDownload: ((media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -150,7 +150,7 @@ internal fun SnifferSheetContent(
     onStartDownload: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit,
     remoteConfigured: Boolean = false,
     defaultRemoteDownload: Boolean = false,
-    onStartRemoteDownload: ((media: DetectedMedia, variant: Variant?) -> Unit)? = null
+    onStartRemoteDownload: ((media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit)? = null
 ) {
     var filter by remember { mutableStateOf(SnifferFilter.ALL) }
     var isPrivateDownload by remember(defaultPrivateDownload) { mutableStateOf(defaultPrivateDownload) }
@@ -280,7 +280,6 @@ internal fun SnifferSheetContent(
                         )
                         .tactileClickable(pressedScale = 0.96f) {
                             sendToRemote = true
-                            isPrivateDownload = false
                         }
                 ) {
                     Icon(
@@ -300,76 +299,79 @@ internal fun SnifferSheetContent(
             }
         }
 
-        // Private Vault direct-download toggle (hidden when routing to shared router storage)
-        if (!sendToRemote) {
+        // Private Vault direct-download toggle (works for both local Vault and remote encrypted router Vault)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(privateBg)
+                .border(1.dp, privateBorder, RoundedCornerShape(14.dp))
+                .clickable { isPrivateDownload = !isPrivateDownload }
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(privateBg)
-                    .border(1.dp, privateBorder, RoundedCornerShape(14.dp))
-                    .clickable { isPrivateDownload = !isPrivateDownload }
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                modifier = Modifier.weight(1f)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    modifier = Modifier.weight(1f)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(
+                            if (isPrivateDownload) ObsidianColors.Amber.copy(alpha = 0.18f)
+                            else ObsidianColors.InteractiveSurface
+                        )
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(
-                                if (isPrivateDownload) ObsidianColors.Amber.copy(alpha = 0.18f)
-                                else ObsidianColors.InteractiveSurface
-                            )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = if (isPrivateDownload) ObsidianColors.Amber else ObsidianColors.TextSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text(
-                            text = "私密加密下载",
-                            color = if (isPrivateDownload) ObsidianColors.Amber else ObsidianColors.TextPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = if (isPrivateDownload) "AES-256 加密存入保险箱 · 不入相册" else "普通下载 · 自动同步系统相册",
-                            color = ObsidianColors.TextMuted,
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                Switch(
-                    checked = isPrivateDownload,
-                    onCheckedChange = { isPrivateDownload = it },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = ObsidianColors.Amber,
-                        uncheckedThumbColor = ObsidianColors.TextSecondary,
-                        uncheckedTrackColor = ObsidianColors.InteractiveSurface,
-                        uncheckedBorderColor = ObsidianColors.BorderBright
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = if (isPrivateDownload) ObsidianColors.Amber else ObsidianColors.TextSecondary,
+                        modifier = Modifier.size(16.dp)
                     )
-                )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = if (sendToRemote) "软路由私密加密下载" else "私密加密下载",
+                        color = if (isPrivateDownload) ObsidianColors.Amber else ObsidianColors.TextPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = when {
+                            sendToRemote && isPrivateDownload -> "AES-256-CTR 加密存软路由 · 零明文零密钥落盘"
+                            sendToRemote -> "普通推给软路由 · 保存至共享目录"
+                            isPrivateDownload -> "AES-256 加密存入本机保险箱 · 不入相册"
+                            else -> "普通下载 · 自动同步系统相册"
+                        },
+                        color = ObsidianColors.TextMuted,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+            Switch(
+                checked = isPrivateDownload,
+                onCheckedChange = { isPrivateDownload = it },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = ObsidianColors.Amber,
+                    uncheckedThumbColor = ObsidianColors.TextSecondary,
+                    uncheckedTrackColor = ObsidianColors.InteractiveSurface,
+                    uncheckedBorderColor = ObsidianColors.BorderBright
+                )
+            )
         }
 
         // Filter Pills (harmonized accent with smooth color morph)
         val filterAccent by animateColorAsState(
             targetValue = when {
-                sendToRemote -> ObsidianColors.Emerald
                 isPrivateDownload -> ObsidianColors.Amber
+                sendToRemote -> ObsidianColors.Emerald
                 else -> ObsidianColors.Cyan
             },
             animationSpec = tween(220),
@@ -435,7 +437,7 @@ internal fun SnifferSheetContent(
                                 },
                                 onDownload = { variant ->
                                     if (sendToRemote && onStartRemoteDownload != null) {
-                                        onStartRemoteDownload(item, variant)
+                                        onStartRemoteDownload(item, variant, isPrivateDownload)
                                     } else {
                                         onStartDownload(item, variant, isPrivateDownload)
                                     }
@@ -452,7 +454,7 @@ internal fun SnifferSheetContent(
                                 },
                                 onDownload = {
                                     if (sendToRemote && onStartRemoteDownload != null) {
-                                        onStartRemoteDownload(item, null)
+                                        onStartRemoteDownload(item, null, isPrivateDownload)
                                     } else {
                                         onStartDownload(item, null, isPrivateDownload)
                                     }

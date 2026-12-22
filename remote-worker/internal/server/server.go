@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/tasks/", s.handleTaskByID)
 	s.mux.HandleFunc("/api/v1/files", s.handleFiles)
 	s.mux.HandleFunc("/api/v1/files/", s.handleFileByID)
+	s.mux.HandleFunc("/api/v1/vault/info", s.handleVaultInfo)
+	s.mux.HandleFunc("/api/v1/vault/tasks", s.handleVaultTasks)
+	s.mux.HandleFunc("/api/v1/vault/files", s.handleVaultFiles)
+	s.mux.HandleFunc("/api/v1/vault/files/", s.handleVaultFileByID)
+	s.mux.HandleFunc("/api/v1/vault/import/", s.handleVaultImport)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -292,6 +298,145 @@ func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request, id strin
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeContent(w, r, id+".jpg", fi.ModTime(), f)
+}
+
+func (s *Server) handleVaultInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	info, err := s.manager.VaultInfo()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleVaultTasks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks": s.manager.ListVaultTasks(),
+	})
+}
+
+func (s *Server) handleVaultFiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	files, err := s.manager.ListVaultFiles()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"files": files,
+	})
+}
+
+func (s *Server) handleVaultFileByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/vault/files/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "vault file id required")
+		return
+	}
+	id := parts[0]
+
+	if len(parts) == 1 && r.Method == http.MethodDelete {
+		if err := s.manager.DeleteVaultFile(id); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeError(w, http.StatusNotFound, "vault file not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "stream" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		blobPath, err := s.manager.GetVaultBlobPath(id)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "vault file not found")
+			return
+		}
+		f, err := os.Open(blobPath)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "vault file unavailable")
+			return
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("ETag", fmt.Sprintf(`"v-%s-%d"`, id, fi.Size()))
+		http.ServeContent(w, r, id+".enc", fi.ModTime(), f)
+		return
+	}
+
+	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	fileID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/vault/import/"), "/")
+	if fileID == "" {
+		writeError(w, http.StatusNotFound, "file id required")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read body")
+		return
+	}
+	var req worker.VaultImportRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	key, err := decodeBase64Key32(req.VaultKeyB64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer func() {
+		for i := range key {
+			key[i] = 0
+		}
+	}()
+
+	vf, err := s.manager.ImportPublicFileToVault(fileID, key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, vf)
+}
+
+func decodeBase64Key32(raw string) ([]byte, error) {
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(b) != 32 {
+		return nil, errors.New("vaultKeyB64 must decode to 32 bytes")
+	}
+	return b, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

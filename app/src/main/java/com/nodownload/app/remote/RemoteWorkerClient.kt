@@ -56,7 +56,9 @@ class RemoteWorkerClient(
         media: DetectedMedia,
         overrideUrl: String? = null,
         audioUrl: String? = null,
-        qualityLabel: String? = null
+        qualityLabel: String? = null,
+        isPrivate: Boolean = false,
+        vaultKeyB64: String? = null
     ): RemoteSubmitResult = withContext(Dispatchers.IO) {
         val targetUrl = overrideUrl ?: media.url
         val payload = JSONObject().apply {
@@ -75,6 +77,10 @@ class RemoteWorkerClient(
                 val hdrs = JSONObject()
                 media.headers.forEach { (k, v) -> hdrs.put(k, v) }
                 put("headers", hdrs)
+            }
+            if (isPrivate) {
+                put("isPrivate", true)
+                if (!vaultKeyB64.isNullOrBlank()) put("vaultKeyB64", vaultKeyB64)
             }
         }
 
@@ -153,6 +159,86 @@ class RemoteWorkerClient(
             }
         }
 
+    suspend fun getVaultInfo(baseUrl: String, token: String): Result<RemoteVaultInfo> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/vault/info"
+                val obj = executeJson(newRequest(url, token).get().build())
+                RemoteVaultInfo(
+                    saltBase64 = obj.optString("saltBase64", ""),
+                    fileCount = obj.optInt("fileCount", 0),
+                    activeTaskCount = obj.optInt("activeTaskCount", 0),
+                    totalEncBytes = obj.optLong("totalEncBytes", 0L),
+                    freeSpaceBytes = obj.optLong("freeSpaceBytes", 0L)
+                )
+            }
+        }
+
+    suspend fun listVaultTasks(baseUrl: String, token: String): Result<List<RemoteTask>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/vault/tasks"
+                val obj = executeJson(newRequest(url, token).get().build())
+                val arr = obj.optJSONArray("tasks") ?: JSONArray()
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(parseTask(it)) }
+                    }
+                }
+            }
+        }
+
+    suspend fun listVaultFiles(baseUrl: String, token: String): Result<List<RemoteVaultEncryptedFile>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/vault/files"
+                val obj = executeJson(newRequest(url, token).get().build())
+                val arr = obj.optJSONArray("files") ?: JSONArray()
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { o ->
+                            add(
+                                RemoteVaultEncryptedFile(
+                                    id = o.optString("id"),
+                                    encSizeBytes = o.optLong("encSizeBytes", 0L),
+                                    metaEncB64 = o.optString("metaEncB64", ""),
+                                    addedAt = o.optLong("addedAt", 0L)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun deleteVaultFile(baseUrl: String, token: String, fileId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/vault/files/$fileId"
+                executeJson(newRequest(url, token).delete().build())
+                Unit
+            }
+        }
+
+    suspend fun importPublicFileToVault(
+        baseUrl: String,
+        token: String,
+        fileId: String,
+        vaultKeyB64: String
+    ): Result<RemoteVaultEncryptedFile> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/vault/import/$fileId"
+            val body = JSONObject().put("vaultKeyB64", vaultKeyB64).toString().toRequestBody(JSON_MEDIA_TYPE)
+            val o = executeJson(newRequest(url, token).post(body).build())
+            RemoteVaultEncryptedFile(
+                id = o.optString("id"),
+                encSizeBytes = o.optLong("encSizeBytes", 0L),
+                metaEncB64 = o.optString("metaEncB64", ""),
+                addedAt = o.optLong("addedAt", 0L)
+            )
+        }
+    }
+
     private suspend fun postTaskAction(
         baseUrl: String,
         token: String,
@@ -227,6 +313,8 @@ class RemoteWorkerClient(
             totalSegments = obj.optInt("totalSegments", 0),
             isAesEncrypted = obj.optBoolean("isAesEncrypted", false),
             isFmp4 = obj.optBoolean("isFmp4", false),
+            isPrivate = obj.optBoolean("isPrivate", false),
+            titleEncB64 = obj.optString("titleEncB64").takeIf { it.isNotBlank() },
             speedBytesPerSec = obj.optLong("speedBytesPerSec", 0L),
             statusDetail = obj.optString("statusDetail", ""),
             errorKind = RemoteErrorKind.fromWire(obj.optString("errorKind")),

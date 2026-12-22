@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,10 +20,11 @@ import (
 	"github.com/nodownload/remote-worker/internal/m3u8"
 	"github.com/nodownload/remote-worker/internal/mp4dl"
 	"github.com/nodownload/remote-worker/internal/remux"
+	"github.com/nodownload/remote-worker/internal/vaultcrypto"
 )
 
 const (
-	Version              = "1.6.0"
+	Version              = "1.7.0"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -44,9 +46,12 @@ type Manager struct {
 	remuxer    *remux.Remuxer
 
 	mu            sync.RWMutex
+	vaultMu       sync.Mutex
 	tasks         []*RemoteTask
 	files         map[string]*RemoteFile
 	runningCancel map[string]context.CancelFunc
+	vaultKeys     map[string][]byte // RAM-only per-task vault keys; never persisted to disk
+	vaultTitles   map[string]string // RAM-only real titles for active private tasks
 	taskSem       chan struct{}
 
 	tasksStorePath string
@@ -102,6 +107,8 @@ func NewManager(cfg Config) (*Manager, error) {
 		remuxer:        remux.NewRemuxer(cfg.FFmpegPath),
 		files:          make(map[string]*RemoteFile),
 		runningCancel:  make(map[string]context.CancelFunc),
+		vaultKeys:      make(map[string][]byte),
+		vaultTitles:    make(map[string]string),
 		taskSem:        make(chan struct{}, cfg.MaxConcurrentTasks),
 		tasksStorePath: filepath.Join(cfg.WorkDir, "tasks.json"),
 		filesStorePath: filepath.Join(cfg.WorkDir, "files.json"),
@@ -123,6 +130,13 @@ func (m *Manager) Close() {
 	for id, cancel := range m.runningCancel {
 		cancel()
 		delete(m.runningCancel, id)
+	}
+	for id, k := range m.vaultKeys {
+		vaultcrypto.Wipe(k)
+		delete(m.vaultKeys, id)
+	}
+	for id := range m.vaultTitles {
+		delete(m.vaultTitles, id)
 	}
 	m.mu.Unlock()
 }
@@ -192,12 +206,22 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 		return nil, err
 	}
 
+	var vaultKey []byte
+	if req.IsPrivate {
+		k, err := decodeVaultKeyB64(req.VaultKeyB64)
+		if err != nil {
+			return nil, err
+		}
+		vaultKey = k
+	}
+
 	targetCanonical := CanonicalizeURL(req.Type, req.URL)
 	m.mu.Lock()
 	for _, existing := range m.tasks {
-		if existing.IsActive() && CanonicalizeURL(existing.Type, existing.URL) == targetCanonical {
+		if existing.IsActive() && existing.IsPrivate == req.IsPrivate && CanonicalizeURL(existing.Type, existing.URL) == targetCanonical {
 			cp := cloneTask(existing)
 			m.mu.Unlock()
+			vaultcrypto.Wipe(vaultKey)
 			return &CreateTaskResponse{Task: cp, AlreadyActive: true}, nil
 		}
 	}
@@ -223,6 +247,18 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 		title = SanitizeFileName(req.URL)
 	}
 
+	storedTitle := title
+	titleEncB64 := ""
+	if req.IsPrivate {
+		encTitle, err := vaultcrypto.EncryptBytesGCM([]byte(title), vaultKey)
+		if err != nil {
+			vaultcrypto.Wipe(vaultKey)
+			return nil, fmt.Errorf("encrypt private title: %w", err)
+		}
+		titleEncB64 = base64.StdEncoding.EncodeToString(encTitle)
+		storedTitle = "私密任务"
+	}
+
 	now := time.Now().UnixMilli()
 	taskID := newID()
 	rawM3u8 := req.RawM3u8Text
@@ -235,7 +271,9 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 	}
 
 	detail := "已加入远端队列"
-	if req.AudioURL != "" {
+	if req.IsPrivate {
+		detail = "私密加密队列（完成后零明文落盘）"
+	} else if req.AudioURL != "" {
 		detail = "已加入远端队列（音视频双轨合流）"
 	}
 
@@ -246,7 +284,8 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 
 	task := &RemoteTask{
 		ID:           taskID,
-		Title:        title,
+		Title:        storedTitle,
+		TitleEncB64:  titleEncB64,
 		URL:          req.URL,
 		AudioURL:     strings.TrimSpace(req.AudioURL),
 		Type:         req.Type,
@@ -256,12 +295,17 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 		QualityLabel: strings.TrimSpace(req.QualityLabel),
 		Status:       StatusQueued,
 		TotalBytes:   req.TotalBytes,
+		IsPrivate:    req.IsPrivate,
 		StatusDetail: detail,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
 
 	m.mu.Lock()
+	if req.IsPrivate {
+		m.vaultKeys[taskID] = vaultKey
+		m.vaultTitles[taskID] = title
+	}
 	m.tasks = append([]*RemoteTask{task}, m.tasks...)
 	m.persistTasksLocked()
 	cp := cloneTask(task)
@@ -276,8 +320,26 @@ func (m *Manager) ListTasks() []*RemoteTask {
 	defer m.mu.RUnlock()
 	out := make([]*RemoteTask, 0, len(m.tasks))
 	for _, t := range m.tasks {
+		if t.IsPrivate {
+			continue
+		}
 		cp := cloneTask(t)
 		// Strip headers in list response to keep payloads small
+		cp.Headers = nil
+		out = append(out, cp)
+	}
+	return out
+}
+
+func (m *Manager) ListVaultTasks() []*RemoteTask {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*RemoteTask, 0)
+	for _, t := range m.tasks {
+		if !t.IsPrivate {
+			continue
+		}
+		cp := cloneTask(t)
 		cp.Headers = nil
 		out = append(out, cp)
 	}
@@ -367,6 +429,11 @@ func (m *Manager) DeleteTask(id string) error {
 		cancel()
 		delete(m.runningCancel, id)
 	}
+	if k, ok := m.vaultKeys[id]; ok {
+		vaultcrypto.Wipe(k)
+		delete(m.vaultKeys, id)
+	}
+	delete(m.vaultTitles, id)
 	m.tasks = append(m.tasks[:idx], m.tasks[idx+1:]...)
 	m.persistTasksLocked()
 	m.mu.Unlock()
@@ -429,8 +496,14 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 		}
 	}
 
-	outputName := m.allocateOutputFileName(task.Title)
-	outputPath := filepath.Join(m.cfg.OutputDir, outputName)
+	var outputPath string
+	if task.IsPrivate {
+		// Private tasks never write plaintext into public OutputDir
+		outputPath = filepath.Join(taskWorkDir, "private_plain.mp4")
+	} else {
+		outputName := m.allocateOutputFileName(task.Title)
+		outputPath = filepath.Join(m.cfg.OutputDir, outputName)
+	}
 
 	var finalErr error
 	var finalSize int64
@@ -443,10 +516,10 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 				t.DownloadedBytes = p.DownloadedBytes
 				if p.TotalBytes > 0 {
 					t.TotalBytes = p.TotalBytes
-					t.Progress = clampFloat(float64(p.DownloadedBytes)/float64(p.TotalBytes), 0, 0.99)
+					t.Progress = clampFloat(float64(p.DownloadedBytes)/float64(p.TotalBytes), 0, 0.96)
 				}
 				t.SpeedBytesPerSec = p.SpeedBytesPerSec
-				t.StatusDetail = "正在下载 MP4"
+				t.StatusDetail = ifPrivate(task.IsPrivate, "私密下载中", "正在下载 MP4")
 			})
 		})
 	} else {
@@ -473,7 +546,67 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 		return
 	}
 
-	// Register output file in library
+	if task.IsPrivate {
+		m.updateTask(task.ID, func(t *RemoteTask) {
+			t.Status = StatusRemuxing
+			t.Progress = 0.96
+			t.SpeedBytesPerSec = 0
+			t.StatusDetail = "正在 AES-256-CTR 加密入库..."
+		})
+		m.mu.Lock()
+		vKey := m.vaultKeys[task.ID]
+		realTitle := m.vaultTitles[task.ID]
+		m.mu.Unlock()
+		if len(vKey) != 32 {
+			_ = os.RemoveAll(taskWorkDir)
+			m.updateTask(task.ID, func(t *RemoteTask) {
+				t.Status = StatusFailed
+				t.ErrorKind = ErrorUnknown
+				t.ErrorMessage = "私密密钥已随重启清除，请从手机重新提交"
+				t.StatusDetail = "加密失败"
+			})
+			return
+		}
+		if realTitle == "" {
+			realTitle = "私密视频"
+		}
+		vf, encErr := m.EncryptMp4ToVault(outputPath, realTitle, vKey)
+		// Wipe RAM key immediately after encryption
+		m.mu.Lock()
+		if k, ok := m.vaultKeys[task.ID]; ok {
+			vaultcrypto.Wipe(k)
+			delete(m.vaultKeys, task.ID)
+		}
+		delete(m.vaultTitles, task.ID)
+		m.mu.Unlock()
+		_ = os.RemoveAll(taskWorkDir)
+
+		if encErr != nil {
+			m.updateTask(task.ID, func(t *RemoteTask) {
+				t.Status = StatusFailed
+				t.ErrorKind = ErrorRemux
+				t.ErrorMessage = encErr.Error()
+				t.StatusDetail = "私密加密入库失败"
+			})
+			return
+		}
+
+		m.updateTask(task.ID, func(t *RemoteTask) {
+			t.Status = StatusCompleted
+			t.Progress = 1.0
+			t.DownloadedBytes = finalSize
+			t.TotalBytes = finalSize
+			t.SpeedBytesPerSec = 0
+			t.ErrorKind = ErrorNone
+			t.ErrorMessage = ""
+			t.OutputFileID = vf.ID
+			t.OutputFileName = ""
+			t.StatusDetail = "已加密存入软路由私密空间"
+		})
+		return
+	}
+
+	// Register public output file in library
 	rf := m.registerCompletedFile(task.Title, outputPath, finalSize)
 	_ = os.RemoveAll(taskWorkDir)
 
@@ -839,9 +972,17 @@ func (m *Manager) loadPersistedTasks() {
 	// Any task that was active before a router reboot becomes PAUSED so user can cleanly resume
 	for _, t := range list {
 		if t.IsActive() {
-			t.Status = StatusPaused
-			t.SpeedBytesPerSec = 0
-			t.StatusDetail = "服务已重启，点击继续"
+			if t.IsPrivate {
+				t.Status = StatusFailed
+				t.SpeedBytesPerSec = 0
+				t.ErrorKind = ErrorUnknown
+				t.ErrorMessage = "软路由已重启，内存密钥已清除，请从手机重新提交"
+				t.StatusDetail = "请重新提交私密任务"
+			} else {
+				t.Status = StatusPaused
+				t.SpeedBytesPerSec = 0
+				t.StatusDetail = "服务已重启，点击继续"
+			}
 		}
 	}
 	m.tasks = list
@@ -929,4 +1070,11 @@ func clampFloat(v, minV, maxV float64) float64 {
 		return maxV
 	}
 	return v
+}
+
+func ifPrivate(isPriv bool, a, b string) string {
+	if isPriv {
+		return a
+	}
+	return b
 }

@@ -81,6 +81,8 @@ data class RemoteTask(
     val totalSegments: Int = 0,
     val isAesEncrypted: Boolean = false,
     val isFmp4: Boolean = false,
+    val isPrivate: Boolean = false,
+    val titleEncB64: String? = null,
     val speedBytesPerSec: Long = 0L,
     val statusDetail: String = "",
     val errorKind: RemoteErrorKind = RemoteErrorKind.NONE,
@@ -115,6 +117,32 @@ data class RemoteSubmitResult(
     val task: RemoteTask? = null,
     val alreadyActive: Boolean = false,
     val errorMessage: String? = null
+)
+
+data class RemoteVaultInfo(
+    val saltBase64: String,
+    val fileCount: Int,
+    val activeTaskCount: Int,
+    val totalEncBytes: Long,
+    val freeSpaceBytes: Long
+)
+
+data class RemoteVaultEncryptedFile(
+    val id: String,
+    val encSizeBytes: Long,
+    val metaEncB64: String,
+    val addedAt: Long
+)
+
+data class RemoteVaultVideo(
+    val id: String,
+    val title: String,
+    val sizeBytes: Long,
+    val durationMs: Long,
+    val width: Int = 0,
+    val height: Int = 0,
+    val resolutionLabel: String = "",
+    val addedAt: Long = 0L
 )
 
 object RemoteDownloadPolicy {

@@ -46,6 +46,8 @@ type CreateTaskRequest struct {
 	RawM3u8Text  string            `json:"rawM3u8Text,omitempty"`
 	QualityLabel string            `json:"qualityLabel,omitempty"`
 	TotalBytes   int64             `json:"totalBytes,omitempty"`
+	IsPrivate    bool              `json:"isPrivate,omitempty"`
+	VaultKeyB64  string            `json:"vaultKeyB64,omitempty"`
 }
 
 type CreateTaskResponse struct {
@@ -71,6 +73,8 @@ type RemoteTask struct {
 	TotalSegments     int               `json:"totalSegments"`
 	IsAesEncrypted    bool              `json:"isAesEncrypted"`
 	IsFmp4            bool              `json:"isFmp4"`
+	IsPrivate         bool              `json:"isPrivate,omitempty"`
+	TitleEncB64       string            `json:"titleEncB64,omitempty"`
 	SpeedBytesPerSec  int64             `json:"speedBytesPerSec"`
 	StatusDetail      string            `json:"statusDetail"`
 	ErrorKind         ErrorKind         `json:"errorKind,omitempty"`
@@ -79,6 +83,25 @@ type RemoteTask struct {
 	OutputFileName    string            `json:"outputFileName,omitempty"`
 	CreatedAt         int64             `json:"createdAt"`
 	UpdatedAt         int64             `json:"updatedAt"`
+}
+
+type VaultInfoResponse struct {
+	SaltBase64      string `json:"saltBase64"`
+	FileCount       int    `json:"fileCount"`
+	ActiveTaskCount int    `json:"activeTaskCount"`
+	TotalEncBytes   int64  `json:"totalEncBytes"`
+	FreeSpaceBytes  int64  `json:"freeSpaceBytes"`
+}
+
+type VaultEncryptedFile struct {
+	ID           string `json:"id"`
+	EncSizeBytes int64  `json:"encSizeBytes"`
+	MetaEncB64   string `json:"metaEncB64"`
+	AddedAt      int64  `json:"addedAt"`
+}
+
+type VaultImportRequest struct {
+	VaultKeyB64 string `json:"vaultKeyB64"`
 }
 
 func (t *RemoteTask) IsActive() bool {

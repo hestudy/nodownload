@@ -36,11 +36,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EnhancedEncryption
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -66,13 +69,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodownload.app.download.DownloadStatus
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.VideoFramePreviewEngine
+import com.nodownload.app.remote.RemoteTask
+import com.nodownload.app.remote.RemoteVaultVideo
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianConfirmDialog
 import com.nodownload.app.ui.components.ObsidianEmptyState
+import com.nodownload.app.ui.components.ObsidianIconButton
+import com.nodownload.app.ui.components.ObsidianProgressTrack
+import com.nodownload.app.ui.components.ObsidianSegmentedControl
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.components.tactileCombinedClickable
 import com.nodownload.app.ui.theme.ObsidianColors
@@ -90,11 +99,41 @@ fun VaultScreen(
     onPlay: (VaultVideo) -> Unit,
     onUnhideToGallery: (VaultVideo) -> Unit,
     onDelete: (VaultVideo) -> Unit,
-    onLock: () -> Unit
+    onLock: () -> Unit,
+    isDecoyMode: Boolean = false,
+    remoteConfigured: Boolean = false,
+    remoteVaultVideos: List<RemoteVaultVideo> = emptyList(),
+    remoteVaultTasks: List<RemoteTask> = emptyList(),
+    remoteVaultError: String? = null,
+    remoteVaultFreeBytes: Long? = null,
+    onRefreshRemoteVault: (() -> Unit)? = null,
+    onPlayRemoteVault: ((RemoteVaultVideo) -> Unit)? = null,
+    onPullRemoteVaultToLocal: ((RemoteVaultVideo) -> Unit)? = null,
+    onDeleteRemoteVault: ((RemoteVaultVideo) -> Unit)? = null,
+    onDeleteRemoteVaultTask: ((String) -> Unit)? = null,
+    onReauthenticatePin: (() -> Unit)? = null
 ) {
     val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
+    val remoteTotalBytes = remember(remoteVaultVideos) { remoteVaultVideos.sumOf { it.sizeBytes } }
+    val activeRemoteVaultTasks = remember(remoteVaultTasks) {
+        remoteVaultTasks.filter { it.status != DownloadStatus.COMPLETED }
+    }
+    var vaultTab by remember { mutableIntStateOf(0) }
     var previewingId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteVideo by remember { mutableStateOf<VaultVideo?>(null) }
+    var pendingDeleteRemoteVideo by remember { mutableStateOf<RemoteVaultVideo?>(null) }
+
+    LaunchedEffect(remoteConfigured) {
+        if (!remoteConfigured && vaultTab == 1) vaultTab = 0
+    }
+    LaunchedEffect(vaultTab, remoteConfigured, isDecoyMode) {
+        if (remoteConfigured && vaultTab == 1 && !isDecoyMode && onRefreshRemoteVault != null) {
+            while (true) {
+                onRefreshRemoteVault()
+                delay(2500L)
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -181,6 +220,193 @@ fun VaultScreen(
                 }
             }
 
+            // Local vs Remote Router Vault Segmented Control
+            if (remoteConfigured) {
+                ObsidianSegmentedControl(
+                    items = listOf(
+                        "本机保险箱 (${videos.size})",
+                        "软路由私密库 (${if (isDecoyMode) 0 else remoteVaultVideos.size})"
+                    ),
+                    selectedIndex = vaultTab,
+                    onSelect = { vaultTab = it }
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+
+            if (remoteConfigured && vaultTab == 1) {
+                val shownRemoteVideos = if (isDecoyMode) emptyList() else remoteVaultVideos
+                val shownRemoteTasks = if (isDecoyMode) emptyList() else activeRemoteVaultTasks
+
+                ObsidianCard(
+                    shape = RoundedCornerShape(18.dp),
+                    containerColor = ObsidianColors.ElevatedCard,
+                    accentBorder = ObsidianColors.Amber,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${shownRemoteVideos.size} 个远端密文 · ${Formatters.formatBytes(remoteTotalBytes)}",
+                                    style = ObsidianType.Telemetry,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    text = when {
+                                        isDecoyMode -> "软路由私密空间 · 零明文落盘"
+                                        !remoteVaultError.isNullOrBlank() -> remoteVaultError
+                                        remoteVaultFreeBytes != null && remoteVaultFreeBytes > 0L ->
+                                            "软路由可用 ${Formatters.formatBytes(remoteVaultFreeBytes)} · PIN 派生密钥流式解密"
+                                        else -> "PIN 派生密钥 · 软路由零密钥零明文"
+                                    },
+                                    color = if (!isDecoyMode && !remoteVaultError.isNullOrBlank()) ObsidianColors.Danger else ObsidianColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!isDecoyMode && onRefreshRemoteVault != null) {
+                                ObsidianIconButton(
+                                    icon = Icons.Rounded.Refresh,
+                                    contentDescription = "刷新软路由私密库",
+                                    size = 32.dp,
+                                    iconSize = 16.dp,
+                                    tint = ObsidianColors.Amber,
+                                    onClick = onRefreshRemoteVault
+                                )
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ObsidianBadge("PIN 派生密钥", ObsidianColors.Amber, icon = Icons.Rounded.Router)
+                            ObsidianBadge("零密钥落软路由", ObsidianColors.Emerald)
+                            ObsidianBadge("内存流式解密", ObsidianColors.Cyan)
+                        }
+                        if (!isDecoyMode && !vaultRepository.hasRemoteVaultPinBinding && onReauthenticatePin != null) {
+                            Text(
+                                text = "点此输入一次 6 位 PIN 绑定远端派生密钥 →",
+                                color = ObsidianColors.Amber,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ObsidianColors.Amber.copy(alpha = 0.14f))
+                                    .tactileClickable(pressedScale = 0.96f, onClick = onReauthenticatePin)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Active encrypted remote download tasks
+                if (shownRemoteTasks.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        shownRemoteTasks.take(3).forEach { rTask ->
+                            val pct = (rTask.progress * 100f).toInt().coerceIn(0, 100)
+                            ObsidianCard(
+                                shape = RoundedCornerShape(14.dp),
+                                accentBorder = if (rTask.status == DownloadStatus.FAILED) ObsidianColors.Danger else ObsidianColors.Amber,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = rTask.title,
+                                            color = ObsidianColors.TextPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (rTask.status == DownloadStatus.FAILED) "失败" else "$pct%",
+                                                style = ObsidianType.TelemetrySmall,
+                                                color = if (rTask.status == DownloadStatus.FAILED) ObsidianColors.Danger else ObsidianColors.Amber,
+                                                fontSize = 11.sp
+                                            )
+                                            if (onDeleteRemoteVaultTask != null) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "删除私密任务",
+                                                    tint = ObsidianColors.TextMuted,
+                                                    modifier = Modifier
+                                                        .size(16.dp)
+                                                        .clickable { onDeleteRemoteVaultTask(rTask.id) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    ObsidianProgressTrack(
+                                        progress = rTask.progress,
+                                        brush = if (rTask.status == DownloadStatus.FAILED) ObsidianColors.DangerGradient else ObsidianColors.AmberGradient,
+                                        height = 4.dp
+                                    )
+                                    Text(
+                                        text = rTask.errorMessage?.takeIf { rTask.status == DownloadStatus.FAILED }
+                                            ?: rTask.statusDetail,
+                                        color = if (rTask.status == DownloadStatus.FAILED) ObsidianColors.Danger else ObsidianColors.TextMuted,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                if (shownRemoteVideos.isEmpty()) {
+                    ObsidianEmptyState(
+                        icon = Icons.Rounded.Router,
+                        title = "软路由私密库暂无加密视频",
+                        subtitle = "嗅探视频后选择「推给软路由」并开启「软路由私密加密下载」，视频将零明文加密存入软路由",
+                        accent = ObsidianColors.Amber,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(11.dp),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(shownRemoteVideos, key = { it.id }) { rv ->
+                            RemoteVaultVideoCard(
+                                video = rv,
+                                onPlay = { onPlayRemoteVault?.invoke(rv) },
+                                onPullToLocalVault = { onPullRemoteVaultToLocal?.invoke(rv) },
+                                onRequestDelete = { pendingDeleteRemoteVideo = rv },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
+                    }
+                }
+            } else {
             // Security Telemetry Banner
             ObsidianCard(
                 shape = RoundedCornerShape(18.dp),
@@ -258,6 +484,7 @@ fun VaultScreen(
                     }
                 }
             }
+            }
         }
     }
 
@@ -269,6 +496,161 @@ fun VaultScreen(
             onConfirm = { onDelete(target) },
             onDismiss = { pendingDeleteVideo = null }
         )
+    }
+
+    pendingDeleteRemoteVideo?.let { target ->
+        ObsidianConfirmDialog(
+            title = "彻底删除软路由密文？",
+            message = "将从软路由永久销毁加密视频「${target.title}」(${Formatters.formatBytes(target.sizeBytes)})，无法恢复。",
+            confirmText = "彻底删除",
+            onConfirm = { onDeleteRemoteVault?.invoke(target) },
+            onDismiss = { pendingDeleteRemoteVideo = null }
+        )
+    }
+}
+
+@Composable
+private fun RemoteVaultVideoCard(
+    video: RemoteVaultVideo,
+    onPlay: () -> Unit,
+    onPullToLocalVault: () -> Unit,
+    onRequestDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var menuExpanded by remember(video.id) { mutableStateOf(false) }
+
+    ObsidianCard(
+        shape = RoundedCornerShape(16.dp),
+        accentBorder = ObsidianColors.Amber.copy(alpha = 0.45f),
+        modifier = modifier
+            .fillMaxWidth()
+            .tactileClickable(pressedScale = 0.97f, onClick = onPlay)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 10f)
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0xFF451A03), Color(0xFF78350F), Color(0xFF1E293B))
+                    )
+                )
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.55f), CircleShape)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "流式解密播放",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            DarkPillTag(
+                text = if (video.resolutionLabel.isNotBlank()) "密文 · ${video.resolutionLabel}" else "软路由密文",
+                accent = ObsidianColors.Amber,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(7.dp)
+            )
+
+            if (video.durationMs > 0L) {
+                DarkPillTag(
+                    text = Formatters.formatDurationSeconds(video.durationMs / 1000L),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 9.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = video.title,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ObsidianColors.TextPrimary,
+                    maxLines = 2,
+                    minLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = Formatters.formatBytes(video.sizeBytes),
+                    style = ObsidianType.TelemetrySmall,
+                    fontSize = 11.sp,
+                    color = ObsidianColors.TextSecondary
+                )
+            }
+
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .tactileClickable(pressedScale = 0.88f) { menuExpanded = true }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "远端私密视频操作",
+                        tint = ObsidianColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = ObsidianColors.SheetSurface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderBright)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("流式解密播放", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onPlay()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("加密拉回本机保险箱", color = ObsidianColors.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                        leadingIcon = { Icon(Icons.Rounded.Download, null, tint = ObsidianColors.Cyan, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onPullToLocalVault()
+                        }
+                    )
+                    HorizontalDivider(color = ObsidianColors.BorderHairline, modifier = Modifier.padding(vertical = 2.dp))
+                    DropdownMenuItem(
+                        text = { Text("永久删除远端密文", color = ObsidianColors.Danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Danger, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestDelete()
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 

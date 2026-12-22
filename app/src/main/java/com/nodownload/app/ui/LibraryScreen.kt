@@ -133,6 +133,7 @@ fun LibraryScreen(
     onRefreshRemoteFiles: (() -> Unit)? = null,
     onPlayRemote: ((RemoteFile) -> Unit)? = null,
     onPullRemoteToLocal: ((RemoteFile, Boolean) -> Unit)? = null,
+    onHideRemoteToRemoteVault: ((RemoteFile) -> Unit)? = null,
     onDeleteRemoteFile: ((RemoteFile) -> Unit)? = null
 ) {
     val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
@@ -493,6 +494,7 @@ fun LibraryScreen(
                             onPlay = { onPlayRemote?.invoke(file) },
                             onPullToGallery = { onPullRemoteToLocal?.invoke(file, false) },
                             onPullToVault = { onPullRemoteToLocal?.invoke(file, true) },
+                            onHideToRemoteVault = onHideRemoteToRemoteVault?.let { cb -> { cb(file) } },
                             onRequestDelete = { pendingDeleteRemoteFile = file },
                             modifier = Modifier.animateItem()
                         )
@@ -718,6 +720,7 @@ private fun RemoteLibraryCard(
     onPlay: () -> Unit,
     onPullToGallery: () -> Unit,
     onPullToVault: () -> Unit,
+    onHideToRemoteVault: (() -> Unit)?,
     onRequestDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -862,13 +865,23 @@ private fun RemoteLibraryCard(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("加密拉入私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                        text = { Text("加密拉入本机私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
                         leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
                         onClick = {
                             menuExpanded = false
                             onPullToVault()
                         }
                     )
+                    if (onHideToRemoteVault != null) {
+                        DropdownMenuItem(
+                            text = { Text("移入软路由私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                            leadingIcon = { Icon(Icons.Rounded.Router, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onHideToRemoteVault()
+                            }
+                        )
+                    }
                     HorizontalDivider(color = ObsidianColors.BorderHairline, modifier = Modifier.padding(vertical = 2.dp))
                     DropdownMenuItem(
                         text = { Text("删除软路由文件", color = ObsidianColors.Danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },

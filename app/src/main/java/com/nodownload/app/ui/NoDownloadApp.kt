@@ -106,7 +106,8 @@ private data class PlayingMedia(
     val isEncryptedVault: Boolean = false,
     val vaultVideoId: String? = null,
     val remoteStreamUrl: String? = null,
-    val remoteHeaders: Map<String, String> = emptyMap()
+    val remoteHeaders: Map<String, String> = emptyMap(),
+    val customVaultKeyBytes: ByteArray? = null
 )
 
 @Composable
@@ -150,6 +151,10 @@ fun NoDownloadApp(
     val remoteFiles by remoteWorkerRepository.files.collectAsState()
     val remoteHealth by remoteWorkerRepository.health.collectAsState()
     val remoteError by remoteWorkerRepository.connectionError.collectAsState()
+    val remoteVaultVideos by remoteWorkerRepository.vaultVideos.collectAsState()
+    val remoteVaultTasks by remoteWorkerRepository.vaultTasks.collectAsState()
+    val remoteVaultError by remoteWorkerRepository.vaultError.collectAsState()
+    val remoteVaultFreeBytes by remoteWorkerRepository.vaultFreeBytes.collectAsState()
 
     var destination by remember { mutableStateOf(AppDestination.BROWSER) }
     var showSnifferSheet by remember { mutableStateOf(false) }
@@ -207,11 +212,20 @@ fun NoDownloadApp(
                     playingMedia = null
                 }
                 previewEngine.clearVaultMemoryCache()
+                remoteWorkerRepository.clearRemoteVaultMemoryCache()
                 vaultRepository.lock()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(vaultMode, remoteSettings.isConfigured) {
+        if (vaultMode == VaultMode.REAL && remoteSettings.isConfigured) {
+            remoteWorkerRepository.refreshRemoteVault(vaultRepository)
+        } else {
+            remoteWorkerRepository.clearRemoteVaultMemoryCache()
+        }
     }
 
     val activeDownloadCount = remember(tasks) { tasks.count { it.status != com.nodownload.app.download.DownloadStatus.COMPLETED } }
@@ -457,6 +471,19 @@ fun NoDownloadApp(
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 }
                             },
+                            onHideRemoteToRemoteVault = { rf ->
+                                if (!vaultRepository.isConfigured || !vaultRepository.hasRemoteVaultPinBinding) {
+                                    Toast.makeText(context, "请先设置或输入一次 6 位 PIN 以绑定远端私密密钥", Toast.LENGTH_SHORT).show()
+                                    showVaultUnlockDialog = true
+                                } else {
+                                    Toast.makeText(context, "正在软路由端 AES-256 加密入库...", Toast.LENGTH_SHORT).show()
+                                    scope.launch {
+                                        val res = remoteWorkerRepository.hidePublicRemoteFileToRemoteVault(rf, vaultRepository)
+                                        val msg = if (res.isSuccess) "已加密移入软路由私密空间" else "加密移入失败：${res.exceptionOrNull()?.message}"
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
                             onDeleteRemoteFile = { rf ->
                                 remoteWorkerRepository.deleteFile(rf.id) { res ->
                                     scope.launch {
@@ -526,8 +553,57 @@ fun NoDownloadApp(
                 },
                 onLock = {
                     previewEngine.clearVaultMemoryCache()
+                    remoteWorkerRepository.clearRemoteVaultMemoryCache()
                     vaultRepository.lock()
-                }
+                },
+                isDecoyMode = vaultMode == VaultMode.DECOY,
+                remoteConfigured = remoteSettings.isConfigured,
+                remoteVaultVideos = remoteVaultVideos,
+                remoteVaultTasks = remoteVaultTasks,
+                remoteVaultError = remoteVaultError,
+                remoteVaultFreeBytes = remoteVaultFreeBytes,
+                onRefreshRemoteVault = {
+                    scope.launch { remoteWorkerRepository.refreshRemoteVault(vaultRepository) }
+                },
+                onPlayRemoteVault = { rv ->
+                    val rKey = remoteWorkerRepository.currentRemoteVaultKey()
+                    if (rKey == null) {
+                        Toast.makeText(context, "请先用 6 位 PIN 解锁一次以派生远端密钥", Toast.LENGTH_SHORT).show()
+                        showVaultUnlockDialog = true
+                    } else {
+                        playingMedia = PlayingMedia(
+                            title = rv.title,
+                            filePath = "",
+                            durationMs = rv.durationMs,
+                            isEncryptedVault = true,
+                            remoteStreamUrl = remoteWorkerRepository.vaultStreamUrlFor(rv.id),
+                            remoteHeaders = remoteWorkerRepository.authHeaders(),
+                            customVaultKeyBytes = rKey
+                        )
+                    }
+                },
+                onPullRemoteVaultToLocal = { rv ->
+                    Toast.makeText(context, "正在零明文拉回本机保险箱：${rv.title}", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        val res = remoteWorkerRepository.pullRemoteVaultVideoToLocalVault(rv, vaultRepository)
+                        val msg = if (res.isSuccess) "已加密拉回本机私密空间：${rv.title}" else "拉回失败：${res.exceptionOrNull()?.message}"
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDeleteRemoteVault = { rv ->
+                    scope.launch {
+                        val res = remoteWorkerRepository.deleteRemoteVaultFile(rv.id, vaultRepository)
+                        val msg = if (res.isSuccess) "已永久销毁软路由密文" else "删除失败：${res.exceptionOrNull()?.message}"
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDeleteRemoteVaultTask = { taskId ->
+                    remoteWorkerRepository.deleteTask(taskId) { err ->
+                        scope.launch { Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+                    }
+                    scope.launch { remoteWorkerRepository.refreshRemoteVault(vaultRepository) }
+                },
+                onReauthenticatePin = { showVaultUnlockDialog = true }
             )
         }
     }
@@ -569,20 +645,28 @@ fun NoDownloadApp(
                 settings = remoteSettings,
                 isPrivateTab = browserState.isPrivateMode
             ),
-            onStartRemoteDownload = { media, variant ->
-                scope.launch {
-                    val res = remoteWorkerRepository.submitTask(
-                        media = media,
-                        overrideUrl = variant?.url,
-                        audioUrl = variant?.audioUrl,
-                        qualityLabel = variant?.displayQuality
-                    )
-                    val msg = when {
-                        res.errorMessage != null -> "推送软路由失败：${res.errorMessage}"
-                        res.alreadyActive -> "软路由已在下载该视频"
-                        else -> "已推送至软路由下载：${media.displayTitle}"
+            onStartRemoteDownload = { media, variant, isPrivate ->
+                if (isPrivate && (!vaultRepository.isConfigured || !vaultRepository.hasRemoteVaultPinBinding)) {
+                    Toast.makeText(context, "请先设置或输入一次 6 位 PIN 以绑定远端私密密钥", Toast.LENGTH_SHORT).show()
+                    showVaultUnlockDialog = true
+                } else {
+                    scope.launch {
+                        val res = remoteWorkerRepository.submitTask(
+                            media = media,
+                            overrideUrl = variant?.url,
+                            audioUrl = variant?.audioUrl,
+                            qualityLabel = variant?.displayQuality,
+                            isPrivate = isPrivate,
+                            vaultRepository = vaultRepository
+                        )
+                        val msg = when {
+                            res.errorMessage != null -> "推送软路由失败：${res.errorMessage}"
+                            res.alreadyActive -> "软路由已在下载该视频"
+                            isPrivate -> "已推送至软路由私密加密下载（零明文落盘）"
+                            else -> "已推送至软路由下载：${media.displayTitle}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     }
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
             }
         )
@@ -698,7 +782,7 @@ fun NoDownloadApp(
             durationHintMs = media.durationMs,
             previewEngine = previewEngine,
             isEncryptedVault = media.isEncryptedVault,
-            vaultKeyBytes = if (media.isEncryptedVault) vaultRepository.dataKey() else null,
+            vaultKeyBytes = if (media.isEncryptedVault) (media.customVaultKeyBytes ?: vaultRepository.dataKey()) else null,
             vaultVideoId = media.vaultVideoId,
             remoteStreamUrl = media.remoteStreamUrl,
             remoteHeaders = media.remoteHeaders,

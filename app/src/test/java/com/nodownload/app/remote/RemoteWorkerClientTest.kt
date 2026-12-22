@@ -139,6 +139,29 @@ class RemoteWorkerClientTest {
                         }
                     """.trimIndent()
 
+                    path == "/api/v1/vault/info" && req.method == "GET" -> 200 to """
+                        {
+                          "saltBase64":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                          "fileCount":1,
+                          "activeTaskCount":0,
+                          "totalEncBytes":123456,
+                          "freeSpaceBytes":88000000000
+                        }
+                    """.trimIndent()
+
+                    path == "/api/v1/vault/files" && req.method == "GET" -> 200 to """
+                        {
+                          "files":[
+                            {
+                              "id":"v-1",
+                              "encSizeBytes":123456,
+                              "metaEncB64":"YWJj",
+                              "addedAt":1700000000000
+                            }
+                          ]
+                        }
+                    """.trimIndent()
+
                     else -> 404 to """{"error":"not found"}"""
                 }
 
@@ -275,5 +298,35 @@ class RemoteWorkerClientTest {
         assertEquals("http://100.127.244.12:9830", loaded.normalizedBaseUrl())
         assertEquals("tok-abc", loaded.token)
         assertTrue(loaded.defaultTargetRemote)
+    }
+
+    @Test
+    fun vaultInfoFilesAndPrivateSubmitWireContract() = runBlocking {
+        val info = client.getVaultInfo(baseUrl, expectedToken).getOrThrow()
+        assertEquals("MDEyMzQ1Njc4OWFiY2RlZg==", info.saltBase64)
+        assertEquals(1, info.fileCount)
+
+        val encFiles = client.listVaultFiles(baseUrl, expectedToken).getOrThrow()
+        assertEquals(1, encFiles.size)
+        assertEquals("v-1", encFiles[0].id)
+
+        val media = DetectedMedia(
+            url = "https://cdn.test/priv.m3u8",
+            type = MediaType.M3U8,
+            pageUrl = "https://site.test/watch",
+            pageTitle = "Private Clip",
+            headers = emptyMap()
+        )
+        val res = client.submitTask(
+            baseUrl = baseUrl,
+            token = expectedToken,
+            media = media,
+            isPrivate = true,
+            vaultKeyB64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        )
+        assertNull(res.errorMessage)
+        val sent = JSONObject(requireNotNull(lastPostBody))
+        assertTrue(sent.getBoolean("isPrivate"))
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", sent.getString("vaultKeyB64"))
     }
 }

@@ -1,6 +1,11 @@
 package com.nodownload.app.remote
 
+import android.util.Base64
 import com.nodownload.app.sniffer.DetectedMedia
+import com.nodownload.app.vault.VaultCipher
+import com.nodownload.app.vault.VaultMode
+import com.nodownload.app.vault.VaultRepository
+import com.nodownload.app.vault.VaultVideo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -8,7 +13,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.FilterInputStream
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 data class LocalFallbackPayload(
@@ -20,7 +30,7 @@ data class LocalFallbackPayload(
 
 class RemoteWorkerRepository(
     val settingsStore: RemoteSettingsStore,
-    okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient
 ) {
     private val client = RemoteWorkerClient(okHttpClient)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -32,6 +42,24 @@ class RemoteWorkerRepository(
 
     private val _files = MutableStateFlow<List<RemoteFile>>(emptyList())
     val files: StateFlow<List<RemoteFile>> = _files.asStateFlow()
+
+    private val _vaultVideos = MutableStateFlow<List<RemoteVaultVideo>>(emptyList())
+    val vaultVideos: StateFlow<List<RemoteVaultVideo>> = _vaultVideos.asStateFlow()
+
+    private val _vaultTasks = MutableStateFlow<List<RemoteTask>>(emptyList())
+    val vaultTasks: StateFlow<List<RemoteTask>> = _vaultTasks.asStateFlow()
+
+    private val _vaultError = MutableStateFlow<String?>(null)
+    val vaultError: StateFlow<String?> = _vaultError.asStateFlow()
+
+    private val _vaultFreeBytes = MutableStateFlow<Long?>(null)
+    val vaultFreeBytes: StateFlow<Long?> = _vaultFreeBytes.asStateFlow()
+
+    @Volatile
+    private var cachedVaultSalt: Pair<String, ByteArray>? = null
+
+    @Volatile
+    private var unlockedRemoteVaultKey: ByteArray? = null
 
     private val _health = MutableStateFlow<RemoteHealth?>(null)
     val health: StateFlow<RemoteHealth?> = _health.asStateFlow()
@@ -48,6 +76,21 @@ class RemoteWorkerRepository(
     fun streamUrlFor(fileId: String): String {
         val base = settings.value.normalizedBaseUrl()
         return "$base/api/v1/files/$fileId/stream"
+    }
+
+    fun vaultStreamUrlFor(fileId: String): String {
+        val base = settings.value.normalizedBaseUrl()
+        return "$base/api/v1/vault/files/$fileId/stream"
+    }
+
+    fun currentRemoteVaultKey(): ByteArray? = unlockedRemoteVaultKey?.copyOf()
+
+    fun clearRemoteVaultMemoryCache() {
+        unlockedRemoteVaultKey?.fill(0)
+        unlockedRemoteVaultKey = null
+        _vaultVideos.value = emptyList()
+        _vaultTasks.value = emptyList()
+        _vaultError.value = null
     }
 
     fun authHeaders(): Map<String, String> = settings.value.authHeaders()
@@ -67,31 +110,230 @@ class RemoteWorkerRepository(
         media: DetectedMedia,
         overrideUrl: String? = null,
         audioUrl: String? = null,
-        qualityLabel: String? = null
+        qualityLabel: String? = null,
+        isPrivate: Boolean = false,
+        vaultRepository: VaultRepository? = null
     ): RemoteSubmitResult {
         val s = settings.value
         if (!s.isConfigured) {
             return RemoteSubmitResult(errorMessage = "尚未启用或配置软路由地址")
         }
-        val res = client.submitTask(
-            baseUrl = s.normalizedBaseUrl(),
-            token = s.token,
-            media = media,
-            overrideUrl = overrideUrl,
-            audioUrl = audioUrl,
-            qualityLabel = qualityLabel
-        )
-        res.task?.let { t ->
-            fallbackCache[t.id] = LocalFallbackPayload(
+
+        var keyBytes: ByteArray? = null
+        var keyB64: String? = null
+        if (isPrivate) {
+            val repo = vaultRepository
+                ?: return RemoteSubmitResult(errorMessage = "缺少私密空间密钥上下文")
+            val derived = resolveRemoteVaultKey(repo, requireRealUnlocked = false)
+                .getOrElse { return RemoteSubmitResult(errorMessage = it.message ?: "无法派生远端私密密钥") }
+            keyBytes = derived
+            keyB64 = Base64.encodeToString(derived, Base64.NO_WRAP)
+        }
+
+        return try {
+            val res = client.submitTask(
+                baseUrl = s.normalizedBaseUrl(),
+                token = s.token,
                 media = media,
                 overrideUrl = overrideUrl,
                 audioUrl = audioUrl,
-                qualityLabel = qualityLabel
+                qualityLabel = qualityLabel,
+                isPrivate = isPrivate,
+                vaultKeyB64 = keyB64
             )
-            refreshTasksAsync()
+            res.task?.let { t ->
+                fallbackCache[t.id] = LocalFallbackPayload(
+                    media = media,
+                    overrideUrl = overrideUrl,
+                    audioUrl = audioUrl,
+                    qualityLabel = qualityLabel
+                )
+                if (!isPrivate) {
+                    refreshTasksAsync()
+                }
+            }
+            res
+        } finally {
+            keyBytes?.fill(0)
+        }
+    }
+
+    suspend fun resolveRemoteVaultKey(
+        vaultRepository: VaultRepository,
+        requireRealUnlocked: Boolean
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("尚未配置软路由"))
+        if (requireRealUnlocked && vaultRepository.mode.value != VaultMode.REAL) {
+            return@withContext Result.failure(IllegalStateException("私密空间未解锁"))
+        }
+        val base = s.normalizedBaseUrl()
+        val salt = cachedVaultSalt?.takeIf { it.first == base }?.second ?: run {
+            val info = client.getVaultInfo(base, s.token).getOrElse {
+                return@withContext Result.failure(it)
+            }
+            _vaultFreeBytes.value = info.freeSpaceBytes
+            val decoded = runCatching { Base64.decode(info.saltBase64, Base64.NO_WRAP) }.getOrNull()
+            if (decoded == null || decoded.size != 16) {
+                return@withContext Result.failure(IllegalStateException("软路由未返回有效私密盐值（请升级软路由服务）"))
+            }
+            cachedVaultSalt = base to decoded
+            decoded
+        }
+        val derived = vaultRepository.deriveRemoteVaultKey(salt, requireRealUnlocked = requireRealUnlocked)
+            ?: return@withContext Result.failure(IllegalStateException("请先用 6 位 PIN 解锁一次私密空间以绑定远端派生密钥"))
+        Result.success(derived)
+    }
+
+    suspend fun refreshRemoteVault(vaultRepository: VaultRepository): Result<Unit> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured || vaultRepository.mode.value != VaultMode.REAL) {
+            clearRemoteVaultMemoryCache()
+            return@withContext Result.success(Unit)
+        }
+        val key = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = true).getOrElse { err ->
+            _vaultError.value = err.message ?: "无法初始化远端私密密钥"
+            return@withContext Result.failure(err)
+        }
+        unlockedRemoteVaultKey?.fill(0)
+        unlockedRemoteVaultKey = key.copyOf()
+
+        val base = s.normalizedBaseUrl()
+        val infoRes = client.getVaultInfo(base, s.token)
+        infoRes.onSuccess { _vaultFreeBytes.value = it.freeSpaceBytes }
+
+        val filesRes = client.listVaultFiles(base, s.token)
+        val tasksRes = client.listVaultTasks(base, s.token)
+
+        filesRes.onSuccess { encList ->
+            val decrypted = encList.mapNotNull { enc -> decryptVaultFileMetadata(enc, key) }
+            _vaultVideos.value = decrypted
+            _vaultError.value = null
+        }.onFailure { err ->
+            _vaultError.value = RemoteWorkerClient.formatFriendlyError(err)
+        }
+
+        tasksRes.onSuccess { rawTasks ->
+            _vaultTasks.value = rawTasks.map { t ->
+                val plainTitle = t.titleEncB64?.let { b64 ->
+                    runCatching {
+                        VaultCipher.decryptGcm(Base64.decode(b64, Base64.NO_WRAP), key)
+                            .toString(Charsets.UTF_8)
+                    }.getOrNull()
+                }
+                if (!plainTitle.isNullOrBlank()) t.copy(title = plainTitle) else t
+            }
+        }
+
+        key.fill(0)
+        if (filesRes.isSuccess) Result.success(Unit) else Result.failure(filesRes.exceptionOrNull()!!)
+    }
+
+    suspend fun deleteRemoteVaultFile(fileId: String, vaultRepository: VaultRepository): Result<Unit> {
+        val s = settings.value
+        if (!s.isConfigured) return Result.failure(IllegalStateException("未配置软路由"))
+        val res = client.deleteVaultFile(s.normalizedBaseUrl(), s.token, fileId)
+        if (res.isSuccess) {
+            refreshRemoteVault(vaultRepository)
         }
         return res
     }
+
+    suspend fun hidePublicRemoteFileToRemoteVault(
+        file: RemoteFile,
+        vaultRepository: VaultRepository
+    ): Result<Unit> {
+        val s = settings.value
+        if (!s.isConfigured) return Result.failure(IllegalStateException("未配置软路由"))
+        val key = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = false)
+            .getOrElse { return Result.failure(it) }
+        return try {
+            val keyB64 = Base64.encodeToString(key, Base64.NO_WRAP)
+            val res = client.importPublicFileToVault(s.normalizedBaseUrl(), s.token, file.id, keyB64)
+            if (res.isSuccess) {
+                refreshFiles()
+            }
+            res.map { Unit }
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    /**
+     * Pulls an encrypted remote vault video straight into the phone's local encrypted Vault
+     * by decrypting the remote AES-256-CTR stream on the fly and re-encrypting with the local
+     * KeyStore data key — zero plaintext bytes ever touch phone storage.
+     */
+    suspend fun pullRemoteVaultVideoToLocalVault(
+        video: RemoteVaultVideo,
+        vaultRepository: VaultRepository
+    ): Result<VaultVideo> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        val remoteKey = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = true)
+            .getOrElse { return@withContext Result.failure(it) }
+        try {
+            val reqBuilder = Request.Builder().url(vaultStreamUrlFor(video.id))
+            s.authHeaders().forEach { (k, v) -> reqBuilder.header(k, v) }
+            okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IOException("拉取远端密文失败 (HTTP ${resp.code})"))
+                }
+                val bodyStream = resp.body?.byteStream()
+                    ?: return@withContext Result.failure(IOException("远端密文响应为空"))
+                val hdrBytes = ByteArray(VaultCipher.HEADER_SIZE)
+                var readOff = 0
+                while (readOff < VaultCipher.HEADER_SIZE) {
+                    val n = bodyStream.read(hdrBytes, readOff, VaultCipher.HEADER_SIZE - readOff)
+                    if (n <= 0) return@withContext Result.failure(IOException("远端密文头部损坏"))
+                    readOff += n
+                }
+                val hdr = VaultCipher.parseHeader(hdrBytes)
+                val ctrCipher = VaultCipher.createCtrCipherAtOffset(remoteKey, hdr.baseIv, 0L)
+                val decryptingStream = object : FilterInputStream(bodyStream) {
+                    private var scratch = ByteArray(64 * 1024)
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (len == 0) return 0
+                        if (scratch.size < len) scratch = ByteArray(len)
+                        val n = `in`.read(scratch, 0, len)
+                        if (n <= 0) return n
+                        return ctrCipher.update(scratch, 0, n, b, off)
+                    }
+                }
+                val saved = vaultRepository.ingestDecryptedStreamDirectly(
+                    plaintextStream = decryptingStream,
+                    plaintextLength = hdr.plaintextLength,
+                    title = video.title,
+                    durationMs = video.durationMs,
+                    resolutionLabel = video.resolutionLabel
+                )
+                Result.success(saved)
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            remoteKey.fill(0)
+        }
+    }
+
+    private fun decryptVaultFileMetadata(
+        enc: RemoteVaultEncryptedFile,
+        key: ByteArray
+    ): RemoteVaultVideo? = runCatching {
+        val raw = Base64.decode(enc.metaEncB64, Base64.NO_WRAP)
+        val plain = VaultCipher.decryptGcm(raw, key).toString(Charsets.UTF_8)
+        val obj = JSONObject(plain)
+        RemoteVaultVideo(
+            id = enc.id,
+            title = obj.optString("title", "私密视频"),
+            sizeBytes = obj.optLong("sizeBytes", (enc.encSizeBytes - VaultCipher.HEADER_SIZE).coerceAtLeast(0L)),
+            durationMs = obj.optLong("durationMs", 0L),
+            width = obj.optInt("width", 0),
+            height = obj.optInt("height", 0),
+            resolutionLabel = obj.optString("resolutionLabel", ""),
+            addedAt = obj.optLong("addedAt", enc.addedAt)
+        )
+    }.getOrNull()
 
     /**
      * Resolves everything needed to fall back a failed remote task (e.g. 403 IP-bound CDN)

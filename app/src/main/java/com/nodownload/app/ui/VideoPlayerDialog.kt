@@ -103,6 +103,7 @@ import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
 import com.nodownload.app.vault.EncryptedFileDataSource
+import com.nodownload.app.vault.EncryptedRemoteHttpDataSource
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.abs
@@ -163,6 +164,13 @@ fun VideoPlayerDialog(
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
         when {
+            isEncryptedVault && isRemoteStream && vaultKeyBytes != null && okHttpClient != null -> {
+                builder.setMediaSourceFactory(
+                    DefaultMediaSourceFactory(
+                        EncryptedRemoteHttpDataSource.Factory(okHttpClient, remoteHeaders, vaultKeyBytes)
+                    )
+                )
+            }
             isRemoteStream && okHttpClient != null -> {
                 val factory = OkHttpDataSource.Factory(okHttpClient)
                 if (remoteHeaders.isNotEmpty()) {
@@ -743,8 +751,8 @@ fun VideoPlayerDialog(
                                 }
                             } else {
                                 ObsidianBadge(
-                                    text = "软路由串流",
-                                    color = ObsidianColors.Emerald
+                                    text = if (isEncryptedVault) "软路由密文串流" else "软路由串流",
+                                    color = if (isEncryptedVault) ObsidianColors.Amber else ObsidianColors.Emerald
                                 )
                             }
                         }
