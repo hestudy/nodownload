@@ -14,6 +14,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class DownloaderResumeTest {
@@ -24,6 +26,7 @@ class DownloaderResumeTest {
         val playlistHits = AtomicInteger(0)
         val seg0Hits = AtomicInteger(0)
         val seg1ShouldFail = AtomicInteger(1)
+        val seg0Finished = CountDownLatch(1)
 
         // Valid 188-byte MPEG-TS packets starting with sync byte 0x47
         val ts0 = ByteArray(188 * 2) { idx -> if (idx % 188 == 0) 0x47 else 0x11 }
@@ -66,6 +69,7 @@ class DownloaderResumeTest {
                     }
                     path.endsWith("/sub/seg0.ts") -> {
                         seg0Hits.incrementAndGet()
+                        seg0Finished.countDown()
                         Response.Builder()
                             .request(req)
                             .protocol(Protocol.HTTP_1_1)
@@ -76,6 +80,8 @@ class DownloaderResumeTest {
                     }
                     path.endsWith("/sub/seg1.ts") -> {
                         if (seg1ShouldFail.get() > 0) {
+                            // Wait deterministically for seg0 to complete before failing seg1
+                            seg0Finished.await(5, TimeUnit.SECONDS)
                             Response.Builder()
                                 .request(req)
                                 .protocol(Protocol.HTTP_1_1)
@@ -99,7 +105,7 @@ class DownloaderResumeTest {
             .build()
 
         try {
-            val downloader = M3u8Downloader(client, concurrency = 1)
+            val downloader = M3u8Downloader(client, concurrency = 2)
             val cacheFile = File(tempDir, "playlist.m3u8")
             val playlistUrl = "https://cdn.example.com/sub/index.m3u8"
 
