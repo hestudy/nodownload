@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>noDownload 软路由控制台</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --surface: #131a26;
+    --card: #182232;
+    --border: rgba(148,163,184,0.16);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --cyan: #22d3ee;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 20px 16px 60px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+    margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--emerald); box-shadow: 0 0 12px var(--emerald);
+  }
+  .brand h1 { margin: 0; font-size: 20px; letter-spacing: 0.2px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .badge {
+    font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  }
+  .badge.ok { color: var(--emerald); border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.1); }
+  .badge.cyan { color: var(--cyan); border-color: rgba(34,211,238,0.35); background: rgba(34,211,238,0.1); }
+  .badge.err { color: var(--danger); border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.1); }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    padding: 16px; margin-bottom: 16px;
+  }
+  .btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 7px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: opacity .15s, border-color .15s;
+  }
+  .btn:hover { opacity: 0.9; border-color: rgba(148,163,184,0.35); }
+  .btn.primary { background: linear-gradient(135deg, #0891b2, #10b981); border: none; color: #fff; }
+  .btn.danger { color: var(--danger); border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.08); }
+  .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+
+  input, select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 12px; font-size: 13px; outline: none;
+  }
+  input:focus { border-color: var(--cyan); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .grow { flex: 1 1 220px; }
+
+  .tabs {
+    display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 4px; gap: 4px; margin-bottom: 14px;
+  }
+  .tab {
+    padding: 7px 16px; border-radius: 9px; font-size: 13px; font-weight: 600;
+    color: var(--muted); cursor: pointer; border: none; background: transparent;
+  }
+  .tab.active { background: var(--card); color: var(--cyan); }
+
+  .task-item {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px; margin-bottom: 10px;
+  }
+  .task-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .task-title { font-weight: 600; font-size: 14px; word-break: break-all; }
+  .task-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .bar-bg {
+    height: 6px; border-radius: 999px; background: rgba(148,163,184,0.16);
+    overflow: hidden; margin: 10px 0 8px;
+  }
+  .bar-fill {
+    height: 100%; background: linear-gradient(90deg, var(--cyan), var(--emerald));
+    transition: width .25s ease;
+  }
+  .bar-fill.failed { background: var(--danger); }
+  .bar-fill.remux { background: var(--amber); }
+  .task-foot { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); flex-wrap: wrap; gap: 8px; }
+
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px;
+  }
+  .file-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .file-title { font-weight: 600; font-size: 14px; word-break: break-word; }
+  .file-meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; }
+  .empty { text-align: center; padding: 36px 12px; color: var(--muted); font-size: 13px; }
+
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.82); display: none;
+    align-items: center; justify-content: center; padding: 16px; z-index: 99;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    width: 100%; max-width: 880px; padding: 14px;
+  }
+  .modal video { width: 100%; max-height: 70vh; border-radius: 10px; background: #000; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-dot" id="statusDot"></div>
+      <h1>noDownload 软路由控制台</h1>
+    </div>
+    <div class="badges" id="healthBadges">
+      <span class="badge">未连接</span>
+    </div>
+  </div>
+
+  <!-- Login Card -->
+  <div class="card" id="authCard">
+    <div style="font-weight:600;margin-bottom:8px;">输入 Bearer Token 鉴权密钥</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:12px;">
+      可在 LuCI「服务 → noDownload」中查看，或从 LuCI 点击「打开 Web 控制台」自动免密登录。
+    </div>
+    <div class="row">
+      <input type="password" id="tokenInput" class="grow" placeholder="粘贴 Bearer Token" />
+      <button class="btn primary" onclick="saveTokenAndConnect()">连接控制台</button>
+    </div>
+    <div id="authError" style="color:var(--danger);font-size:12px;margin-top:8px;"></div>
+  </div>
+
+  <!-- Main Workspace -->
+  <div id="appBody" class="hidden">
+    <!-- Quick Manual Enqueue -->
+    <div class="card">
+      <div class="row">
+        <input type="text" id="newUrl" class="grow" placeholder="直接粘贴 MP4 / M3U8 链接提交给软路由下载..." />
+        <input type="text" id="newTitle" style="width:200px;" placeholder="自定义标题（可选）" />
+        <button class="btn primary" onclick="submitManual()">提交下载</button>
+        <button class="btn" onclick="refreshAll()">刷新</button>
+        <button class="btn sm" onclick="logout()">切换密钥</button>
+      </div>
+      <div id="submitHint" style="font-size:12px;margin-top:6px;color:var(--muted);"></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" id="tabTasks" onclick="switchTab('tasks')">下载任务 (<span id="taskCount">0</span>)</button>
+      <button class="tab" id="tabFiles" onclick="switchTab('files')">软路由视频库 (<span id="fileCount">0</span>)</button>
+    </div>
+
+    <div id="tasksPane"></div>
+    <div id="filesPane" class="hidden"></div>
+  </div>
+</div>
+
+<!-- Video Player Modal -->
+<div class="modal-bg" id="playerModal" onclick="if(event.target===this)closePlayer()">
+  <div class="modal">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <div id="playerTitle" style="font-weight:600;font-size:14px;"></div>
+      <button class="btn sm" onclick="closePlayer()">关闭</button>
+    </div>
+    <video id="videoEl" controls playsinline></video>
+  </div>
+</div>
+
+<script>
+const STORAGE_KEY = 'nodownload_worker_token';
+let token = localStorage.getItem(STORAGE_KEY) || '';
+let activeTab = 'tasks';
+let pollTimer = null;
+
+// Support deep-link token from LuCI button: /#token=xxx or /?token=xxx
+(function absorbUrlToken() {
+  const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const query = new URLSearchParams(location.search);
+  const t = hash.get('token') || query.get('token');
+  if (t) {
+    token = t.trim();
+    localStorage.setItem(STORAGE_KEY, token);
+    history.replaceState(null, '', location.pathname);
+  }
+})();
+
+function fmtBytes(b) {
+  if (!b || b < 0) return '0 B';
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0, v = b;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i >= 3 ? v.toFixed(2) : v.toFixed(1)) + ' ' + u[i];
+}
+function fmtDur(ms) {
+  const s = Math.floor((ms || 0) / 1000);
+  if (s <= 0) return '';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+}
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (token) opts.headers['Authorization'] = 'Bearer ' + token;
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = new Error(data.error || ('HTTP ' + resp.status));
+    err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
+async function saveTokenAndConnect() {
+  token = document.getElementById('tokenInput').value.trim();
+  localStorage.setItem(STORAGE_KEY, token);
+  document.getElementById('authError').textContent = '';
+  await connect();
+}
+
+function logout() {
+  if (pollTimer) clearInterval(pollTimer);
+  token = '';
+  localStorage.removeItem(STORAGE_KEY);
+  document.getElementById('tokenInput').value = '';
+  document.getElementById('authCard').classList.remove('hidden');
+  document.getElementById('appBody').classList.add('hidden');
+}
+
+async function connect() {
+  try {
+    const h = await api('GET', '/api/v1/health');
+    renderHealth(h);
+    document.getElementById('authCard').classList.add('hidden');
+    document.getElementById('appBody').classList.remove('hidden');
+    await refreshAll();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(refreshAll, 2500);
+  } catch (e) {
+    document.getElementById('authCard').classList.remove('hidden');
+    document.getElementById('appBody').classList.add('hidden');
+    document.getElementById('authError').textContent = e.status === 401 ? 'Token 鉴权失败（401），请核对密钥' : e.message;
+  }
+}
+
+function renderHealth(h) {
+  const dot = document.getElementById('statusDot');
+  dot.style.background = h.mountHealthy ? 'var(--emerald)' : 'var(--danger)';
+  dot.style.boxShadow = '0 0 12px ' + (h.mountHealthy ? 'var(--emerald)' : 'var(--danger)');
+  const badges = [
+    `<span class="badge ${h.mountHealthy ? 'ok' : 'err'}">${h.mountHealthy ? '在线 · ' + esc(h.arch) : '挂载异常'}</span>`,
+    `<span class="badge cyan">可用 ${fmtBytes(h.freeSpaceBytes)}</span>`,
+    `<span class="badge">${h.ffmpegAvailable ? '纯Go + FFmpeg' : '纯Go无损合流'}</span>`,
+    `<span class="badge">${esc(h.outputDir)}</span>`
+  ];
+  document.getElementById('healthBadges').innerHTML = badges.join('');
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.getElementById('tabTasks').classList.toggle('active', tab === 'tasks');
+  document.getElementById('tabFiles').classList.toggle('active', tab === 'files');
+  document.getElementById('tasksPane').classList.toggle('hidden', tab !== 'tasks');
+  document.getElementById('filesPane').classList.toggle('hidden', tab !== 'files');
+  refreshAll();
+}
+
+async function refreshAll() {
+  try {
+    const [h, tRes, fRes] = await Promise.all([
+      api('GET', '/api/v1/health'),
+      api('GET', '/api/v1/tasks'),
+      api('GET', '/api/v1/files')
+    ]);
+    renderHealth(h);
+    const tasks = tRes.tasks || [];
+    const files = fRes.files || [];
+    document.getElementById('taskCount').textContent = tasks.length;
+    document.getElementById('fileCount').textContent = files.length;
+    renderTasks(tasks);
+    renderFiles(files);
+  } catch (e) {
+    if (e.status === 401) logout();
+  }
+}
+
+function renderTasks(tasks) {
+  const el = document.getElementById('tasksPane');
+  if (!tasks.length) {
+    el.innerHTML = '<div class="card empty">暂无下载任务。可使用手机 noDownload App 嗅探推送，或在上方直接粘贴链接提交。</div>';
+    return;
+  }
+  el.innerHTML = tasks.map(t => {
+    const pct = Math.round((t.status === 'COMPLETED' ? 1 : (t.progress || 0)) * 100);
+    const fillCls = t.status === 'FAILED' ? 'failed' : (t.status === 'REMUXING' ? 'remux' : '');
+    const segs = t.totalSegments > 0 ? ` · ${t.completedSegments}/${t.totalSegments} 分片` : '';
+    const speed = t.status === 'DOWNLOADING' && t.speedBytesPerSec > 0 ? ` · ${fmtBytes(t.speedBytesPerSec)}/s` : '';
+    const actions = [];
+    if (t.status === 'DOWNLOADING' || t.status === 'QUEUED') {
+      actions.push(`<button class="btn sm" onclick="taskAction('${t.id}','pause')">暂停</button>`);
+    } else if (t.status === 'PAUSED' || t.status === 'FAILED') {
+      actions.push(`<button class="btn sm primary" onclick="taskAction('${t.id}','resume')">继续/重试</button>`);
+    } else if (t.status === 'COMPLETED' && t.outputFileId) {
+      actions.push(`<button class="btn sm primary" onclick="openPlayer('${t.outputFileId}','${esc(t.title)}')">播放</button>`);
+    }
+    actions.push(`<button class="btn sm danger" onclick="delTask('${t.id}')">删除</button>`);
+    return `
+      <div class="task-item">
+        <div class="task-head">
+          <div>
+            <div class="task-title">${esc(t.title)}</div>
+            <div class="task-sub">${esc(t.type)} · ${esc(t.statusDetail || t.status)}${t.errorMessage ? ' — ' + esc(t.errorMessage) : ''}</div>
+          </div>
+          <div class="row" style="gap:6px;">${actions.join('')}</div>
+        </div>
+        <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
+        <div class="task-foot">
+          <span>${fmtBytes(t.downloadedBytes)}${t.totalBytes > 0 ? ' / ' + fmtBytes(t.totalBytes) : ''}${segs}</span>
+          <span>${pct}%${speed}</span>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function renderFiles(files) {
+  const el = document.getElementById('filesPane');
+  if (!files.length) {
+    el.innerHTML = '<div class="card empty">软路由保存目录目前没有视频文件。</div>';
+    return;
+  }
+  el.innerHTML = '<div class="grid">' + files.map(f => {
+    const streamUrl = `/api/v1/files/${encodeURIComponent(f.id)}/stream${token ? '?token=' + encodeURIComponent(token) : ''}`;
+    const dur = fmtDur(f.durationMs);
+    return `
+      <div class="file-card">
+        <div>
+          <div class="file-title">${esc(f.title)}</div>
+          <div class="file-meta" style="margin-top:6px;">
+            <span>${fmtBytes(f.sizeBytes)}</span>
+            ${f.resolutionLabel ? `<span>${esc(f.resolutionLabel)}</span>` : ''}
+            ${dur ? `<span>${dur}</span>` : ''}
+          </div>
+        </div>
+        <div class="row" style="gap:6px;">
+          <button class="btn sm primary" onclick="openPlayer('${f.id}','${esc(f.title)}')">在线播放</button>
+          <a class="btn sm" style="text-decoration:none;" href="${streamUrl}" download="${esc(f.fileName)}">下载</a>
+          <button class="btn sm danger" onclick="delFile('${f.id}','${esc(f.title)}')">删除</button>
+        </div>
+      </div>`;
+  }).join('') + '</div>';
+}
+
+async function submitManual() {
+  const url = document.getElementById('newUrl').value.trim();
+  const title = document.getElementById('newTitle').value.trim();
+  const hint = document.getElementById('submitHint');
+  if (!url) { hint.textContent = '请先输入 MP4 或 M3U8 链接'; return; }
+  try {
+    hint.textContent = '正在提交...';
+    await api('POST', '/api/v1/tasks', { url, title });
+    document.getElementById('newUrl').value = '';
+    document.getElementById('newTitle').value = '';
+    hint.textContent = '已提交至软路由下载队列';
+    await refreshAll();
+  } catch (e) {
+    hint.textContent = '提交失败：' + e.message;
+  }
+}
+
+async function taskAction(id, action) {
+  await api('POST', `/api/v1/tasks/${encodeURIComponent(id)}/${action}`);
+  await refreshAll();
+}
+async function delTask(id) {
+  await api('DELETE', `/api/v1/tasks/${encodeURIComponent(id)}`);
+  await refreshAll();
+}
+async function delFile(id, title) {
+  if (!confirm(`确定永久删除软路由视频「${title}」吗？`)) return;
+  await api('DELETE', `/api/v1/files/${encodeURIComponent(id)}`);
+  await refreshAll();
+}
+
+function openPlayer(id, title) {
+  const v = document.getElementById('videoEl');
+  document.getElementById('playerTitle').textContent = title;
+  v.src = `/api/v1/files/${encodeURIComponent(id)}/stream${token ? '?token=' + encodeURIComponent(token) : ''}`;
+  document.getElementById('playerModal').classList.add('open');
+  v.play().catch(() => {});
+}
+function closePlayer() {
+  const v = document.getElementById('videoEl');
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+  document.getElementById('playerModal').classList.remove('open');
+}
+
+document.getElementById('tokenInput').value = token;
+connect();
+</script>
+</body>
+</html>

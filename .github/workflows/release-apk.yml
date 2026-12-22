@@ -41,6 +41,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: remote-worker/go.sum
+
       - name: Resolve version metadata
         id: version
         shell: bash
@@ -50,7 +56,7 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF#refs/tags/v}"
           else
-            VER="1.5.0-${GITHUB_SHA::7}"
+            VER="1.6.0-${GITHUB_SHA::7}"
           fi
           echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
           echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
@@ -94,10 +100,30 @@ jobs:
           ls -lh dist/
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Release APK artifact
+      - name: Test & build Remote Worker (ARM64 / AMD64) and OpenWrt LuCI bundle
+        id: worker
+        shell: bash
+        run: |
+          VER="${{ steps.version.outputs.version_name }}"
+          (cd remote-worker && go test -race ./...)
+          mkdir -p dist
+          ARM64_BIN="nodownload-worker-v${VER}-linux-arm64"
+          AMD64_BIN="nodownload-worker-v${VER}-linux-amd64"
+          LUCI_TAR="nodownload-openwrt-luci-v${VER}.tar.gz"
+          (cd remote-worker && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "../dist/${ARM64_BIN}" ./cmd/nodownload-worker)
+          (cd remote-worker && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "../dist/${AMD64_BIN}" ./cmd/nodownload-worker)
+          tar -czf "dist/${LUCI_TAR}" -C remote-worker/deploy/openwrt .
+          (cd dist && sha256sum "${ARM64_BIN}" "${AMD64_BIN}" "${LUCI_TAR}" > "nodownload-worker-v${VER}-checksums.txt")
+          ls -lh dist/
+          echo "arm64_bin=${ARM64_BIN}" >> "$GITHUB_OUTPUT"
+          echo "amd64_bin=${AMD64_BIN}" >> "$GITHUB_OUTPUT"
+          echo "luci_tar=${LUCI_TAR}" >> "$GITHUB_OUTPUT"
+          echo "worker_sums=nodownload-worker-v${VER}-checksums.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Release APK & Remote Worker artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: noDownload-${{ steps.version.outputs.version_name }}-apk
+          name: noDownload-${{ steps.version.outputs.version_name }}-artifacts
           path: dist/*
           retention-days: 30
 
@@ -109,3 +135,7 @@ jobs:
           files: |
             dist/${{ steps.package.outputs.apk_name }}
             dist/${{ steps.package.outputs.apk_name }}.sha256
+            dist/${{ steps.worker.outputs.arm64_bin }}
+            dist/${{ steps.worker.outputs.amd64_bin }}
+            dist/${{ steps.worker.outputs.luci_tar }}
+            dist/${{ steps.worker.outputs.worker_sums }}

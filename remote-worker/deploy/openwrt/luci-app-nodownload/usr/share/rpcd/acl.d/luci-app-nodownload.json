@@ -1,0 +1,17 @@
+{
+	"luci-app-nodownload": {
+		"description": "Grant UCI and service status access for luci-app-nodownload",
+		"read": {
+			"file": {
+				"/sbin/logread": [ "exec" ]
+			},
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "nodownload" ]
+		},
+		"write": {
+			"uci": [ "nodownload" ]
+		}
+	}
+}

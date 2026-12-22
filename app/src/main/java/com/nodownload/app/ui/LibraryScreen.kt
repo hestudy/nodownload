@@ -41,11 +41,14 @@ import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -82,11 +85,13 @@ import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
+import com.nodownload.app.remote.RemoteFile
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianConfirmDialog
 import com.nodownload.app.ui.components.ObsidianEmptyState
 import com.nodownload.app.ui.components.ObsidianIconButton
+import com.nodownload.app.ui.components.ObsidianSegmentedControl
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.components.tactileCombinedClickable
 import com.nodownload.app.ui.theme.ObsidianColors
@@ -119,17 +124,53 @@ fun LibraryScreen(
     onShare: (LibraryVideo) -> Unit,
     onDelete: (LibraryVideo) -> Unit,
     onOpenVaultStealth: () -> Unit,
-    onNavigateToBrowser: (() -> Unit)? = null
+    onNavigateToBrowser: (() -> Unit)? = null,
+    remoteConfigured: Boolean = false,
+    remoteFiles: List<RemoteFile> = emptyList(),
+    remoteError: String? = null,
+    remoteFreeBytes: Long? = null,
+    onOpenRemoteSettings: (() -> Unit)? = null,
+    onRefreshRemoteFiles: (() -> Unit)? = null,
+    onPlayRemote: ((RemoteFile) -> Unit)? = null,
+    onPullRemoteToLocal: ((RemoteFile, Boolean) -> Unit)? = null,
+    onDeleteRemoteFile: ((RemoteFile) -> Unit)? = null
 ) {
     val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
+    val remoteTotalBytes = remember(remoteFiles) { remoteFiles.sumOf { it.sizeBytes } }
     var tapCount by remember { mutableIntStateOf(0) }
     var lastTapMs by remember { mutableLongStateOf(0L) }
+    var libraryTab by remember { mutableIntStateOf(0) }
     var previewingVideoId by remember { mutableStateOf<String?>(null) }
     var sortOption by remember { mutableStateOf(LibrarySortOption.NEWEST) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var searchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var pendingDeleteVideo by remember { mutableStateOf<LibraryVideo?>(null) }
+    var pendingDeleteRemoteFile by remember { mutableStateOf<RemoteFile?>(null) }
+
+    LaunchedEffect(remoteConfigured) {
+        if (!remoteConfigured && libraryTab == 1) libraryTab = 0
+    }
+    LaunchedEffect(libraryTab, remoteConfigured) {
+        if (remoteConfigured && libraryTab == 1) {
+            onRefreshRemoteFiles?.invoke()
+        }
+    }
+
+    val displayedRemoteFiles = remember(remoteFiles, sortOption, searchQuery) {
+        val filtered = if (searchQuery.isBlank()) {
+            remoteFiles
+        } else {
+            val q = searchQuery.trim().lowercase()
+            remoteFiles.filter { it.title.lowercase().contains(q) }
+        }
+        when (sortOption) {
+            LibrarySortOption.NEWEST -> filtered.sortedByDescending { it.addedAt }
+            LibrarySortOption.LARGEST -> filtered.sortedByDescending { it.sizeBytes }
+            LibrarySortOption.LONGEST -> filtered.sortedByDescending { it.durationMs }
+            LibrarySortOption.TITLE -> filtered.sortedBy { it.title.lowercase() }
+        }
+    }
 
     val displayedVideos = remember(videos, sortOption, searchQuery) {
         val filtered = if (searchQuery.isBlank()) {
@@ -277,6 +318,16 @@ fun LibraryScreen(
             }
         }
 
+        // Local / Remote Router segmented switch
+        if (remoteConfigured) {
+            ObsidianSegmentedControl(
+                items = listOf("本机视频 (${videos.size})", "软路由库 (${remoteFiles.size})"),
+                selectedIndex = libraryTab,
+                onSelect = { libraryTab = it }
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+
         // Expandable Search Field
         AnimatedVisibility(
             visible = searchVisible,
@@ -327,6 +378,128 @@ fun LibraryScreen(
             }
         }
 
+        if (remoteConfigured && libraryTab == 1) {
+            // Remote Router Library Summary Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                ObsidianColors.Emerald.copy(alpha = 0.14f),
+                                ObsidianColors.Cyan.copy(alpha = 0.08f)
+                            )
+                        )
+                    )
+                    .border(1.dp, ObsidianColors.accentBorderBrush(ObsidianColors.Emerald), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ObsidianColors.Emerald.copy(alpha = 0.18f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Router,
+                            contentDescription = null,
+                            tint = ObsidianColors.Emerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${remoteFiles.size} 部远端视频 · ${Formatters.formatBytes(remoteTotalBytes)}",
+                            style = ObsidianType.Telemetry,
+                            fontSize = 13.5.sp
+                        )
+                        Text(
+                            text = when {
+                                !remoteError.isNullOrBlank() -> remoteError
+                                remoteFreeBytes != null && remoteFreeBytes > 0L ->
+                                    "软路由剩余 ${Formatters.formatBytes(remoteFreeBytes)} · 点击直接串流播放"
+                                else -> "经 Mesh 远程串流播放或拉回本机"
+                            },
+                            fontSize = 11.sp,
+                            color = if (!remoteError.isNullOrBlank()) ObsidianColors.Danger else ObsidianColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (onRefreshRemoteFiles != null) {
+                        ObsidianIconButton(
+                            icon = Icons.Rounded.Refresh,
+                            contentDescription = "刷新远端库",
+                            size = 32.dp,
+                            iconSize = 16.dp,
+                            tint = ObsidianColors.Emerald,
+                            onClick = onRefreshRemoteFiles
+                        )
+                    }
+                    if (onOpenRemoteSettings != null) {
+                        ObsidianIconButton(
+                            icon = Icons.Rounded.Router,
+                            contentDescription = "软路由设置",
+                            size = 32.dp,
+                            iconSize = 16.dp,
+                            tint = ObsidianColors.TextSecondary,
+                            onClick = onOpenRemoteSettings
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            if (displayedRemoteFiles.isEmpty()) {
+                ObsidianEmptyState(
+                    icon = Icons.Rounded.Router,
+                    title = if (searchQuery.isNotBlank()) "未找到匹配的远端视频" else "软路由视频库为空",
+                    subtitle = if (!remoteError.isNullOrBlank()) {
+                        remoteError
+                    } else {
+                        "在嗅探弹窗中选择「推给软路由」完成下载后，视频会出现在这里并支持经 Mesh 直接播放"
+                    },
+                    accent = ObsidianColors.Emerald,
+                    actionLabel = if (onRefreshRemoteFiles != null) "重新加载" else null,
+                    onAction = onRefreshRemoteFiles,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(bottom = 82.dp)
+                )
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp),
+                    contentPadding = PaddingValues(bottom = 94.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    itemsIndexed(displayedRemoteFiles, key = { _, f -> f.id }) { idx, file ->
+                        RemoteLibraryCard(
+                            file = file,
+                            coverBrush = CoverGradients[idx % CoverGradients.size],
+                            onPlay = { onPlayRemote?.invoke(file) },
+                            onPullToGallery = { onPullRemoteToLocal?.invoke(file, false) },
+                            onPullToVault = { onPullRemoteToLocal?.invoke(file, true) },
+                            onRequestDelete = { pendingDeleteRemoteFile = file },
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                }
+            }
+        } else {
         // Storage Summary Telemetry Card
         Row(
             modifier = Modifier
@@ -514,6 +687,7 @@ fun LibraryScreen(
         } else {
             Spacer(Modifier.navigationBarsPadding().height(82.dp))
         }
+        }
     }
 
     pendingDeleteVideo?.let { target ->
@@ -524,6 +698,189 @@ fun LibraryScreen(
             onConfirm = { onDelete(target) },
             onDismiss = { pendingDeleteVideo = null }
         )
+    }
+
+    pendingDeleteRemoteFile?.let { target ->
+        ObsidianConfirmDialog(
+            title = "删除软路由视频？",
+            message = "将从软路由外接硬盘永久删除「${target.title}」(${Formatters.formatBytes(target.sizeBytes)})，此操作不可撤销。",
+            confirmText = "确认删除",
+            onConfirm = { onDeleteRemoteFile?.invoke(target) },
+            onDismiss = { pendingDeleteRemoteFile = null }
+        )
+    }
+}
+
+@Composable
+private fun RemoteLibraryCard(
+    file: RemoteFile,
+    coverBrush: Brush,
+    onPlay: () -> Unit,
+    onPullToGallery: () -> Unit,
+    onPullToVault: () -> Unit,
+    onRequestDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    ObsidianCard(
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .tactileClickable(pressedScale = 0.97f, onClick = onPlay)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 10f)
+                .background(coverBrush)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Black.copy(alpha = 0.14f),
+                                Color.Black.copy(alpha = 0.50f)
+                            )
+                        )
+                    )
+            )
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .border(1.dp, ObsidianColors.Emerald.copy(alpha = 0.55f), CircleShape)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "远程播放",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            if (file.resolutionLabel.isNotBlank()) {
+                DarkPillTag(
+                    text = file.resolutionLabel,
+                    accent = ObsidianColors.Emerald,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                )
+            } else {
+                DarkPillTag(
+                    text = "软路由",
+                    accent = ObsidianColors.Emerald,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                )
+            }
+
+            if (file.durationMs > 0L) {
+                DarkPillTag(
+                    text = Formatters.formatDurationSeconds(file.durationMs / 1000L),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 9.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = file.title,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ObsidianColors.TextPrimary,
+                    maxLines = 2,
+                    minLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = Formatters.formatBytes(file.sizeBytes),
+                    style = ObsidianType.TelemetrySmall,
+                    fontSize = 11.sp,
+                    color = ObsidianColors.TextSecondary
+                )
+            }
+
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .tactileClickable(pressedScale = 0.88f) { menuExpanded = true }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "远端视频操作",
+                        tint = ObsidianColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = ObsidianColors.SheetSurface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderBright)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("远程串流播放", color = ObsidianColors.Emerald, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, tint = ObsidianColors.Emerald, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onPlay()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("拉回本机相册", color = ObsidianColors.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                        leadingIcon = { Icon(Icons.Rounded.Download, null, tint = ObsidianColors.Cyan, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onPullToGallery()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("加密拉入私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                        leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onPullToVault()
+                        }
+                    )
+                    HorizontalDivider(color = ObsidianColors.BorderHairline, modifier = Modifier.padding(vertical = 2.dp))
+                    DropdownMenuItem(
+                        text = { Text("删除软路由文件", color = ObsidianColors.Danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Danger, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestDelete()
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 

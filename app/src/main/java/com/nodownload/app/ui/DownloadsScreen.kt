@@ -49,12 +49,15 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,7 +79,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nodownload.app.download.DownloadStatus
 import com.nodownload.app.download.DownloadTask
 import com.nodownload.app.download.Formatters
+import com.nodownload.app.remote.RemoteTask
 import com.nodownload.app.sniffer.MediaType
+import kotlinx.coroutines.delay
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianConfirmDialog
@@ -98,16 +103,42 @@ fun DownloadsScreen(
     onResume: (String) -> Unit,
     onDelete: (String) -> Unit,
     onPlayCompleted: (String) -> Unit,
-    onNavigateToBrowser: (() -> Unit)? = null
+    onNavigateToBrowser: (() -> Unit)? = null,
+    remoteConfigured: Boolean = false,
+    remoteTasks: List<RemoteTask> = emptyList(),
+    remoteError: String? = null,
+    onOpenRemoteSettings: (() -> Unit)? = null,
+    onRefreshRemoteTasks: (() -> Unit)? = null,
+    onPauseRemote: ((String) -> Unit)? = null,
+    onResumeRemote: ((String) -> Unit)? = null,
+    onDeleteRemote: ((String) -> Unit)? = null,
+    onPlayRemoteFile: ((fileId: String, title: String) -> Unit)? = null,
+    onFallbackRemoteToLocal: ((RemoteTask) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var tabIndex by remember { mutableIntStateOf(0) }
     var dismissedBatteryTip by remember { mutableStateOf(false) }
     var pendingDeleteTask by remember { mutableStateOf<DownloadTask?>(null) }
+    var pendingDeleteRemoteTask by remember { mutableStateOf<RemoteTask?>(null) }
     var ignoringBatteryOpt by remember {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true)
+    }
+
+    LaunchedEffect(remoteConfigured) {
+        if (!remoteConfigured && tabIndex > 1) {
+            tabIndex = 0
+        }
+    }
+
+    LaunchedEffect(tabIndex, remoteConfigured) {
+        if (remoteConfigured && tabIndex == 2 && onRefreshRemoteTasks != null) {
+            while (true) {
+                onRefreshRemoteTasks()
+                delay(2000L)
+            }
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -187,6 +218,19 @@ fun DownloadsScreen(
                     }
                 }
 
+                if (onOpenRemoteSettings != null) {
+                    ObsidianIconButton(
+                        icon = Icons.Rounded.Router,
+                        contentDescription = "软路由设置",
+                        size = 36.dp,
+                        iconSize = 18.dp,
+                        tint = if (remoteConfigured) ObsidianColors.Emerald else ObsidianColors.TextSecondary,
+                        containerColor = if (remoteConfigured) ObsidianColors.Emerald.copy(alpha = 0.14f) else ObsidianColors.ElevatedCard,
+                        borderColor = if (remoteConfigured) ObsidianColors.Emerald.copy(alpha = 0.42f) else ObsidianColors.BorderBright,
+                        onClick = onOpenRemoteSettings
+                    )
+                }
+
                 ObsidianIconButton(
                     icon = Icons.Rounded.Tune,
                     contentDescription = "并发设置",
@@ -200,9 +244,14 @@ fun DownloadsScreen(
         }
 
         // Animated Sliding Segmented Control
+        val segments = if (remoteConfigured) {
+            listOf("进行中 (${activeTasks.size})", "已完成 (${completedTasks.size})", "软路由 (${remoteTasks.size})")
+        } else {
+            listOf("进行中 (${activeTasks.size})", "已完成 (${completedTasks.size})")
+        }
         ObsidianSegmentedControl(
-            items = listOf("进行中 (${activeTasks.size})", "已完成 (${completedTasks.size})"),
-            selectedIndex = tabIndex,
+            items = segments,
+            selectedIndex = tabIndex.coerceIn(0, segments.lastIndex),
             onSelect = { tabIndex = it }
         )
 
@@ -291,36 +340,111 @@ fun DownloadsScreen(
             modifier = Modifier.weight(1f),
             label = "downloadsTabContent"
         ) { activeTab ->
-            val tabList = if (activeTab == 0) activeTasks else completedTasks
-            if (tabList.isEmpty()) {
-                ObsidianEmptyState(
-                    icon = if (activeTab == 0) Icons.Rounded.Downloading else Icons.Rounded.DownloadDone,
-                    title = if (activeTab == 0) "暂无进行中的下载任务" else "暂无已完成记录",
-                    subtitle = if (activeTab == 0) {
-                        "在浏览器播放视频后，点击底部高亮按钮即可并发下载 MP4 或 M3U8"
-                    } else {
-                        "下载并无损封装后的视频会显示在这里，并自动同步至系统相册"
-                    },
-                    accent = if (activeTab == 0) ObsidianColors.Cyan else ObsidianColors.Emerald,
-                    actionLabel = if (activeTab == 0 && onNavigateToBrowser != null) "返回浏览视频" else null,
-                    onAction = onNavigateToBrowser,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 12.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(tabList, key = { it.id }) { task ->
-                        DownloadTaskCard(
-                            task = task,
-                            onPause = { onPause(task.id) },
-                            onResume = { onResume(task.id) },
-                            onRequestDelete = { pendingDeleteTask = task },
-                            onPlay = { task.outputFilePath?.let(onPlayCompleted) },
-                            modifier = Modifier.animateItem()
+            if (activeTab == 2 && remoteConfigured) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (!remoteError.isNullOrBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(ObsidianColors.Danger.copy(alpha = 0.12f))
+                                .border(1.dp, ObsidianColors.Danger.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Text(
+                                text = remoteError,
+                                color = ObsidianColors.Danger,
+                                fontSize = 11.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (onRefreshRemoteTasks != null) {
+                                Text(
+                                    text = "重试",
+                                    color = ObsidianColors.Cyan,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .padding(start = 8.dp)
+                                        .clickable { onRefreshRemoteTasks() }
+                                )
+                            }
+                        }
+                    }
+
+                    if (remoteTasks.isEmpty()) {
+                        ObsidianEmptyState(
+                            icon = Icons.Rounded.Router,
+                            title = "软路由暂无下载任务",
+                            subtitle = "在浏览器嗅探视频后选择「推给软路由」，即可在此实时监控下载进度与无损合流",
+                            accent = ObsidianColors.Emerald,
+                            actionLabel = if (onNavigateToBrowser != null) "返回浏览视频" else null,
+                            onAction = onNavigateToBrowser,
+                            modifier = Modifier.fillMaxSize()
                         )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(bottom = 12.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(remoteTasks, key = { it.id }) { rTask ->
+                                RemoteTaskCard(
+                                    task = rTask,
+                                    onPause = { onPauseRemote?.invoke(rTask.id) },
+                                    onResume = { onResumeRemote?.invoke(rTask.id) },
+                                    onRequestDelete = { pendingDeleteRemoteTask = rTask },
+                                    onPlay = {
+                                        val fid = rTask.outputFileId
+                                        if (!fid.isNullOrBlank()) {
+                                            onPlayRemoteFile?.invoke(fid, rTask.title)
+                                        }
+                                    },
+                                    onFallbackToLocal = onFallbackRemoteToLocal?.let { cb ->
+                                        { cb(rTask) }
+                                    },
+                                    modifier = Modifier.animateItem()
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                val tabList = if (activeTab == 0) activeTasks else completedTasks
+                if (tabList.isEmpty()) {
+                    ObsidianEmptyState(
+                        icon = if (activeTab == 0) Icons.Rounded.Downloading else Icons.Rounded.DownloadDone,
+                        title = if (activeTab == 0) "暂无进行中的下载任务" else "暂无已完成记录",
+                        subtitle = if (activeTab == 0) {
+                            "在浏览器播放视频后，点击底部高亮按钮即可并发下载 MP4 或 M3U8"
+                        } else {
+                            "下载并无损封装后的视频会显示在这里，并自动同步至系统相册"
+                        },
+                        accent = if (activeTab == 0) ObsidianColors.Cyan else ObsidianColors.Emerald,
+                        actionLabel = if (activeTab == 0 && onNavigateToBrowser != null) "返回浏览视频" else null,
+                        onAction = onNavigateToBrowser,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        contentPadding = PaddingValues(bottom = 12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(tabList, key = { it.id }) { task ->
+                            DownloadTaskCard(
+                                task = task,
+                                onPause = { onPause(task.id) },
+                                onResume = { onResume(task.id) },
+                                onRequestDelete = { pendingDeleteTask = task },
+                                onPlay = { task.outputFilePath?.let(onPlayCompleted) },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
                     }
                 }
             }
@@ -388,6 +512,258 @@ fun DownloadsScreen(
             onConfirm = { onDelete(target.id) },
             onDismiss = { pendingDeleteTask = null }
         )
+    }
+
+    pendingDeleteRemoteTask?.let { target ->
+        ObsidianConfirmDialog(
+            title = "删除软路由任务？",
+            message = "将从软路由任务队列中移除「${target.title}」并清理其临时分片（已完成的成品视频请在视频库删除）。",
+            confirmText = "确认删除",
+            onConfirm = { onDeleteRemote?.invoke(target.id) },
+            onDismiss = { pendingDeleteRemoteTask = null }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemoteTaskCard(
+    task: RemoteTask,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onRequestDelete: () -> Unit,
+    onPlay: () -> Unit,
+    onFallbackToLocal: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val progressBrush = when (task.status) {
+        DownloadStatus.REMUXING -> ObsidianColors.AmberGradient
+        DownloadStatus.FAILED -> ObsidianColors.DangerGradient
+        DownloadStatus.COMPLETED -> ObsidianColors.EmeraldGradient
+        DownloadStatus.PAUSED -> Brush.linearGradient(listOf(Color(0xFF64748B), Color(0xFF64748B)))
+        else -> ObsidianColors.PrimaryGradient
+    }
+    val accentBorder = when (task.status) {
+        DownloadStatus.FAILED -> ObsidianColors.Danger
+        DownloadStatus.REMUXING -> ObsidianColors.Amber
+        DownloadStatus.COMPLETED -> ObsidianColors.Emerald
+        DownloadStatus.DOWNLOADING -> ObsidianColors.Emerald.copy(alpha = 0.65f)
+        else -> null
+    }
+    val pct = (task.progress * 100f).toInt().coerceIn(0, 100)
+
+    ObsidianCard(
+        accentBorder = accentBorder,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(width = 46.dp, height = 34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(progressBrush)
+                ) {
+                    Text(
+                        text = when (task.status) {
+                            DownloadStatus.REMUXING -> "MUX"
+                            DownloadStatus.FAILED -> "失败"
+                            else -> if (task.type == MediaType.M3U8) "M3U8" else "MP4"
+                        },
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = task.title,
+                        color = ObsidianColors.TextPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = task.errorMessage?.takeIf { task.status == DownloadStatus.FAILED }
+                            ?: task.statusDetail.ifBlank { "软路由处理中" },
+                        color = if (task.status == DownloadStatus.FAILED) ObsidianColors.Danger else ObsidianColors.TextSecondary,
+                        fontSize = 11.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    when (task.status) {
+                        DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
+                            ObsidianIconButton(
+                                icon = Icons.Rounded.Pause,
+                                contentDescription = "暂停",
+                                size = 34.dp,
+                                iconSize = 17.dp,
+                                tint = ObsidianColors.Amber,
+                                onClick = onPause
+                            )
+                        }
+                        DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
+                            ObsidianIconButton(
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = "恢复/重试",
+                                size = 34.dp,
+                                iconSize = 17.dp,
+                                tint = ObsidianColors.Cyan,
+                                onClick = onResume
+                            )
+                        }
+                        DownloadStatus.COMPLETED -> {
+                            if (!task.outputFileId.isNullOrBlank()) {
+                                ObsidianIconButton(
+                                    icon = Icons.Rounded.PlayArrow,
+                                    contentDescription = "远程播放",
+                                    size = 34.dp,
+                                    iconSize = 18.dp,
+                                    tint = ObsidianColors.Emerald,
+                                    onClick = onPlay
+                                )
+                            }
+                        }
+                        DownloadStatus.REMUXING -> {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = ObsidianColors.Amber,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    ObsidianIconButton(
+                        icon = Icons.Rounded.DeleteOutline,
+                        contentDescription = "删除任务",
+                        size = 34.dp,
+                        iconSize = 17.dp,
+                        tint = ObsidianColors.TextMuted,
+                        onClick = onRequestDelete
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ObsidianBadge("软路由", ObsidianColors.Emerald, icon = Icons.Rounded.Router)
+                task.qualityLabel?.let { q ->
+                    ObsidianBadge(q, ObsidianColors.Cyan, filled = true)
+                }
+                if (task.isAesEncrypted) {
+                    ObsidianBadge("AES-128", ObsidianColors.Amber)
+                }
+                if (task.isFmp4) {
+                    ObsidianBadge("fMP4", ObsidianColors.Cyan)
+                }
+                if (task.totalSegments > 0 && task.status != DownloadStatus.COMPLETED) {
+                    ObsidianBadge("${task.completedSegments}/${task.totalSegments} 分片", ObsidianColors.TextSecondary)
+                }
+            }
+
+            ObsidianProgressTrack(
+                progress = if (task.status == DownloadStatus.COMPLETED) 1f else task.progress,
+                brush = progressBrush,
+                height = 6.dp
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val sizeLabel = if (task.totalBytes > 0L) {
+                    "${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}"
+                } else {
+                    Formatters.formatBytes(task.downloadedBytes)
+                }
+                Text(
+                    text = sizeLabel,
+                    style = ObsidianType.TelemetrySmall,
+                    color = ObsidianColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+                Text(
+                    text = when (task.status) {
+                        DownloadStatus.DOWNLOADING -> "${Formatters.formatSpeed(task.speedBytesPerSec)} · $pct%"
+                        DownloadStatus.REMUXING -> "纯Go无损合流 · $pct%"
+                        DownloadStatus.COMPLETED -> task.outputFileName ?: "已存至软路由"
+                        DownloadStatus.PAUSED -> "已暂停 · $pct%"
+                        DownloadStatus.FAILED -> if (task.isAuthOrIpBlocked) "源站拒绝 (403)" else "下载失败"
+                        DownloadStatus.QUEUED -> "软路由排队中"
+                    },
+                    style = ObsidianType.TelemetrySmall,
+                    color = when (task.status) {
+                        DownloadStatus.DOWNLOADING -> ObsidianColors.Cyan
+                        DownloadStatus.COMPLETED -> ObsidianColors.Emerald
+                        DownloadStatus.FAILED -> ObsidianColors.Danger
+                        else -> ObsidianColors.TextSecondary
+                    },
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            // One-tap local fallback when router fails (especially 403 IP-bound CDN)
+            if (task.status == DownloadStatus.FAILED && onFallbackToLocal != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (task.isAuthOrIpBlocked) ObsidianColors.Amber.copy(alpha = 0.16f)
+                            else ObsidianColors.Cyan.copy(alpha = 0.12f)
+                        )
+                        .border(
+                            1.dp,
+                            if (task.isAuthOrIpBlocked) ObsidianColors.Amber.copy(alpha = 0.45f)
+                            else ObsidianColors.Cyan.copy(alpha = 0.35f),
+                            RoundedCornerShape(10.dp)
+                        )
+                        .tactileClickable(pressedScale = 0.96f, onClick = onFallbackToLocal)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Smartphone,
+                        contentDescription = null,
+                        tint = if (task.isAuthOrIpBlocked) ObsidianColors.Amber else ObsidianColors.Cyan,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = if (task.isAuthOrIpBlocked) "  源站限 IP · 一键改用本机下载" else "  改用本机下载",
+                        color = if (task.isAuthOrIpBlocked) ObsidianColors.Amber else ObsidianColors.Cyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
     }
 }
 

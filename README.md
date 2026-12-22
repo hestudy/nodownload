@@ -40,6 +40,11 @@
 - **应用内断点下载与 SHA-256 校验**：支持应用内拉取对应 ABI 的最新 Release APK（含 HTTP `Range` 断点续传、实时进度与后台下载），下载完成后自动核对远端 SHA-256 摘要，校验失败即刻清除损坏文件。
 - **一键拉起系统安装器**：通过 `FileProvider` 安全授权拉起系统覆盖安装，首次缺失「安装未知应用」权限时自动引导授权并在返回应用后自动续接安装。
 
+### 7. 本机抓取 + 软路由远端下载、LuCI 与 Web 控制台
+- **零依赖纯 Go 软路由服务（`remote-worker/`）**：`CGO_ENABLED=0` 静态单二进制（~6.8 MB，常驻内存 ~6–15 MB，适配 OpenWrt ARM64 / x86_64 裸跑），内置纯 Go MPEG-TS / fMP4 → MP4 无损合流与 `faststart` 元数据前置，无需 `ffmpeg` 即可完整复刻防盗链 Header、`rawM3u8Text` 防一次性 Token 失效、AES-128 解密、伪装图片头剥离、插播广告过滤与双轨合流；支持外接盘挂载护栏（`--require-mount`）防写爆内部闪存。
+- **App 全链路集成**：支持在设置页配置软路由 Mesh / 局域网地址与 Bearer Token 并一键连通性测试；嗅探弹窗一键切换「本机下载 / 推给软路由」（无痕标签页默认锁定本机私密下载）；下载页新增「软路由」实时任务视图（源站 403 支持一键回退本机下载）；视频库新增「软路由库」支持经 Mesh 直接远程串流播放及一键多线程拉回相册或私密保险箱。
+- **原生 LuCI 插件 + 内置 Web 控制台**：提供 OpenWrt 原生 LuCI 插件（`服务 → noDownload`，标准 UCI 配置、保存即重载、实时日志）与内嵌于 Go 二进制的零外链 Web 控制台（支持在线播放与手动提交任务）。
+
 ## 技术栈
 
 - **语言与 UI**：Kotlin 2.0、Jetpack Compose、Material 3
@@ -68,7 +73,7 @@
 仓库已内置 [.github/workflows/release-apk.yml](.github/workflows/release-apk.yml)：
 
 - **每次推送 `main` / PR / 手动触发**：自动运行全部单元测试并构建 Release APK，上传至 Actions Artifacts（保留 30 天）。
-- **推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）**：自动创建 GitHub Release 并附带 `noDownload-v1.0.0-arm64-v8a-release.apk` 及 `.sha256` 校验文件。
+- **推送 `v*` 标签（如 `git tag v1.6.0 && git push origin v1.6.0`）**：自动创建 GitHub Release 并附带 `noDownload-v1.6.0-arm64-v8a-release.apk`（含 `.sha256`）、`nodownload-worker-v1.6.0-linux-arm64` / `amd64` 软路由二进制与 OpenWrt LuCI 部署包。
 - **自定义正式签名（可选）**：在仓库 `Settings → Secrets and variables → Actions` 配置以下 4 个 Secret 即可自动启用正式签名（未配置时默认回退 debug 签名以保证产物可直接安装）：
   - `RELEASE_KEYSTORE_BASE64`（`base64 -i release.jks | pbcopy`）
   - `RELEASE_STORE_PASSWORD`

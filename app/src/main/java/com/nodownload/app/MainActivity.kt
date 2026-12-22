@@ -63,6 +63,7 @@ class MainActivity : FragmentActivity() {
                     previewEngine = app.previewEngine,
                     vaultRepository = app.vaultRepository,
                     appUpdateManager = app.appUpdateManager,
+                    remoteWorkerRepository = app.remoteWorkerRepository,
                     okHttpClient = app.okHttpClient,
                     onSecureScreenChanged = { secure ->
                         if (secure) {

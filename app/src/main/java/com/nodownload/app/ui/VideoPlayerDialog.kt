@@ -87,9 +87,11 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import okhttp3.OkHttpClient
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.TileRect
@@ -137,14 +139,22 @@ fun VideoPlayerDialog(
     isEncryptedVault: Boolean = false,
     vaultKeyBytes: ByteArray? = null,
     vaultVideoId: String? = null,
+    remoteStreamUrl: String? = null,
+    remoteHeaders: Map<String, String> = emptyMap(),
+    okHttpClient: OkHttpClient? = null,
     isLandscape: Boolean = false,
     onToggleLandscape: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val accent = if (isEncryptedVault) ObsidianColors.Amber else ObsidianColors.Cyan
+    val isRemoteStream = !remoteStreamUrl.isNullOrBlank()
+    val accent = when {
+        isEncryptedVault -> ObsidianColors.Amber
+        isRemoteStream -> ObsidianColors.Emerald
+        else -> ObsidianColors.Cyan
+    }
 
-    val player = remember(filePath, isEncryptedVault) {
+    val player = remember(filePath, isEncryptedVault, remoteStreamUrl) {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -152,21 +162,31 @@ fun VideoPlayerDialog(
         val builder = ExoPlayer.Builder(context)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
-        if (isEncryptedVault && vaultKeyBytes != null) {
-            builder.setMediaSourceFactory(
-                DefaultMediaSourceFactory(EncryptedFileDataSource.Factory(vaultKeyBytes))
-            )
+        when {
+            isRemoteStream && okHttpClient != null -> {
+                val factory = OkHttpDataSource.Factory(okHttpClient)
+                if (remoteHeaders.isNotEmpty()) {
+                    factory.setDefaultRequestProperties(remoteHeaders)
+                }
+                builder.setMediaSourceFactory(DefaultMediaSourceFactory(factory))
+            }
+            isEncryptedVault && vaultKeyBytes != null -> {
+                builder.setMediaSourceFactory(
+                    DefaultMediaSourceFactory(EncryptedFileDataSource.Factory(vaultKeyBytes))
+                )
+            }
         }
         builder.build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.fromFile(File(filePath))))
+            val uri = if (isRemoteStream) Uri.parse(remoteStreamUrl) else Uri.fromFile(File(filePath))
+            setMediaItem(MediaItem.fromUri(uri))
             prepare()
             playWhenReady = true
         }
     }
 
-    // Plan A: persistent single-threaded fallback frame extractor while Sprite Sheet builds
-    val realtimeExtractor = remember(filePath, isEncryptedVault) {
-        previewEngine.openRealtimeExtractor(filePath, isEncryptedVault, vaultKeyBytes)
+    // Plan A: persistent single-threaded fallback frame extractor while Sprite Sheet builds (local files only)
+    val realtimeExtractor = remember(filePath, isEncryptedVault, isRemoteStream) {
+        if (isRemoteStream) null else previewEngine.openRealtimeExtractor(filePath, isEncryptedVault, vaultKeyBytes)
     }
 
     var isPlaying by remember { mutableStateOf(true) }
@@ -202,20 +222,22 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Plan B: silently generate / load 24-frame Sprite Sheet in background
-    LaunchedEffect(filePath, isEncryptedVault, vaultVideoId) {
-        spriteSheet = previewEngine.getOrGenerateSprite(
-            filePath = filePath,
-            durationMs = durationHintMs,
-            isEncryptedVault = isEncryptedVault,
-            vaultKeyBytes = vaultKeyBytes,
-            vaultVideoId = vaultVideoId
-        )
+    // Plan B: silently generate / load 24-frame Sprite Sheet in background (local files only)
+    LaunchedEffect(filePath, isEncryptedVault, vaultVideoId, isRemoteStream) {
+        if (!isRemoteStream) {
+            spriteSheet = previewEngine.getOrGenerateSprite(
+                filePath = filePath,
+                durationMs = durationHintMs,
+                isEncryptedVault = isEncryptedVault,
+                vaultKeyBytes = vaultKeyBytes,
+                vaultVideoId = vaultVideoId
+            )
+        }
     }
 
     // Plan A fallback: extract on-demand frame while scrubbing if Sprite Sheet isn't ready yet
-    LaunchedEffect(isScrubbing, scrubPosMs, spriteSheet) {
-        if (isScrubbing && spriteSheet == null) {
+    LaunchedEffect(isScrubbing, scrubPosMs, spriteSheet, isRemoteStream) {
+        if (!isRemoteStream && isScrubbing && spriteSheet == null && realtimeExtractor != null) {
             delay(50L)
             realtimeFrame = realtimeExtractor.extractFrameAt(scrubPosMs)
         }
@@ -244,7 +266,7 @@ fun VideoPlayerDialog(
         onDispose {
             player.removeListener(listener)
             player.release()
-            realtimeExtractor.close()
+            realtimeExtractor?.close()
         }
     }
 
@@ -685,37 +707,44 @@ fun VideoPlayerDialog(
                                 }
                             }
 
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(
-                                        if (showStoryboard) accent.copy(alpha = 0.24f)
-                                        else Color.White.copy(alpha = 0.12f)
+                            if (!isRemoteStream) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(
+                                            if (showStoryboard) accent.copy(alpha = 0.24f)
+                                            else Color.White.copy(alpha = 0.12f)
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (showStoryboard) accent else ObsidianColors.BorderBright,
+                                            RoundedCornerShape(999.dp)
+                                        )
+                                        .tactileClickable(pressedScale = 0.94f) {
+                                            interactionTick++
+                                            showStoryboard = !showStoryboard
+                                        }
+                                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GridView,
+                                        contentDescription = "24帧故事板",
+                                        tint = if (showStoryboard) accent else ObsidianColors.TextPrimary,
+                                        modifier = Modifier.size(14.dp)
                                     )
-                                    .border(
-                                        1.dp,
-                                        if (showStoryboard) accent else ObsidianColors.BorderBright,
-                                        RoundedCornerShape(999.dp)
+                                    Text(
+                                        text = if (spriteSheet != null) "故事板 (24帧)" else "故事板",
+                                        color = if (showStoryboard) accent else ObsidianColors.TextPrimary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     )
-                                    .tactileClickable(pressedScale = 0.94f) {
-                                        interactionTick++
-                                        showStoryboard = !showStoryboard
-                                    }
-                                    .padding(horizontal = 11.dp, vertical = 5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.GridView,
-                                    contentDescription = "24帧故事板",
-                                    tint = if (showStoryboard) accent else ObsidianColors.TextPrimary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = if (spriteSheet != null) "故事板 (24帧)" else "故事板",
-                                    color = if (showStoryboard) accent else ObsidianColors.TextPrimary,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                }
+                            } else {
+                                ObsidianBadge(
+                                    text = "软路由串流",
+                                    color = ObsidianColors.Emerald
                                 )
                             }
                         }

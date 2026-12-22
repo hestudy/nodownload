@@ -1,0 +1,271 @@
+package com.nodownload.app.remote
+
+import com.nodownload.app.download.DownloadStatus
+import com.nodownload.app.sniffer.DetectedMedia
+import com.nodownload.app.sniffer.MediaType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class RemoteApiException(
+    val statusCode: Int,
+    override val message: String
+) : IOException(message)
+
+class RemoteWorkerClient(
+    baseClient: OkHttpClient
+) {
+    private val client: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun checkHealth(baseUrl: String, token: String): Result<RemoteHealth> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/health"
+                val obj = executeJson(newRequest(url, token).get().build())
+                RemoteHealth(
+                    status = obj.optString("status", "ok"),
+                    version = obj.optString("version", ""),
+                    arch = obj.optString("arch", ""),
+                    outputDir = obj.optString("outputDir", ""),
+                    mountHealthy = obj.optBoolean("mountHealthy", true),
+                    mountError = obj.optString("mountError").takeIf { it.isNotBlank() },
+                    freeSpaceBytes = obj.optLong("freeSpaceBytes", 0L),
+                    totalSpaceBytes = obj.optLong("totalSpaceBytes", 0L),
+                    ffmpegAvailable = obj.optBoolean("ffmpegAvailable", false),
+                    pureGoRemuxEnabled = obj.optBoolean("pureGoRemuxEnabled", true),
+                    activeTasks = obj.optInt("activeTasks", 0),
+                    libraryCount = obj.optInt("libraryCount", 0)
+                )
+            }
+        }
+
+    suspend fun submitTask(
+        baseUrl: String,
+        token: String,
+        media: DetectedMedia,
+        overrideUrl: String? = null,
+        audioUrl: String? = null,
+        qualityLabel: String? = null
+    ): RemoteSubmitResult = withContext(Dispatchers.IO) {
+        val targetUrl = overrideUrl ?: media.url
+        val payload = JSONObject().apply {
+            put("title", media.displayTitle)
+            put("url", targetUrl)
+            if (!audioUrl.isNullOrBlank()) put("audioUrl", audioUrl)
+            put("type", media.type.name)
+            if (!qualityLabel.isNullOrBlank()) put("qualityLabel", qualityLabel)
+            if (media.contentLength != null && media.contentLength > 0L) {
+                put("totalBytes", media.contentLength)
+            }
+            if (overrideUrl == null && !media.rawM3u8Text.isNullOrBlank()) {
+                put("rawM3u8Text", media.rawM3u8Text)
+            }
+            if (media.headers.isNotEmpty()) {
+                val hdrs = JSONObject()
+                media.headers.forEach { (k, v) -> hdrs.put(k, v) }
+                put("headers", hdrs)
+            }
+        }
+
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/tasks"
+            val reqBody = payload.toString().toRequestBody(JSON_MEDIA_TYPE)
+            val obj = executeJson(newRequest(url, token).post(reqBody).build())
+            val taskObj = obj.optJSONObject("task")
+                ?: throw IOException("远端响应缺少 task 字段")
+            RemoteSubmitResult(
+                task = parseTask(taskObj),
+                alreadyActive = obj.optBoolean("alreadyActive", false)
+            )
+        }.getOrElse { err ->
+            RemoteSubmitResult(errorMessage = formatFriendlyError(err))
+        }
+    }
+
+    suspend fun listTasks(baseUrl: String, token: String): Result<List<RemoteTask>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/tasks"
+                val obj = executeJson(newRequest(url, token).get().build())
+                val arr = obj.optJSONArray("tasks") ?: JSONArray()
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(parseTask(it)) }
+                    }
+                }
+            }
+        }
+
+    suspend fun getTask(baseUrl: String, token: String, taskId: String): Result<RemoteTask> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/tasks/$taskId"
+                parseTask(executeJson(newRequest(url, token).get().build()))
+            }
+        }
+
+    suspend fun pauseTask(baseUrl: String, token: String, taskId: String): Result<RemoteTask> =
+        postTaskAction(baseUrl, token, taskId, "pause")
+
+    suspend fun resumeTask(baseUrl: String, token: String, taskId: String): Result<RemoteTask> =
+        postTaskAction(baseUrl, token, taskId, "resume")
+
+    suspend fun deleteTask(baseUrl: String, token: String, taskId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/tasks/$taskId"
+                executeJson(newRequest(url, token).delete().build())
+                Unit
+            }
+        }
+
+    suspend fun listFiles(baseUrl: String, token: String): Result<List<RemoteFile>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/files"
+                val obj = executeJson(newRequest(url, token).get().build())
+                val arr = obj.optJSONArray("files") ?: JSONArray()
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(parseFile(it)) }
+                    }
+                }
+            }
+        }
+
+    suspend fun deleteFile(baseUrl: String, token: String, fileId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${normalizeUrl(baseUrl)}/api/v1/files/$fileId"
+                executeJson(newRequest(url, token).delete().build())
+                Unit
+            }
+        }
+
+    private suspend fun postTaskAction(
+        baseUrl: String,
+        token: String,
+        taskId: String,
+        action: String
+    ): Result<RemoteTask> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/tasks/$taskId/$action"
+            val body = ByteArray(0).toRequestBody(null)
+            parseTask(executeJson(newRequest(url, token).post(body).build()))
+        }
+    }
+
+    private fun newRequest(url: String, token: String): Request.Builder {
+        val b = Request.Builder().url(url)
+        val t = token.trim()
+        if (t.isNotEmpty()) {
+            b.header("Authorization", "Bearer $t")
+        }
+        return b
+    }
+
+    private fun executeJson(request: Request): JSONObject {
+        client.newCall(request).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val serverMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                val msg = when (resp.code) {
+                    401 -> "Token 鉴权失败（401），请检查远端密钥"
+                    else -> serverMsg ?: "远端返回 HTTP ${resp.code}"
+                }
+                throw RemoteApiException(resp.code, msg)
+            }
+            if (raw.isBlank()) return JSONObject()
+            return JSONObject(raw)
+        }
+    }
+
+    private fun parseTask(obj: JSONObject): RemoteTask {
+        val headersMap = buildMap<String, String> {
+            val h = obj.optJSONObject("headers")
+            if (h != null) {
+                val keys = h.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, h.optString(k))
+                }
+            }
+        }
+        val status = runCatching {
+            DownloadStatus.valueOf(obj.optString("status", "QUEUED").uppercase())
+        }.getOrDefault(DownloadStatus.QUEUED)
+        val type = runCatching {
+            MediaType.valueOf(obj.optString("type", "M3U8").uppercase())
+        }.getOrDefault(MediaType.M3U8)
+
+        return RemoteTask(
+            id = obj.optString("id"),
+            title = obj.optString("title", "未命名视频"),
+            url = obj.optString("url"),
+            audioUrl = obj.optString("audioUrl").takeIf { it.isNotBlank() },
+            type = type,
+            headers = headersMap,
+            hasRawM3u8 = obj.optBoolean("hasRawM3u8", false),
+            qualityLabel = obj.optString("qualityLabel").takeIf { it.isNotBlank() },
+            status = status,
+            progress = obj.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
+            downloadedBytes = obj.optLong("downloadedBytes", 0L),
+            totalBytes = obj.optLong("totalBytes", -1L),
+            completedSegments = obj.optInt("completedSegments", 0),
+            totalSegments = obj.optInt("totalSegments", 0),
+            isAesEncrypted = obj.optBoolean("isAesEncrypted", false),
+            isFmp4 = obj.optBoolean("isFmp4", false),
+            speedBytesPerSec = obj.optLong("speedBytesPerSec", 0L),
+            statusDetail = obj.optString("statusDetail", ""),
+            errorKind = RemoteErrorKind.fromWire(obj.optString("errorKind")),
+            errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },
+            outputFileId = obj.optString("outputFileId").takeIf { it.isNotBlank() },
+            outputFileName = obj.optString("outputFileName").takeIf { it.isNotBlank() },
+            createdAt = obj.optLong("createdAt", 0L)
+        )
+    }
+
+    private fun parseFile(obj: JSONObject): RemoteFile = RemoteFile(
+        id = obj.optString("id"),
+        title = obj.optString("title", "未命名视频"),
+        fileName = obj.optString("fileName", ""),
+        sizeBytes = obj.optLong("sizeBytes", 0L),
+        durationMs = obj.optLong("durationMs", 0L),
+        width = obj.optInt("width", 0),
+        height = obj.optInt("height", 0),
+        resolutionLabel = obj.optString("resolutionLabel", ""),
+        hasThumbnail = obj.optBoolean("hasThumbnail", false),
+        addedAt = obj.optLong("addedAt", 0L)
+    )
+
+    private fun normalizeUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        require(trimmed.isNotEmpty()) { "未配置远端软路由地址" }
+        return if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+            trimmed
+        } else {
+            "http://$trimmed"
+        }
+    }
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun formatFriendlyError(err: Throwable): String = when (err) {
+            is RemoteApiException -> err.message
+            else -> err.message?.takeIf { it.isNotBlank() } ?: "连接软路由失败"
+        }
+    }
+}

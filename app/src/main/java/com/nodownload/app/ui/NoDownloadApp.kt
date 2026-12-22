@@ -76,6 +76,8 @@ import com.nodownload.app.download.DownloadSettingsStore
 import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
+import com.nodownload.app.remote.RemoteDownloadPolicy
+import com.nodownload.app.remote.RemoteWorkerRepository
 import com.nodownload.app.sniffer.MediaRepository
 import com.nodownload.app.ui.components.AnimatedCounterText
 import com.nodownload.app.ui.components.ObsidianMotion
@@ -102,7 +104,9 @@ private data class PlayingMedia(
     val filePath: String,
     val durationMs: Long = 0L,
     val isEncryptedVault: Boolean = false,
-    val vaultVideoId: String? = null
+    val vaultVideoId: String? = null,
+    val remoteStreamUrl: String? = null,
+    val remoteHeaders: Map<String, String> = emptyMap()
 )
 
 @Composable
@@ -115,6 +119,7 @@ fun NoDownloadApp(
     previewEngine: VideoFramePreviewEngine,
     vaultRepository: VaultRepository,
     appUpdateManager: AppUpdateManager,
+    remoteWorkerRepository: RemoteWorkerRepository,
     okHttpClient: OkHttpClient,
     onSecureScreenChanged: (Boolean) -> Unit,
     onKeepScreenOnChanged: (Boolean) -> Unit,
@@ -140,11 +145,17 @@ fun NoDownloadApp(
     val updateState by appUpdateManager.state.collectAsState()
     val availableRelease by appUpdateManager.availableRelease.collectAsState()
     val showUpdateDialog by appUpdateManager.dialogVisible.collectAsState()
+    val remoteSettings by remoteWorkerRepository.settings.collectAsState()
+    val remoteTasks by remoteWorkerRepository.tasks.collectAsState()
+    val remoteFiles by remoteWorkerRepository.files.collectAsState()
+    val remoteHealth by remoteWorkerRepository.health.collectAsState()
+    val remoteError by remoteWorkerRepository.connectionError.collectAsState()
 
     var destination by remember { mutableStateOf(AppDestination.BROWSER) }
     var showSnifferSheet by remember { mutableStateOf(false) }
     var showTabSwitcher by remember { mutableStateOf(false) }
     var showConcurrencySheet by remember { mutableStateOf(false) }
+    var showRemoteSettingsSheet by remember { mutableStateOf(false) }
     var showVaultUnlockDialog by remember { mutableStateOf(false) }
     var streamPreviewRequest by remember { mutableStateOf<StreamPreviewRequest?>(null) }
     var playingMedia by remember { mutableStateOf<PlayingMedia?>(null) }
@@ -310,7 +321,53 @@ fun NoDownloadApp(
                                 val title = tasks.firstOrNull { it.outputFilePath == path }?.title ?: "离线视频"
                                 playingMedia = PlayingMedia(title = title, filePath = path)
                             },
-                            onNavigateToBrowser = { destination = AppDestination.BROWSER }
+                            onNavigateToBrowser = { destination = AppDestination.BROWSER },
+                            remoteConfigured = remoteSettings.isConfigured,
+                            remoteTasks = remoteTasks,
+                            remoteError = remoteError,
+                            onOpenRemoteSettings = { showRemoteSettingsSheet = true },
+                            onRefreshRemoteTasks = { remoteWorkerRepository.refreshTasksAsync() },
+                            onPauseRemote = { id ->
+                                remoteWorkerRepository.pauseTask(id) { err ->
+                                    scope.launch { Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+                                }
+                            },
+                            onResumeRemote = { id ->
+                                remoteWorkerRepository.resumeTask(id) { err ->
+                                    scope.launch { Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+                                }
+                            },
+                            onDeleteRemote = { id ->
+                                remoteWorkerRepository.deleteTask(id) { err ->
+                                    scope.launch { Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+                                }
+                            },
+                            onPlayRemoteFile = { fileId, title ->
+                                playingMedia = PlayingMedia(
+                                    title = title,
+                                    filePath = "",
+                                    remoteStreamUrl = remoteWorkerRepository.streamUrlFor(fileId),
+                                    remoteHeaders = remoteWorkerRepository.authHeaders()
+                                )
+                            },
+                            onFallbackRemoteToLocal = { rTask ->
+                                scope.launch {
+                                    val res = remoteWorkerRepository.resolveFallbackPayload(rTask)
+                                    res.onSuccess { payload ->
+                                        val eq = downloadManager.enqueue(
+                                            media = payload.media,
+                                            overrideUrl = payload.overrideUrl,
+                                            audioUrl = payload.audioUrl,
+                                            qualityLabel = payload.qualityLabel,
+                                            isPrivate = false
+                                        )
+                                        val msg = eq.errorMessage ?: "已改用本机下载：${rTask.title}"
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, "回退失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
                         )
                     }
                     AppDestination.LIBRARY -> {
@@ -365,7 +422,49 @@ fun NoDownloadApp(
                                 downloadManager.deleteLibraryVideo(it)
                             },
                             onOpenVaultStealth = { showVaultUnlockDialog = true },
-                            onNavigateToBrowser = { destination = AppDestination.BROWSER }
+                            onNavigateToBrowser = { destination = AppDestination.BROWSER },
+                            remoteConfigured = remoteSettings.isConfigured,
+                            remoteFiles = remoteFiles,
+                            remoteError = remoteError,
+                            remoteFreeBytes = remoteHealth?.freeSpaceBytes,
+                            onOpenRemoteSettings = { showRemoteSettingsSheet = true },
+                            onRefreshRemoteFiles = {
+                                remoteWorkerRepository.refreshFilesAsync()
+                                scope.launch { remoteWorkerRepository.refreshHealth() }
+                            },
+                            onPlayRemote = { rf ->
+                                playingMedia = PlayingMedia(
+                                    title = rf.title,
+                                    filePath = "",
+                                    durationMs = rf.durationMs,
+                                    remoteStreamUrl = remoteWorkerRepository.streamUrlFor(rf.id),
+                                    remoteHeaders = remoteWorkerRepository.authHeaders()
+                                )
+                            },
+                            onPullRemoteToLocal = { rf, isPrivate ->
+                                if (isPrivate && !vaultRepository.isConfigured) {
+                                    Toast.makeText(context, "请先设置私密空间密码", Toast.LENGTH_SHORT).show()
+                                    showVaultUnlockDialog = true
+                                } else {
+                                    val pullMedia = RemoteDownloadPolicy.buildPullToLocalMedia(remoteSettings, rf)
+                                    val eq = downloadManager.enqueue(media = pullMedia, isPrivate = isPrivate)
+                                    val msg = when {
+                                        eq.alreadyActive -> "该视频已在拉回队列中"
+                                        eq.errorMessage != null -> eq.errorMessage
+                                        isPrivate -> "正在加密拉入私密空间：${rf.title}"
+                                        else -> "正在多线程拉回本机相册：${rf.title}"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDeleteRemoteFile = { rf ->
+                                remoteWorkerRepository.deleteFile(rf.id) { res ->
+                                    scope.launch {
+                                        val msg = if (res.isSuccess) "已删除软路由视频" else "删除失败：${res.exceptionOrNull()?.message}"
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
                         )
                     }
                 }
@@ -464,6 +563,27 @@ fun NoDownloadApp(
                     else -> "已开始下载：${media.displayTitle}"
                 }
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            },
+            remoteConfigured = remoteSettings.isConfigured,
+            defaultRemoteDownload = RemoteDownloadPolicy.shouldDefaultToRemote(
+                settings = remoteSettings,
+                isPrivateTab = browserState.isPrivateMode
+            ),
+            onStartRemoteDownload = { media, variant ->
+                scope.launch {
+                    val res = remoteWorkerRepository.submitTask(
+                        media = media,
+                        overrideUrl = variant?.url,
+                        audioUrl = variant?.audioUrl,
+                        qualityLabel = variant?.displayQuality
+                    )
+                    val msg = when {
+                        res.errorMessage != null -> "推送软路由失败：${res.errorMessage}"
+                        res.alreadyActive -> "软路由已在下载该视频"
+                        else -> "已推送至软路由下载：${media.displayTitle}"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
             }
         )
     }
@@ -519,6 +639,23 @@ fun NoDownloadApp(
         )
     }
 
+    if (showRemoteSettingsSheet) {
+        RemoteSettingsSheet(
+            settings = remoteSettings,
+            initialHealth = remoteHealth,
+            onTestConnection = { url, tok -> remoteWorkerRepository.testConnection(url, tok) },
+            onSave = { enabled, url, tok, defaultRemote ->
+                remoteWorkerRepository.settingsStore.save(enabled, url, tok, defaultRemote)
+                if (enabled && url.isNotBlank()) {
+                    remoteWorkerRepository.refreshTasksAsync()
+                    remoteWorkerRepository.refreshFilesAsync()
+                    Toast.makeText(context, "软路由配置已保存", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = { showRemoteSettingsSheet = false }
+        )
+    }
+
     if (showVaultUnlockDialog) {
         VaultUnlockDialog(
             vaultRepository = vaultRepository,
@@ -563,6 +700,9 @@ fun NoDownloadApp(
             isEncryptedVault = media.isEncryptedVault,
             vaultKeyBytes = if (media.isEncryptedVault) vaultRepository.dataKey() else null,
             vaultVideoId = media.vaultVideoId,
+            remoteStreamUrl = media.remoteStreamUrl,
+            remoteHeaders = media.remoteHeaders,
+            okHttpClient = okHttpClient,
             isLandscape = playerLandscape,
             onToggleLandscape = { playerLandscape = !playerLandscape },
             onDismiss = {

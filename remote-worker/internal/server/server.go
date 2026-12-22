@@ -1,0 +1,307 @@
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/nodownload/remote-worker/internal/worker"
+)
+
+type Server struct {
+	manager *worker.Manager
+	token   string
+	mux     *http.ServeMux
+}
+
+func New(manager *worker.Manager, token string) *Server {
+	s := &Server{
+		manager: manager,
+		token:   strings.TrimSpace(token),
+		mux:     http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+		s.handleWebUI(w, r)
+		return
+	}
+	if !s.authorize(r) {
+		writeError(w, http.StatusUnauthorized, "unauthorized: invalid or missing bearer token")
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) authorize(r *http.Request) bool {
+	if s.token == "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "Bearer "
+	var supplied string
+	if len(auth) > len(prefix) && strings.EqualFold(auth[:len(prefix)], prefix) {
+		supplied = strings.TrimSpace(auth[len(prefix):])
+	}
+	if supplied == "" {
+		// Optional query fallback for external players that cannot set headers
+		supplied = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if len(supplied) != len(s.token) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(supplied), []byte(s.token)) == 1
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("/api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("/api/v1/tasks", s.handleTasks)
+	s.mux.HandleFunc("/api/v1/tasks/", s.handleTaskByID)
+	s.mux.HandleFunc("/api/v1/files", s.handleFiles)
+	s.mux.HandleFunc("/api/v1/files/", s.handleFileByID)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.manager.Health(r.Context()))
+}
+
+func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tasks": s.manager.ListTasks(),
+		})
+	case http.MethodPost:
+		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+		var req worker.CreateTaskRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+			return
+		}
+		res, err := s.manager.Enqueue(req)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		status := http.StatusCreated
+		if res.AlreadyActive {
+			status = http.StatusOK
+		}
+		writeJSON(w, status, res)
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleTaskByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "task id required")
+		return
+	}
+	id := parts[0]
+
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			t := s.manager.GetTask(id)
+			if t == nil {
+				writeError(w, http.StatusNotFound, "task not found")
+				return
+			}
+			writeJSON(w, http.StatusOK, t)
+		case http.MethodDelete:
+			if err := s.manager.DeleteTask(id); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					writeError(w, http.StatusNotFound, "task not found")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+		return
+	}
+
+	if len(parts) == 2 && r.Method == http.MethodPost {
+		action := parts[1]
+		var (
+			t   *worker.RemoteTask
+			err error
+		)
+		switch action {
+		case "pause":
+			t, err = s.manager.PauseTask(id)
+		case "resume", "retry":
+			t, err = s.manager.ResumeOrRetryTask(id)
+		default:
+			writeError(w, http.StatusNotFound, "unknown action")
+			return
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeError(w, http.StatusNotFound, "task not found")
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, t)
+		return
+	}
+
+	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	files := s.manager.RefreshLibrary()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"files": files,
+	})
+}
+
+func (s *Server) handleFileByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/files/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "file id required")
+		return
+	}
+	id := parts[0]
+
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			f := s.manager.GetFile(id)
+			if f == nil {
+				writeError(w, http.StatusNotFound, "file not found")
+				return
+			}
+			writeJSON(w, http.StatusOK, f)
+		case http.MethodDelete:
+			if err := s.manager.DeleteFile(id); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					writeError(w, http.StatusNotFound, "file not found")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+		return
+	}
+
+	if len(parts) == 2 && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		switch parts[1] {
+		case "stream":
+			s.serveFileStream(w, r, id)
+			return
+		case "thumb":
+			s.serveThumbnail(w, r, id)
+			return
+		}
+	}
+
+	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) serveFileStream(w http.ResponseWriter, r *http.Request, id string) {
+	rf := s.manager.GetFile(id)
+	if rf == nil {
+		// Refresh once in case file was recently dropped into outputDir
+		s.manager.RefreshLibrary()
+		rf = s.manager.GetFile(id)
+	}
+	if rf == nil {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+
+	f, err := os.Open(rf.FilePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "file unavailable on disk")
+		return
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	ext := strings.ToLower(filepath.Ext(rf.FileName))
+	switch ext {
+	case ".mp4":
+		w.Header().Set("Content-Type", "video/mp4")
+	case ".ts":
+		w.Header().Set("Content-Type", "video/mp2t")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d-%d"`, rf.ID, fi.Size(), fi.ModTime().Unix()))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename*=UTF-8''%s`, url.PathEscape(rf.FileName)))
+
+	// http.ServeContent handles Range / 206 Partial Content, If-Range, HEAD, and ETag automatically.
+	http.ServeContent(w, r, rf.FileName, fi.ModTime(), f)
+}
+
+func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request, id string) {
+	thumbPath := s.manager.ThumbnailPath(id)
+	f, err := os.Open(thumbPath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "thumbnail unavailable")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	http.ServeContent(w, r, id+".jpg", fi.ModTime(), f)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": msg,
+	})
+}

@@ -1,0 +1,77 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+CONF="nodownload"
+LEGACY_CONF="/etc/nodownload-worker.conf"
+
+service_triggers() {
+	procd_add_reload_trigger "$CONF"
+}
+
+start_service() {
+	local enabled listen_addr listen_port token output_dir work_dir require_mount
+	local m3u8_concurrency mp4_threads max_tasks mem_limit_mb bin_path
+
+	if [ -f "/etc/config/$CONF" ]; then
+		config_load "$CONF"
+		config_get_bool enabled config enabled 0
+		[ "$enabled" -eq 1 ] || return 0
+
+		config_get listen_addr config listen_addr "0.0.0.0"
+		config_get listen_port config listen_port "9830"
+		config_get token config token ""
+		config_get output_dir config output_dir "/tmp/mountd/disk1_part1/noDownload"
+		config_get work_dir config work_dir "/tmp/mountd/disk1_part1/.nodownload_work"
+		config_get require_mount config require_mount "/tmp/mountd/disk1_part1"
+		config_get m3u8_concurrency config m3u8_concurrency "6"
+		config_get mp4_threads config mp4_threads "4"
+		config_get max_tasks config max_tasks "2"
+		config_get mem_limit_mb config mem_limit_mb "64"
+		config_get bin_path config bin_path "/tmp/mountd/disk1_part1/.nodownload_bin/nodownload-worker"
+		LISTEN="${listen_addr}:${listen_port}"
+	else
+		LISTEN="0.0.0.0:9830"
+		TOKEN=""
+		OUTPUT_DIR="/tmp/mountd/disk1_part1/noDownload"
+		WORK_DIR="/tmp/mountd/disk1_part1/.nodownload_work"
+		REQUIRE_MOUNT="/tmp/mountd/disk1_part1"
+		M3U8_CONCURRENCY="6"
+		MP4_THREADS="4"
+		MAX_TASKS="2"
+		MEM_LIMIT_MB="64"
+		bin_path="/tmp/mountd/disk1_part1/.nodownload_bin/nodownload-worker"
+		[ -f "$LEGACY_CONF" ] && . "$LEGACY_CONF"
+		token="$TOKEN"
+		output_dir="$OUTPUT_DIR"
+		work_dir="$WORK_DIR"
+		require_mount="$REQUIRE_MOUNT"
+		m3u8_concurrency="$M3U8_CONCURRENCY"
+		mp4_threads="$MP4_THREADS"
+		max_tasks="$MAX_TASKS"
+		mem_limit_mb="$MEM_LIMIT_MB"
+	fi
+
+	if [ ! -x "$bin_path" ]; then
+		logger -t nodownload-worker "binary $bin_path not found or not executable; waiting for external disk mount"
+		return 1
+	fi
+
+	procd_open_instance
+	procd_set_param command "$bin_path" \
+		--listen "$LISTEN" \
+		--token "$token" \
+		--output-dir "$output_dir" \
+		--work-dir "$work_dir" \
+		--require-mount "$require_mount" \
+		--m3u8-concurrency "$m3u8_concurrency" \
+		--mp4-threads "$mp4_threads" \
+		--max-tasks "$max_tasks" \
+		--mem-limit-mb "$mem_limit_mb"
+	procd_set_param respawn 3600 5 10
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
