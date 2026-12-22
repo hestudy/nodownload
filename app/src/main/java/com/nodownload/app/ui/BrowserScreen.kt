@@ -1,13 +1,10 @@
 package com.nodownload.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,9 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -66,7 +61,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -117,15 +111,19 @@ fun BrowserScreen(
         }
     }
 
+    val showBottomDock = !browserState.isBottomBarCollapsed && (!isImeVisible || isUrlFocused)
+    val compactForUrlEditing = isUrlFocused && isImeVisible
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianColors.Canvas)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
     ) {
-        // 1. Viewport: GeckoView when a page is loaded, or Obsidian Start Hub when idle
+        // Vertical layout: Viewport strictly ABOVE the docked bottom bar (0px webpage obstruction)
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top hairline Gecko loading indicator
+            // 1. Top hairline Gecko loading indicator
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -142,11 +140,11 @@ fun BrowserScreen(
                 }
             }
 
+            // 2. Viewport: GeckoView when a page is loaded, or Obsidian Start Hub when idle
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .then(if (browserState.hasLoadedPage && !isUrlFocused) Modifier.imePadding() else Modifier)
             ) {
                 // Keep GeckoView mounted so active playback & WebExtension sessions persist
                 AndroidView(
@@ -187,138 +185,45 @@ fun BrowserScreen(
                     )
                 }
             }
-        }
 
-        // 2. Signature Floating Sniffer Pill FAB (bottom-right thumb zone)
-        val fabBottomOffset by animateDpAsState(
-            targetValue = if (browserState.isBottomBarCollapsed) 20.dp else 122.dp,
-            label = "snifferFabBottom"
-        )
-        AnimatedVisibility(
-            visible = snifferState.items.isNotEmpty() && !isImeVisible,
-            enter = fadeIn() + scaleIn(initialScale = 0.85f),
-            exit = fadeOut() + scaleOut(targetScale = 0.85f),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .padding(end = 14.dp, bottom = fabBottomOffset)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .shadow(
-                        elevation = 16.dp,
-                        shape = RoundedCornerShape(999.dp),
-                        ambientColor = ObsidianColors.Blue,
-                        spotColor = ObsidianColors.Cyan
-                    )
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ObsidianColors.PrimaryGradient)
-                    .border(
-                        width = 1.5.dp,
-                        color = ObsidianColors.Cyan.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(999.dp)
-                    )
-                    .clickable(onClick = onOpenSnifferSheet)
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = "发现视频",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "发现视频",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(ObsidianColors.Canvas)
-                        .padding(horizontal = 7.dp, vertical = 2.dp)
+            // 3. Docked Bottom Omnibox Bar (sits cleanly below GeckoView; never overlays page content)
+            if (showBottomDock) {
+                Surface(
+                    color = if (browserState.isPrivateMode) Color(0xFF1B1528) else ObsidianColors.ElevatedCard,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "${snifferState.items.size}",
-                        color = ObsidianColors.Emerald,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
-            }
-        }
-
-        // 2.5 Compact floating expand button when Bottom Dock is collapsed
-        AnimatedVisibility(
-            visible = browserState.isBottomBarCollapsed && !isImeVisible,
-            enter = fadeIn() + scaleIn(initialScale = 0.85f),
-            exit = fadeOut() + scaleOut(targetScale = 0.85f),
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .navigationBarsPadding()
-                .padding(start = 14.dp, bottom = 20.dp)
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = ObsidianColors.ElevatedCard.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, ObsidianColors.BorderBright),
-                shadowElevation = 10.dp,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clickable { controller.setBottomBarCollapsed(false) }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowUp,
-                        contentDescription = "展开地址栏",
-                        tint = ObsidianColors.TextPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-        }
-
-        // 3. Frosted Bottom Omnibox Dock (auto-hides on downward scroll; rises smoothly above IME when editing URL)
-        val showBottomDock = !browserState.isBottomBarCollapsed && (!isImeVisible || isUrlFocused)
-        val compactForUrlEditing = isUrlFocused && isImeVisible
-        AnimatedVisibility(
-            visible = showBottomDock,
-            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .fillMaxWidth()
-        ) {
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = if (browserState.isPrivateMode) Color(0xF21B1528) else ObsidianColors.ElevatedCard.copy(alpha = 0.94f),
-            border = BorderStroke(
-                1.dp,
-                if (browserState.isPrivateMode) Color(0xFF9333EA).copy(alpha = 0.55f) else ObsidianColors.BorderBright
-            ),
-            shadowElevation = 18.dp,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                // URL Pill Input
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White.copy(alpha = 0.06f))
-                        .padding(horizontal = 10.dp)
-                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(
+                                    if (browserState.isPrivateMode) {
+                                        Color(0xFF9333EA).copy(alpha = 0.45f)
+                                    } else {
+                                        ObsidianColors.BorderBright
+                                    }
+                                )
+                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            // URL Pill Input + Integrated Sniffer Download Pill (zero overlap on webpage)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White.copy(alpha = 0.06f))
+                                        .padding(horizontal = 10.dp)
+                                ) {
                     Icon(
                         imageVector = if (browserState.currentUrl.startsWith("https://")) {
                             Icons.Rounded.Lock
@@ -407,10 +312,49 @@ fun BrowserScreen(
                             )
                         }
                     }
-                }
+                                }
 
-                // Bottom Navigation Action Row (hidden while typing URL so input stays compact above keyboard)
-                if (!compactForUrlEditing) {
+                                // Integrated glowing download pill inside the bottom bar (never floats over webpage)
+                                AnimatedVisibility(
+                                    visible = snifferState.items.isNotEmpty() && !compactForUrlEditing,
+                                    enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                                    exit = fadeOut() + scaleOut(targetScale = 0.85f)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .height(38.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(ObsidianColors.PrimaryGradient)
+                                            .border(
+                                                width = 1.dp,
+                                                color = ObsidianColors.Cyan.copy(alpha = 0.55f),
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                            .clickable(onClick = onOpenSnifferSheet)
+                                            .padding(horizontal = 10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Download,
+                                            contentDescription = "发现视频",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "${snifferState.items.size}",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Bottom Navigation Action Row (hidden while typing URL so input stays compact above keyboard)
+                            if (!compactForUrlEditing) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceAround,
@@ -639,9 +583,73 @@ fun BrowserScreen(
                         }
                     }
                 }
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        // 4. Compact translucent corner handle ONLY when Bottom Bar is collapsed during fullscreen scroll
+        AnimatedVisibility(
+            visible = browserState.isBottomBarCollapsed && !isImeVisible,
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 10.dp, bottom = 10.dp)
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (snifferState.items.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = ObsidianColors.Blue.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, ObsidianColors.Cyan.copy(alpha = 0.55f)),
+                        modifier = Modifier.clickable(onClick = onOpenSnifferSheet)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = "发现视频",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "${snifferState.items.size}",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = ObsidianColors.ElevatedCard.copy(alpha = 0.82f),
+                    border = BorderStroke(1.dp, ObsidianColors.BorderBright),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clickable { controller.setBottomBarCollapsed(false) }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = "展开地址栏",
+                            tint = ObsidianColors.TextPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -865,8 +873,7 @@ private fun StartPageOverlay(
             border = BorderStroke(1.dp, ObsidianColors.BorderHairline),
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(bottom = 132.dp)
+                .padding(bottom = 8.dp)
                 .clickable(onClick = onOpenLibrary)
         ) {
             Row(

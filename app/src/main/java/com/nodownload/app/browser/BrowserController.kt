@@ -67,7 +67,8 @@ class BrowserController(
         var isLoading: Boolean = false,
         var canGoBack: Boolean = false,
         var canGoForward: Boolean = false,
-        var lastScrollY: Int = 0
+        var lastScrollY: Int = 0,
+        var lastDockToggleMs: Long = 0L
     )
 
     private val _uiState = MutableStateFlow(BrowserUiState())
@@ -389,12 +390,16 @@ class BrowserController(
                 if (tabs.getOrNull(activeIndex)?.id != entry.id || !entry.hasLoadedPage) return
                 val delta = scrollY - entry.lastScrollY
                 entry.lastScrollY = scrollY
-                if (scrollY <= 40 || delta < -35) {
+                val now = System.currentTimeMillis()
+                if (now - entry.lastDockToggleMs < 400L) return
+                if (scrollY <= 30 || delta < -60) {
                     if (_uiState.value.isBottomBarCollapsed) {
+                        entry.lastDockToggleMs = now
                         _uiState.update { it.copy(isBottomBarCollapsed = false) }
                     }
-                } else if (scrollY > 140 && delta > 45) {
+                } else if (scrollY > 180 && delta > 70) {
                     if (!_uiState.value.isBottomBarCollapsed) {
+                        entry.lastDockToggleMs = now
                         _uiState.update { it.copy(isBottomBarCollapsed = true) }
                     }
                 }
