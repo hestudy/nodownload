@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -161,7 +162,15 @@ func (s *Server) handleTaskByID(w http.ResponseWriter, r *http.Request) {
 		case "pause":
 			t, err = s.manager.PauseTask(id)
 		case "resume", "retry":
-			t, err = s.manager.ResumeOrRetryTask(id)
+			var req struct {
+				VaultKeyB64 string `json:"vaultKeyB64"`
+			}
+			if r.Body != nil {
+				if body, rErr := io.ReadAll(io.LimitReader(r.Body, 16*1024)); rErr == nil && len(bytes.TrimSpace(body)) > 0 {
+					_ = json.Unmarshal(body, &req)
+				}
+			}
+			t, err = s.manager.ResumeOrRetryTask(id, req.VaultKeyB64)
 		default:
 			writeError(w, http.StatusNotFound, "unknown action")
 			return

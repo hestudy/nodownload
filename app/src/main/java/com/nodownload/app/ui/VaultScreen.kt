@@ -41,10 +41,12 @@ import androidx.compose.material.icons.rounded.EnhancedEncryption
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -110,7 +112,10 @@ fun VaultScreen(
     onPlayRemoteVault: ((RemoteVaultVideo) -> Unit)? = null,
     onPullRemoteVaultToLocal: ((RemoteVaultVideo) -> Unit)? = null,
     onDeleteRemoteVault: ((RemoteVaultVideo) -> Unit)? = null,
+    onPauseRemoteVaultTask: ((String) -> Unit)? = null,
+    onResumeRemoteVaultTask: ((String) -> Unit)? = null,
     onDeleteRemoteVaultTask: ((String) -> Unit)? = null,
+    onFallbackRemoteVaultTaskToLocal: ((RemoteTask) -> Unit)? = null,
     onReauthenticatePin: (() -> Unit)? = null
 ) {
     val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
@@ -337,22 +342,46 @@ fun VaultScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                         Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = if (rTask.status == DownloadStatus.FAILED) "失败" else "$pct%",
+                                                text = when (rTask.status) {
+                                                    DownloadStatus.FAILED -> "失败"
+                                                    DownloadStatus.PAUSED -> "已暂停"
+                                                    else -> "$pct%"
+                                                },
                                                 style = ObsidianType.TelemetrySmall,
                                                 color = if (rTask.status == DownloadStatus.FAILED) ObsidianColors.Danger else ObsidianColors.Amber,
                                                 fontSize = 11.sp
                                             )
+                                            if ((rTask.status == DownloadStatus.DOWNLOADING || rTask.status == DownloadStatus.QUEUED) && onPauseRemoteVaultTask != null) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Pause,
+                                                    contentDescription = "暂停私密任务",
+                                                    tint = ObsidianColors.Amber,
+                                                    modifier = Modifier
+                                                        .size(17.dp)
+                                                        .clickable { onPauseRemoteVaultTask(rTask.id) }
+                                                )
+                                            }
+                                            if ((rTask.status == DownloadStatus.FAILED || rTask.status == DownloadStatus.PAUSED) && onResumeRemoteVaultTask != null) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Refresh,
+                                                    contentDescription = "断点重试私密任务",
+                                                    tint = ObsidianColors.Cyan,
+                                                    modifier = Modifier
+                                                        .size(17.dp)
+                                                        .clickable { onResumeRemoteVaultTask(rTask.id) }
+                                                )
+                                            }
                                             if (onDeleteRemoteVaultTask != null) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.DeleteOutline,
                                                     contentDescription = "删除私密任务",
                                                     tint = ObsidianColors.TextMuted,
                                                     modifier = Modifier
-                                                        .size(16.dp)
+                                                        .size(17.dp)
                                                         .clickable { onDeleteRemoteVaultTask(rTask.id) }
                                                 )
                                             }
@@ -368,9 +397,35 @@ fun VaultScreen(
                                             ?: rTask.statusDetail,
                                         color = if (rTask.status == DownloadStatus.FAILED) ObsidianColors.Danger else ObsidianColors.TextMuted,
                                         fontSize = 10.5.sp,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (rTask.status == DownloadStatus.FAILED && onFallbackRemoteVaultTaskToLocal != null) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(ObsidianColors.Amber.copy(alpha = 0.14f))
+                                                .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.38f), RoundedCornerShape(8.dp))
+                                                .tactileClickable(pressedScale = 0.96f) { onFallbackRemoteVaultTaskToLocal(rTask) }
+                                                .padding(vertical = 5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Smartphone,
+                                                contentDescription = null,
+                                                tint = ObsidianColors.Amber,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = if (rTask.isAuthOrIpBlocked) "  源站限 IP · 改用本机私密下载" else "  改用本机私密下载",
+                                                color = ObsidianColors.Amber,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

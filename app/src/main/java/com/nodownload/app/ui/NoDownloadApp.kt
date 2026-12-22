@@ -597,11 +597,44 @@ fun NoDownloadApp(
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     }
                 },
+                onPauseRemoteVaultTask = { taskId ->
+                    scope.launch {
+                        remoteWorkerRepository.pauseVaultTask(taskId, vaultRepository).onFailure { err ->
+                            Toast.makeText(context, "暂停失败：${err.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onResumeRemoteVaultTask = { taskId ->
+                    scope.launch {
+                        val res = remoteWorkerRepository.resumeVaultTask(taskId, vaultRepository)
+                        val msg = if (res.isSuccess) "已从断点恢复私密下载" else "恢复失败：${res.exceptionOrNull()?.message}"
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                },
                 onDeleteRemoteVaultTask = { taskId ->
                     remoteWorkerRepository.deleteTask(taskId) { err ->
                         scope.launch { Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
                     }
                     scope.launch { remoteWorkerRepository.refreshRemoteVault(vaultRepository) }
+                },
+                onFallbackRemoteVaultTaskToLocal = { rTask ->
+                    scope.launch {
+                        val res = remoteWorkerRepository.resolveFallbackPayload(rTask)
+                        res.onSuccess { payload ->
+                            val fixedMedia = payload.media.copy(pageTitle = rTask.title)
+                            val eq = downloadManager.enqueue(
+                                media = fixedMedia,
+                                overrideUrl = payload.overrideUrl,
+                                audioUrl = payload.audioUrl,
+                                qualityLabel = payload.qualityLabel,
+                                isPrivate = true
+                            )
+                            val msg = eq.errorMessage ?: "已改用本机私密加密下载：${rTask.title}"
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(context, "回退失败：${err.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 },
                 onReauthenticatePin = { showVaultUnlockDialog = true }
             )

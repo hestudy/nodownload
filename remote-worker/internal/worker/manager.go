@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version              = "1.7.0"
+	Version              = "1.7.1"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -38,6 +38,7 @@ type Config struct {
 	MaxConcurrentTasks int
 	FFmpegPath         string
 	HTTPClient         *http.Client
+	AutoRetryDelays    []time.Duration
 }
 
 type Manager struct {
@@ -45,14 +46,17 @@ type Manager struct {
 	httpClient *http.Client
 	remuxer    *remux.Remuxer
 
-	mu            sync.RWMutex
-	vaultMu       sync.Mutex
-	tasks         []*RemoteTask
-	files         map[string]*RemoteFile
-	runningCancel map[string]context.CancelFunc
-	vaultKeys     map[string][]byte // RAM-only per-task vault keys; never persisted to disk
-	vaultTitles   map[string]string // RAM-only real titles for active private tasks
-	taskSem       chan struct{}
+	mu                sync.RWMutex
+	vaultMu           sync.Mutex
+	tasks             []*RemoteTask
+	files             map[string]*RemoteFile
+	runningCancel     map[string]context.CancelFunc
+	retryCancel       map[string]context.CancelFunc
+	autoRetryCount    map[string]int
+	autoRetryDelays   []time.Duration
+	vaultKeys         map[string][]byte // RAM-only per-task vault keys; never persisted to disk
+	vaultTitles       map[string]string // RAM-only real titles for active private tasks
+	taskSem           chan struct{}
 
 	tasksStorePath string
 	filesStorePath string
@@ -100,16 +104,24 @@ func NewManager(cfg Config) (*Manager, error) {
 		}
 	}
 
+	retryDelays := cfg.AutoRetryDelays
+	if retryDelays == nil {
+		retryDelays = []time.Duration{15 * time.Second, 45 * time.Second, 120 * time.Second}
+	}
+
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:            cfg,
-		httpClient:     client,
-		remuxer:        remux.NewRemuxer(cfg.FFmpegPath),
-		files:          make(map[string]*RemoteFile),
-		runningCancel:  make(map[string]context.CancelFunc),
-		vaultKeys:      make(map[string][]byte),
-		vaultTitles:    make(map[string]string),
-		taskSem:        make(chan struct{}, cfg.MaxConcurrentTasks),
+		cfg:             cfg,
+		httpClient:      client,
+		remuxer:         remux.NewRemuxer(cfg.FFmpegPath),
+		files:           make(map[string]*RemoteFile),
+		runningCancel:   make(map[string]context.CancelFunc),
+		retryCancel:     make(map[string]context.CancelFunc),
+		autoRetryCount:  make(map[string]int),
+		autoRetryDelays: retryDelays,
+		vaultKeys:       make(map[string][]byte),
+		vaultTitles:     make(map[string]string),
+		taskSem:         make(chan struct{}, cfg.MaxConcurrentTasks),
 		tasksStorePath: filepath.Join(cfg.WorkDir, "tasks.json"),
 		filesStorePath: filepath.Join(cfg.WorkDir, "files.json"),
 		thumbsDir:      filepath.Join(cfg.WorkDir, "thumbs"),
@@ -130,6 +142,10 @@ func (m *Manager) Close() {
 	for id, cancel := range m.runningCancel {
 		cancel()
 		delete(m.runningCancel, id)
+	}
+	for id, cancel := range m.retryCancel {
+		cancel()
+		delete(m.retryCancel, id)
 	}
 	for id, k := range m.vaultKeys {
 		vaultcrypto.Wipe(k)
@@ -364,6 +380,10 @@ func (m *Manager) PauseTask(id string) (*RemoteTask, error) {
 	if t == nil {
 		return nil, os.ErrNotExist
 	}
+	if cancel, ok := m.retryCancel[id]; ok {
+		cancel()
+		delete(m.retryCancel, id)
+	}
 	if cancel, ok := m.runningCancel[id]; ok {
 		cancel()
 		delete(m.runningCancel, id)
@@ -378,7 +398,7 @@ func (m *Manager) PauseTask(id string) (*RemoteTask, error) {
 	return cloneTask(t), nil
 }
 
-func (m *Manager) ResumeOrRetryTask(id string) (*RemoteTask, error) {
+func (m *Manager) ResumeOrRetryTask(id string, vaultKeyB64 string) (*RemoteTask, error) {
 	if err := verifyExternalMount(m.cfg.RequireMount); err != nil {
 		return nil, err
 	}
@@ -393,16 +413,47 @@ func (m *Manager) ResumeOrRetryTask(id string) (*RemoteTask, error) {
 		m.mu.Unlock()
 		return cp, nil
 	}
+	if cancel, ok := m.retryCancel[id]; ok {
+		cancel()
+		delete(m.retryCancel, id)
+	}
 	if _, running := m.runningCancel[id]; running {
 		cp := cloneTask(t)
 		m.mu.Unlock()
 		return cp, nil
 	}
+
+	if t.IsPrivate {
+		if strings.TrimSpace(vaultKeyB64) != "" {
+			k, err := decodeVaultKeyB64(vaultKeyB64)
+			if err != nil {
+				m.mu.Unlock()
+				return nil, err
+			}
+			if prev, ok := m.vaultKeys[id]; ok {
+				vaultcrypto.Wipe(prev)
+			}
+			m.vaultKeys[id] = k
+			// Restore real title in RAM from encrypted titleEncB64 so router reboot resume preserves title
+			if t.TitleEncB64 != "" {
+				if encBytes, dErr := base64.StdEncoding.DecodeString(t.TitleEncB64); dErr == nil {
+					if plain, gErr := vaultcrypto.DecryptBytesGCM(encBytes, k); gErr == nil && len(plain) > 0 {
+						m.vaultTitles[id] = string(plain)
+					}
+				}
+			}
+		} else if len(m.vaultKeys[id]) != 32 {
+			m.mu.Unlock()
+			return nil, errors.New("私密密钥已随重启清除，请在手机端重试以重新注入密钥")
+		}
+	}
+
+	delete(m.autoRetryCount, id)
 	t.Status = StatusQueued
 	t.ErrorKind = ErrorNone
 	t.ErrorMessage = ""
 	t.SpeedBytesPerSec = 0
-	t.StatusDetail = "等待恢复下载"
+	t.StatusDetail = ifPrivate(t.IsPrivate, "等待恢复私密断点续传", "等待恢复断点续传")
 	t.UpdatedAt = time.Now().UnixMilli()
 	m.persistTasksLocked()
 	cp := cloneTask(t)
@@ -425,10 +476,15 @@ func (m *Manager) DeleteTask(id string) error {
 		m.mu.Unlock()
 		return os.ErrNotExist
 	}
+	if cancel, ok := m.retryCancel[id]; ok {
+		cancel()
+		delete(m.retryCancel, id)
+	}
 	if cancel, ok := m.runningCancel[id]; ok {
 		cancel()
 		delete(m.runningCancel, id)
 	}
+	delete(m.autoRetryCount, id)
 	if k, ok := m.vaultKeys[id]; ok {
 		vaultcrypto.Wipe(k)
 		delete(m.vaultKeys, id)
@@ -532,6 +588,9 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 			return
 		}
 		errKind := classifyError(finalErr)
+		if errKind == ErrorNetwork && m.scheduleAutoRetryIfEligible(task.ID, task.IsPrivate, finalErr) {
+			return
+		}
 		m.updateTask(task.ID, func(t *RemoteTask) {
 			t.Status = StatusFailed
 			t.SpeedBytesPerSec = 0
@@ -540,11 +599,15 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 			if errKind == ErrorAuthOrIPBlocked {
 				t.StatusDetail = "源站拒绝访问（可能绑定手机 IP，可回退本机下载）"
 			} else {
-				t.StatusDetail = "下载失败"
+				t.StatusDetail = "下载失败（已保留分片，点击可断点重试）"
 			}
 		})
 		return
 	}
+
+	m.mu.Lock()
+	delete(m.autoRetryCount, task.ID)
+	m.mu.Unlock()
 
 	if task.IsPrivate {
 		m.updateTask(task.ID, func(t *RemoteTask) {
@@ -1077,4 +1140,63 @@ func ifPrivate(isPriv bool, a, b string) string {
 		return a
 	}
 	return b
+}
+
+// scheduleAutoRetryIfEligible schedules an automatic backoff resume from existing temp segments
+// on transient network errors (never retries 401/403 IP blocks, disk full, or remux failures).
+func (m *Manager) scheduleAutoRetryIfEligible(id string, isPrivate bool, lastErr error) bool {
+	m.mu.Lock()
+	t := m.findTaskLocked(id)
+	if t == nil || m.rootCtx.Err() != nil {
+		m.mu.Unlock()
+		return false
+	}
+	if isPrivate && len(m.vaultKeys[id]) != 32 {
+		m.mu.Unlock()
+		return false
+	}
+	attempt := m.autoRetryCount[id]
+	if attempt >= len(m.autoRetryDelays) {
+		m.mu.Unlock()
+		return false
+	}
+	wait := m.autoRetryDelays[attempt]
+	m.autoRetryCount[id] = attempt + 1
+	retryCtx, retryCancel := context.WithCancel(m.rootCtx)
+	if prev, ok := m.retryCancel[id]; ok {
+		prev()
+	}
+	m.retryCancel[id] = retryCancel
+
+	waitSec := int(wait.Seconds())
+	if waitSec < 1 {
+		waitSec = 1
+	}
+	t.Status = StatusQueued
+	t.SpeedBytesPerSec = 0
+	t.ErrorKind = ErrorNetwork
+	t.ErrorMessage = lastErr.Error()
+	t.StatusDetail = fmt.Sprintf("网络异常，%d 秒后自动断点续传 (%d/%d)", waitSec, attempt+1, len(m.autoRetryDelays))
+	t.UpdatedAt = time.Now().UnixMilli()
+	m.persistTasksLocked()
+	m.mu.Unlock()
+
+	go func() {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			m.mu.Lock()
+			delete(m.retryCancel, id)
+			cur := m.findTaskLocked(id)
+			shouldStart := cur != nil && cur.Status == StatusQueued
+			m.mu.Unlock()
+			if shouldStart {
+				m.startTask(id)
+			}
+		case <-retryCtx.Done():
+			return
+		}
+	}()
+	return true
 }

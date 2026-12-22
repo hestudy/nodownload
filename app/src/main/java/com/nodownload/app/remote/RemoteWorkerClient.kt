@@ -124,8 +124,20 @@ class RemoteWorkerClient(
     suspend fun pauseTask(baseUrl: String, token: String, taskId: String): Result<RemoteTask> =
         postTaskAction(baseUrl, token, taskId, "pause")
 
-    suspend fun resumeTask(baseUrl: String, token: String, taskId: String): Result<RemoteTask> =
-        postTaskAction(baseUrl, token, taskId, "resume")
+    suspend fun resumeTask(
+        baseUrl: String,
+        token: String,
+        taskId: String,
+        vaultKeyB64: String? = null
+    ): Result<RemoteTask> = postTaskAction(
+        baseUrl = baseUrl,
+        token = token,
+        taskId = taskId,
+        action = "resume",
+        jsonBody = vaultKeyB64?.takeIf { it.isNotBlank() }?.let {
+            JSONObject().put("vaultKeyB64", it).toString()
+        }
+    )
 
     suspend fun deleteTask(baseUrl: String, token: String, taskId: String): Result<Unit> =
         withContext(Dispatchers.IO) {
@@ -243,11 +255,16 @@ class RemoteWorkerClient(
         baseUrl: String,
         token: String,
         taskId: String,
-        action: String
+        action: String,
+        jsonBody: String? = null
     ): Result<RemoteTask> = withContext(Dispatchers.IO) {
         runCatching {
             val url = "${normalizeUrl(baseUrl)}/api/v1/tasks/$taskId/$action"
-            val body = ByteArray(0).toRequestBody(null)
+            val body = if (jsonBody != null) {
+                jsonBody.toRequestBody(JSON_MEDIA_TYPE)
+            } else {
+                ByteArray(0).toRequestBody(null)
+            }
             parseTask(executeJson(newRequest(url, token).post(body).build()))
         }
     }

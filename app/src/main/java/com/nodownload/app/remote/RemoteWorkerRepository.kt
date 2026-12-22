@@ -440,6 +440,29 @@ class RemoteWorkerRepository(
         }
     }
 
+    suspend fun pauseVaultTask(taskId: String, vaultRepository: VaultRepository): Result<Unit> {
+        val s = settings.value
+        if (!s.isConfigured) return Result.failure(IllegalStateException("未配置软路由"))
+        val res = client.pauseTask(s.normalizedBaseUrl(), s.token, taskId)
+        if (res.isSuccess) refreshRemoteVault(vaultRepository)
+        return res.map { Unit }
+    }
+
+    suspend fun resumeVaultTask(taskId: String, vaultRepository: VaultRepository): Result<Unit> {
+        val s = settings.value
+        if (!s.isConfigured) return Result.failure(IllegalStateException("未配置软路由"))
+        val key = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = true)
+            .getOrElse { return Result.failure(it) }
+        return try {
+            val keyB64 = Base64.encodeToString(key, Base64.NO_WRAP)
+            val res = client.resumeTask(s.normalizedBaseUrl(), s.token, taskId, vaultKeyB64 = keyB64)
+            if (res.isSuccess) refreshRemoteVault(vaultRepository)
+            res.map { Unit }
+        } finally {
+            key.fill(0)
+        }
+    }
+
     fun deleteTask(taskId: String, onError: (String) -> Unit = {}) {
         val s = settings.value
         if (!s.isConfigured) return

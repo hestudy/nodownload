@@ -139,6 +139,23 @@ class RemoteWorkerClientTest {
                         }
                     """.trimIndent()
 
+                    path == "/api/v1/tasks/t-priv/resume" && req.method == "POST" -> {
+                        val buf = Buffer()
+                        req.body?.writeTo(buf)
+                        lastPostBody = buf.readUtf8()
+                        200 to """
+                            {
+                              "id":"t-priv",
+                              "title":"私密任务",
+                              "url":"https://cdn.test/priv.m3u8",
+                              "type":"M3U8",
+                              "isPrivate":true,
+                              "status":"QUEUED",
+                              "statusDetail":"等待恢复私密断点续传"
+                            }
+                        """.trimIndent()
+                    }
+
                     path == "/api/v1/vault/info" && req.method == "GET" -> 200 to """
                         {
                           "saltBase64":"MDEyMzQ1Njc4OWFiY2RlZg==",
@@ -328,5 +345,15 @@ class RemoteWorkerClientTest {
         val sent = JSONObject(requireNotNull(lastPostBody))
         assertTrue(sent.getBoolean("isPrivate"))
         assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", sent.getString("vaultKeyB64"))
+
+        val resumed = client.resumeTask(
+            baseUrl = baseUrl,
+            token = expectedToken,
+            taskId = "t-priv",
+            vaultKeyB64 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        ).getOrThrow()
+        assertEquals(DownloadStatus.QUEUED, resumed.status)
+        val resumeSent = JSONObject(requireNotNull(lastPostBody))
+        assertEquals("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", resumeSent.getString("vaultKeyB64"))
     }
 }
