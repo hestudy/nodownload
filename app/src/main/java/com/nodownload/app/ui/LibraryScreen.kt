@@ -1,6 +1,14 @@
 package com.nodownload.app.ui
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -14,6 +22,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,11 +35,23 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,8 +69,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,15 +82,30 @@ import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
+import com.nodownload.app.ui.components.ObsidianBadge
+import com.nodownload.app.ui.components.ObsidianCard
+import com.nodownload.app.ui.components.ObsidianConfirmDialog
+import com.nodownload.app.ui.components.ObsidianEmptyState
+import com.nodownload.app.ui.components.ObsidianIconButton
+import com.nodownload.app.ui.components.tactileClickable
+import com.nodownload.app.ui.components.tactileCombinedClickable
 import com.nodownload.app.ui.theme.ObsidianColors
+import com.nodownload.app.ui.theme.ObsidianType
 import kotlinx.coroutines.delay
 
 private val CoverGradients = listOf(
-    Brush.linearGradient(listOf(Color(0xFF1D4ED8), Color(0xFF06B6D4))),
-    Brush.linearGradient(listOf(Color(0xFF7C3AED), Color(0xFFEC4899))),
-    Brush.linearGradient(listOf(Color(0xFF047857), Color(0xFF14B8A6))),
-    Brush.linearGradient(listOf(Color(0xFFB45309), Color(0xFFF97316)))
+    Brush.linearGradient(listOf(Color(0xFF1E3A8A), Color(0xFF0E7490))),
+    Brush.linearGradient(listOf(Color(0xFF4C1D95), Color(0xFF9D174D))),
+    Brush.linearGradient(listOf(Color(0xFF064E3B), Color(0xFF0F766E))),
+    Brush.linearGradient(listOf(Color(0xFF78350F), Color(0xFFC2410C)))
 )
+
+internal enum class LibrarySortOption(val label: String) {
+    NEWEST("最新"),
+    LARGEST("最大"),
+    LONGEST("最长"),
+    TITLE("名称")
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -80,12 +118,33 @@ fun LibraryScreen(
     onHideToVault: (LibraryVideo) -> Unit,
     onShare: (LibraryVideo) -> Unit,
     onDelete: (LibraryVideo) -> Unit,
-    onOpenVaultStealth: () -> Unit
+    onOpenVaultStealth: () -> Unit,
+    onNavigateToBrowser: (() -> Unit)? = null
 ) {
-    val totalBytes = videos.sumOf { it.sizeBytes }
+    val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
     var tapCount by remember { mutableIntStateOf(0) }
     var lastTapMs by remember { mutableLongStateOf(0L) }
     var previewingVideoId by remember { mutableStateOf<String?>(null) }
+    var sortOption by remember { mutableStateOf(LibrarySortOption.NEWEST) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    var searchVisible by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var pendingDeleteVideo by remember { mutableStateOf<LibraryVideo?>(null) }
+
+    val displayedVideos = remember(videos, sortOption, searchQuery) {
+        val filtered = if (searchQuery.isBlank()) {
+            videos
+        } else {
+            val q = searchQuery.trim().lowercase()
+            videos.filter { it.title.lowercase().contains(q) }
+        }
+        when (sortOption) {
+            LibrarySortOption.NEWEST -> filtered.sortedByDescending { it.addedAt }
+            LibrarySortOption.LARGEST -> filtered.sortedByDescending { it.sizeBytes }
+            LibrarySortOption.LONGEST -> filtered.sortedByDescending { it.durationMs }
+            LibrarySortOption.TITLE -> filtered.sortedBy { it.title.lowercase() }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -98,16 +157,14 @@ fun LibraryScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 12.dp, bottom = 12.dp),
+                .padding(top = 14.dp, bottom = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Stealth vault trigger: long-press title OR tap 5 times quickly
             Text(
                 text = "离线视频库",
-                fontSize = 22.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = ObsidianColors.TextPrimary,
+                style = ObsidianType.ScreenTitle,
                 modifier = Modifier.combinedClickable(
                     onClick = {
                         val now = System.currentTimeMillis()
@@ -124,18 +181,153 @@ fun LibraryScreen(
                     }
                 )
             )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.White.copy(alpha = 0.06f))
-                    .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("排序：最新", fontSize = 11.sp, color = ObsidianColors.TextSecondary)
+                if (videos.isNotEmpty()) {
+                    ObsidianIconButton(
+                        icon = if (searchVisible) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = if (searchVisible) "关闭搜索" else "搜索视频",
+                        size = 34.dp,
+                        iconSize = 17.dp,
+                        tint = if (searchVisible) ObsidianColors.Cyan else ObsidianColors.TextSecondary,
+                        containerColor = ObsidianColors.ElevatedCard,
+                        borderColor = if (searchVisible) ObsidianColors.Cyan.copy(alpha = 0.4f) else ObsidianColors.BorderHairline,
+                        onClick = {
+                            if (searchVisible) {
+                                searchQuery = ""
+                                searchVisible = false
+                            } else {
+                                searchVisible = true
+                            }
+                        }
+                    )
+                }
+
+                // Functional Sort Menu Pill
+                Box {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(ObsidianColors.ElevatedCard)
+                            .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(11.dp))
+                            .tactileClickable(pressedScale = 0.95f) { sortMenuExpanded = true }
+                            .padding(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Sort,
+                            contentDescription = "排序方式",
+                            tint = ObsidianColors.Cyan,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "排序：${sortOption.label}",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ObsidianColors.TextPrimary
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = sortMenuExpanded,
+                        onDismissRequest = { sortMenuExpanded = false },
+                        shape = RoundedCornerShape(14.dp),
+                        containerColor = ObsidianColors.SheetSurface,
+                        border = BorderStroke(1.dp, ObsidianColors.BorderBright)
+                    ) {
+                        LibrarySortOption.entries.forEach { opt ->
+                            val isSelected = opt == sortOption
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = when (opt) {
+                                            LibrarySortOption.NEWEST -> "最新添加"
+                                            LibrarySortOption.LARGEST -> "体积从大到小"
+                                            LibrarySortOption.LONGEST -> "时长从长到短"
+                                            LibrarySortOption.TITLE -> "按标题名称"
+                                        },
+                                        color = if (isSelected) ObsidianColors.Cyan else ObsidianColors.TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                trailingIcon = if (isSelected) {
+                                    {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = ObsidianColors.Cyan,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    sortOption = opt
+                                    sortMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        // Storage Summary Card
+        // Expandable Search Field
+        AnimatedVisibility(
+            visible = searchVisible,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianColors.ElevatedCard)
+                    .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = ObsidianColors.Cyan,
+                    modifier = Modifier.size(16.dp)
+                )
+                Box(modifier = Modifier.weight(1f)) {
+                    if (searchQuery.isEmpty()) {
+                        Text("按视频标题筛选...", color = ObsidianColors.TextMuted, fontSize = 13.sp)
+                    }
+                    BasicTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = ObsidianColors.TextPrimary, fontSize = 13.sp),
+                        cursorBrush = SolidColor(ObsidianColors.Cyan),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (searchQuery.isNotEmpty()) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "清除搜索",
+                        tint = ObsidianColors.TextMuted,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable { searchQuery = "" }
+                    )
+                }
+            }
+        }
+
+        // Storage Summary Telemetry Card
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -143,68 +335,86 @@ fun LibraryScreen(
                 .background(
                     Brush.linearGradient(
                         listOf(
-                            ObsidianColors.Cyan.copy(alpha = 0.13f),
-                            ObsidianColors.Emerald.copy(alpha = 0.09f)
+                            ObsidianColors.Cyan.copy(alpha = 0.12f),
+                            ObsidianColors.Emerald.copy(alpha = 0.08f)
                         )
                     )
                 )
-                .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.22f), RoundedCornerShape(16.dp))
+                .border(1.dp, ObsidianColors.accentBorderBrush(ObsidianColors.Cyan), RoundedCornerShape(16.dp))
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "${videos.size} 个视频 · ${Formatters.formatBytes(totalBytes)}",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = ObsidianColors.TextPrimary
-                )
-                Text(
-                    text = "Movies/noDownload/",
-                    fontSize = 11.sp,
-                    color = ObsidianColors.TextSecondary
-                )
-            }
-            Box(
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ObsidianColors.Emerald.copy(alpha = 0.16f))
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                    .weight(1f)
+                    .padding(end = 10.dp)
             ) {
-                Text(
-                    text = "相册已同步",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = ObsidianColors.Emerald
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ObsidianColors.Cyan.copy(alpha = 0.16f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderSpecial,
+                        contentDescription = null,
+                        tint = ObsidianColors.Cyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "${videos.size} 个视频 · ${Formatters.formatBytes(totalBytes)}",
+                        style = ObsidianType.Telemetry,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = "Movies/noDownload/ · 长按卡片巡览多帧",
+                        fontSize = 11.sp,
+                        color = ObsidianColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+            ObsidianBadge(text = "已同步相册", color = ObsidianColors.Emerald, icon = Icons.Rounded.Check)
         }
 
         Spacer(Modifier.height(14.dp))
 
-        if (videos.isEmpty()) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                Text(
-                    text = "下载完成的 MP4 视频会自动归档到这里并同步至系统相册",
-                    color = ObsidianColors.TextMuted,
-                    fontSize = 13.sp
-                )
-            }
+        if (displayedVideos.isEmpty()) {
+            ObsidianEmptyState(
+                icon = if (searchQuery.isNotBlank()) Icons.Rounded.Search else Icons.Rounded.VideoLibrary,
+                title = if (searchQuery.isNotBlank()) "未找到匹配视频" else "离线视频库还是空的",
+                subtitle = if (searchQuery.isNotBlank()) {
+                    "没有标题包含「$searchQuery」的视频，请尝试其他关键词"
+                } else {
+                    "下载完成的 MP4 视频会自动归档到这里并同步至系统相册，支持 24 帧故事板与长按巡览"
+                },
+                accent = ObsidianColors.Cyan,
+                actionLabel = when {
+                    searchQuery.isNotBlank() -> "清除筛选"
+                    onNavigateToBrowser != null -> "去浏览并下载视频"
+                    else -> null
+                },
+                onAction = {
+                    if (searchQuery.isNotBlank()) searchQuery = "" else onNavigateToBrowser?.invoke()
+                },
+                modifier = Modifier.weight(1f)
+            )
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp),
+                contentPadding = PaddingValues(bottom = 14.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                itemsIndexed(videos, key = { _, v -> v.id }) { idx, video ->
+                itemsIndexed(displayedVideos, key = { _, v -> v.id }) { idx, video ->
                     LibraryVideoCard(
                         video = video,
                         thumbnailCache = thumbnailCache,
@@ -219,8 +429,9 @@ fun LibraryScreen(
                         },
                         onHideToVault = { onHideToVault(video) },
                         onShare = { onShare(video) },
-                        onDelete = { onDelete(video) },
-                        coverBrush = CoverGradients[idx % CoverGradients.size]
+                        onRequestDelete = { pendingDeleteVideo = video },
+                        coverBrush = CoverGradients[idx % CoverGradients.size],
+                        modifier = Modifier.animateItem()
                     )
                 }
             }
@@ -234,21 +445,21 @@ fun LibraryScreen(
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(bottom = 78.dp)
+                    .padding(bottom = 82.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(ObsidianColors.InteractiveSurface)
-                    .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(16.dp))
-                    .clickable { onPlay(resumeItem) }
+                    .background(ObsidianColors.ElevatedCard)
+                    .border(1.dp, ObsidianColors.TopLitBorderBrush, RoundedCornerShape(16.dp))
+                    .tactileClickable(pressedScale = 0.985f) { onPlay(resumeItem) }
                     .padding(horizontal = 10.dp, vertical = 9.dp)
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(width = 52.dp, height = 38.dp)
+                        .size(width = 56.dp, height = 38.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(ObsidianColors.PrimaryGradient)
                 ) {
@@ -261,14 +472,14 @@ fun LibraryScreen(
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
+                            imageVector = Icons.Rounded.Movie,
                             contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
+                            tint = Color.White.copy(alpha = 0.90f),
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = resumeItem.title,
                         fontSize = 12.5.sp,
@@ -278,30 +489,41 @@ fun LibraryScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "点击离线播放 · ${Formatters.formatDurationSeconds(resumeItem.durationMs / 1000L)}",
-                        fontSize = 11.sp,
-                        color = ObsidianColors.Cyan
+                        text = "继续播放 · ${Formatters.formatDurationSeconds(resumeItem.durationMs / 1000L)}",
+                        style = ObsidianType.TelemetrySmall,
+                        color = ObsidianColors.Cyan,
+                        fontSize = 11.sp
                     )
                 }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ObsidianColors.Cyan.copy(alpha = 0.18f))
-                        .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(ObsidianColors.Cyan.copy(alpha = 0.16f))
+                        .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.35f), RoundedCornerShape(11.dp))
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.PlayArrow,
                         contentDescription = "播放",
                         tint = ObsidianColors.Cyan,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
         } else {
-            Spacer(Modifier.navigationBarsPadding().height(78.dp))
+            Spacer(Modifier.navigationBarsPadding().height(82.dp))
         }
+    }
+
+    pendingDeleteVideo?.let { target ->
+        ObsidianConfirmDialog(
+            title = "删除离线视频？",
+            message = "将彻底删除「${target.title}」(${Formatters.formatBytes(target.sizeBytes)}) 及其相册副本，此操作不可撤销。",
+            confirmText = "确认删除",
+            onConfirm = { onDelete(target) },
+            onDismiss = { pendingDeleteVideo = null }
+        )
     }
 }
 
@@ -317,7 +539,8 @@ private fun LibraryVideoCard(
     onPlay: () -> Unit,
     onHideToVault: () -> Unit,
     onShare: () -> Unit,
-    onDelete: () -> Unit
+    onRequestDelete: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val thumbnail by produceState<Bitmap?>(initialValue = null, video.filePath) {
         value = thumbnailCache.getOrExtract(video.filePath, video.durationMs)
@@ -325,6 +548,7 @@ private fun LibraryVideoCard(
 
     var sprite by remember(video.id) { mutableStateOf<SpriteSheet?>(null) }
     var previewFrameIdx by remember(video.id) { mutableIntStateOf(0) }
+    var menuExpanded by remember(video.id) { mutableStateOf(false) }
 
     // Long-press cycles through the 24-frame Sprite Sheet right on the cover
     LaunchedEffect(isPreviewing, video.filePath) {
@@ -346,153 +570,176 @@ private fun LibraryVideoCard(
         }
     }
 
-    Surface(
+    ObsidianCard(
         shape = RoundedCornerShape(16.dp),
-        color = ObsidianColors.ElevatedCard,
-        border = BorderStroke(
-            width = if (isPreviewing) 1.5.dp else 1.dp,
-            color = if (isPreviewing) ObsidianColors.Cyan else ObsidianColors.BorderHairline
-        ),
-        modifier = Modifier
+        accentBorder = if (isPreviewing) ObsidianColors.Cyan else null,
+        borderWidth = if (isPreviewing) 1.5.dp else 1.dp,
+        modifier = modifier
             .fillMaxWidth()
-            .combinedClickable(
+            .tactileCombinedClickable(
+                pressedScale = 0.965f,
                 onClick = onPlay,
                 onLongClick = onTogglePreview
             )
     ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(104.dp)
-                    .background(coverBrush)
-            ) {
-                val activeSprite = sprite
-                if (isPreviewing && activeSprite != null) {
-                    SpriteTileCanvas(
-                        sprite = activeSprite,
-                        tile = activeSprite.tileForIndex(previewFrameIdx),
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    // Bottom progress hairline during multi-frame preview
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .background(Color.Black.copy(alpha = 0.5f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth((previewFrameIdx + 1).toFloat() / activeSprite.frameCount.toFloat())
-                                .height(3.dp)
-                                .background(ObsidianColors.Cyan)
-                        )
-                    }
-                } else if (thumbnail != null) {
-                    Image(
-                        bitmap = thumbnail!!.asImageBitmap(),
-                        contentDescription = video.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    // Subtle scrim so pills and play button stay crisp over bright frames
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        Color.Black.copy(alpha = 0.35f),
-                                        Color.Black.copy(alpha = 0.12f),
-                                        Color.Black.copy(alpha = 0.42f)
-                                    )
-                                )
-                            )
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    DarkPillTag(if (isPreviewing) "多帧巡览" else video.resolutionLabel)
-                    val shownSec = if (isPreviewing && activeSprite != null) {
-                        activeSprite.timestampForIndex(previewFrameIdx) / 1000L
-                    } else {
-                        video.durationMs / 1000L
-                    }
-                    DarkPillTag(Formatters.formatDurationSeconds(shownSec))
-                }
-
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 10f)
+                .background(coverBrush)
+        ) {
+            val activeSprite = sprite
+            if (isPreviewing && activeSprite != null) {
+                SpriteTileCanvas(
+                    sprite = activeSprite,
+                    tile = activeSprite.tileForIndex(previewFrameIdx),
+                    modifier = Modifier.fillMaxSize()
+                )
                 Box(
-                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "播放",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth((previewFrameIdx + 1).toFloat() / activeSprite.frameCount.toFloat())
+                            .height(3.dp)
+                            .background(ObsidianColors.Cyan)
                     )
                 }
+            } else if (thumbnail != null) {
+                Image(
+                    bitmap = thumbnail!!.asImageBitmap(),
+                    contentDescription = video.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
+            // Soft vignette scrim so overlay badges stay crisp on any frame luminance
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Black.copy(alpha = 0.36f),
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.52f)
+                            )
+                        )
+                    )
+            )
+
+            // Top-left resolution / preview tag with smooth crossfade
+            AnimatedContent(
+                targetState = isPreviewing,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(7.dp),
+                label = "libPreviewTag"
+            ) { preview ->
+                DarkPillTag(
+                    text = if (preview) "多帧巡览" else video.resolutionLabel,
+                    accent = if (preview) ObsidianColors.Cyan else Color.White
+                )
+            }
+
+            // Bottom-right tabular duration pill
+            val shownSec = if (isPreviewing && activeSprite != null) {
+                activeSprite.timestampForIndex(previewFrameIdx) / 1000L
+            } else {
+                video.durationMs / 1000L
+            }
+            DarkPillTag(
+                text = Formatters.formatDurationSeconds(shownSec),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(7.dp)
+            )
+        }
+
+        // Clean Card Footer with 2-line title support & Safe Overflow Menu
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 9.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
             Column(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = video.title,
-                    fontSize = 12.sp,
+                    fontSize = 12.5.sp,
+                    lineHeight = 16.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = ObsidianColors.TextPrimary,
-                    maxLines = 1,
+                    maxLines = 2,
+                    minLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Text(
+                    text = Formatters.formatBytes(video.sizeBytes),
+                    style = ObsidianType.TelemetrySmall,
+                    fontSize = 11.sp,
+                    color = ObsidianColors.TextSecondary
+                )
+            }
+
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .tactileClickable(pressedScale = 0.88f) { menuExpanded = true }
                 ) {
-                    Text(
-                        text = Formatters.formatBytes(video.sizeBytes),
-                        fontSize = 10.5.sp,
-                        color = ObsidianColors.TextMuted
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "视频操作",
+                        tint = ObsidianColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = "隐藏到私密空间",
-                            tint = ObsidianColors.Amber,
-                            modifier = Modifier
-                                .size(15.dp)
-                                .clickable(onClick = onHideToVault)
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Share,
-                            contentDescription = "分享",
-                            tint = ObsidianColors.TextSecondary,
-                            modifier = Modifier
-                                .size(15.dp)
-                                .clickable(onClick = onShare)
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "删除",
-                            tint = ObsidianColors.TextMuted,
-                            modifier = Modifier
-                                .size(15.dp)
-                                .clickable(onClick = onDelete)
-                        )
-                    }
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = ObsidianColors.SheetSurface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderBright)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("隐藏至私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                        leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onHideToVault()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("分享视频文件", color = ObsidianColors.TextPrimary, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.Share, null, tint = ObsidianColors.Cyan, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onShare()
+                        }
+                    )
+                    HorizontalDivider(color = ObsidianColors.BorderHairline, modifier = Modifier.padding(vertical = 2.dp))
+                    DropdownMenuItem(
+                        text = { Text("删除视频", color = ObsidianColors.Danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Danger, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestDelete()
+                        }
+                    )
                 }
             }
         }
@@ -500,16 +747,22 @@ private fun LibraryVideoCard(
 }
 
 @Composable
-private fun DarkPillTag(text: String) {
+internal fun DarkPillTag(
+    text: String,
+    accent: Color = Color.White,
+    modifier: Modifier = Modifier
+) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(Color.Black.copy(alpha = 0.62f))
+            .background(Color.Black.copy(alpha = 0.68f))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp)
     ) {
         Text(
             text = text,
-            color = Color.White,
+            style = ObsidianType.TelemetrySmall,
+            color = accent,
             fontSize = 9.5.sp,
             fontWeight = FontWeight.Bold
         )

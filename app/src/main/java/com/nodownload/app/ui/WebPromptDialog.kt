@@ -1,6 +1,5 @@
 package com.nodownload.app.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,7 +24,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -46,6 +44,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.nodownload.app.browser.WebContextMenuRequest
 import com.nodownload.app.browser.WebPromptRequest
+import com.nodownload.app.ui.components.ObsidianCard
+import com.nodownload.app.ui.components.ObsidianPrimaryButton
+import com.nodownload.app.ui.components.ObsidianSecondaryButton
+import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import org.mozilla.geckoview.GeckoSession
 
@@ -60,11 +62,9 @@ fun WebPromptDialog(
             onResolved()
         }
     ) {
-        Surface(
+        ObsidianCard(
             shape = RoundedCornerShape(22.dp),
-            color = ObsidianColors.SheetSurface,
-            border = BorderStroke(1.dp, ObsidianColors.BorderBright),
-            shadowElevation = 20.dp,
+            containerColor = ObsidianColors.SheetSurface,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -77,7 +77,7 @@ fun WebPromptDialog(
                             text = request.prompt.title?.takeIf { it.isNotBlank() } ?: "网页提示",
                             color = ObsidianColors.TextPrimary,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.ExtraBold
                         )
                         Text(
                             text = request.prompt.message.orEmpty(),
@@ -85,20 +85,14 @@ fun WebPromptDialog(
                             fontSize = 13.sp,
                             lineHeight = 19.sp
                         )
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(ObsidianColors.PrimaryGradient)
-                                .clickable {
-                                    request.dismiss()
-                                    onResolved()
-                                }
-                                .padding(vertical = 11.dp)
-                        ) {
-                            Text("知道了", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
+                        ObsidianPrimaryButton(
+                            text = "知道了",
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                request.dismiss()
+                                onResolved()
+                            }
+                        )
                     }
 
                     is WebPromptRequest.Confirm -> {
@@ -106,7 +100,7 @@ fun WebPromptDialog(
                             text = request.prompt.title?.takeIf { it.isNotBlank() } ?: "网页确认",
                             color = ObsidianColors.TextPrimary,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.ExtraBold
                         )
                         Text(
                             text = request.prompt.message.orEmpty(),
@@ -118,35 +112,22 @@ fun WebPromptDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(ObsidianColors.InteractiveSurface)
-                                    .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        request.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.NEGATIVE)
-                                        onResolved()
-                                    }
-                                    .padding(vertical = 11.dp)
-                            ) {
-                                Text("取消", color = ObsidianColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(ObsidianColors.PrimaryGradient)
-                                    .clickable {
-                                        request.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE)
-                                        onResolved()
-                                    }
-                                    .padding(vertical = 11.dp)
-                            ) {
-                                Text("确定", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            }
+                            ObsidianSecondaryButton(
+                                text = "取消",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    request.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.NEGATIVE)
+                                    onResolved()
+                                }
+                            )
+                            ObsidianPrimaryButton(
+                                text = "确定",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    request.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE)
+                                    onResolved()
+                                }
+                            )
                         }
                     }
 
@@ -156,7 +137,7 @@ fun WebPromptDialog(
                             text = request.prompt.title?.takeIf { it.isNotBlank() } ?: "网页输入",
                             color = ObsidianColors.TextPrimary,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.ExtraBold
                         )
                         if (!request.prompt.message.isNullOrBlank()) {
                             Text(
@@ -171,8 +152,8 @@ fun WebPromptDialog(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(ObsidianColors.Canvas)
-                                .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 11.dp)
                         ) {
                             BasicTextField(
                                 value = value,
@@ -187,35 +168,22 @@ fun WebPromptDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(ObsidianColors.InteractiveSurface)
-                                    .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        request.dismiss()
-                                        onResolved()
-                                    }
-                                    .padding(vertical = 11.dp)
-                            ) {
-                                Text("取消", color = ObsidianColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(ObsidianColors.PrimaryGradient)
-                                    .clickable {
-                                        request.confirm(value)
-                                        onResolved()
-                                    }
-                                    .padding(vertical = 11.dp)
-                            ) {
-                                Text("确定", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            }
+                            ObsidianSecondaryButton(
+                                text = "取消",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    request.dismiss()
+                                    onResolved()
+                                }
+                            )
+                            ObsidianPrimaryButton(
+                                text = "确定",
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    request.confirm(value)
+                                    onResolved()
+                                }
+                            )
                         }
                     }
 
@@ -236,7 +204,7 @@ fun WebPromptDialog(
                                 ?: "请选择",
                             color = ObsidianColors.TextPrimary,
                             fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.ExtraBold
                         )
 
                         Column(
@@ -281,7 +249,7 @@ fun WebPromptDialog(
                                                     onResolved()
                                                 }
                                             }
-                                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                                            .padding(horizontal = 13.dp, vertical = 11.dp)
                                     ) {
                                         Text(
                                             text = choice.label.orEmpty(),
@@ -312,34 +280,22 @@ fun WebPromptDialog(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(ObsidianColors.InteractiveSurface)
-                                        .clickable {
-                                            request.dismiss()
-                                            onResolved()
-                                        }
-                                        .padding(vertical = 10.dp)
-                                ) {
-                                    Text("取消", color = ObsidianColors.TextPrimary, fontSize = 13.sp)
-                                }
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(ObsidianColors.PrimaryGradient)
-                                        .clickable {
-                                            request.confirmMultiple(selectedIds.toTypedArray())
-                                            onResolved()
-                                        }
-                                        .padding(vertical = 10.dp)
-                                ) {
-                                    Text("确定", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                }
+                                ObsidianSecondaryButton(
+                                    text = "取消",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        request.dismiss()
+                                        onResolved()
+                                    }
+                                )
+                                ObsidianPrimaryButton(
+                                    text = "确定",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        request.confirmMultiple(selectedIds.toTypedArray())
+                                        onResolved()
+                                    }
+                                )
                             }
                         }
                     }
@@ -358,11 +314,9 @@ fun WebContextMenuDialog(
 ) {
     val targetUrl = request.targetUrl
     Dialog(onDismissRequest = onDismiss) {
-        Surface(
+        ObsidianCard(
             shape = RoundedCornerShape(22.dp),
-            color = ObsidianColors.SheetSurface,
-            border = BorderStroke(1.dp, ObsidianColors.BorderBright),
-            shadowElevation = 20.dp,
+            containerColor = ObsidianColors.SheetSurface,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -372,8 +326,8 @@ fun WebContextMenuDialog(
                 Text(
                     text = request.displayTitle,
                     color = ObsidianColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -398,7 +352,7 @@ fun WebContextMenuDialog(
                 ContextActionRow(
                     icon = Icons.Rounded.VisibilityOff,
                     label = "在无痕标签页打开",
-                    tint = Color(0xFFC084FC),
+                    tint = ObsidianColors.VioletSoft,
                     onClick = {
                         onOpenInNewTab(targetUrl, true)
                         onDismiss()
@@ -429,11 +383,11 @@ private fun ContextActionRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(13.dp))
             .background(ObsidianColors.ElevatedCard)
-            .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 11.dp)
+            .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(13.dp))
+            .tactileClickable(pressedScale = 0.97f, onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 12.dp)
     ) {
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(10.dp))

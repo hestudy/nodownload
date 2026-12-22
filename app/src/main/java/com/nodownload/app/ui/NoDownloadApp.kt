@@ -6,19 +6,42 @@ import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Explore
@@ -37,6 +60,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -53,7 +77,12 @@ import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.sniffer.MediaRepository
+import com.nodownload.app.ui.components.AnimatedCounterText
+import com.nodownload.app.ui.components.ObsidianMotion
+import com.nodownload.app.ui.components.ObsidianStatusDot
+import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
+import com.nodownload.app.ui.theme.ObsidianType
 import com.nodownload.app.update.AppUpdateManager
 import com.nodownload.app.update.UpdateUiState
 import com.nodownload.app.vault.VaultMode
@@ -174,7 +203,7 @@ fun NoDownloadApp(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val activeDownloadCount = remember(tasks) { tasks.count { it.isActive } }
+    val activeDownloadCount = remember(tasks) { tasks.count { it.status != com.nodownload.app.download.DownloadStatus.COMPLETED } }
     val concurrencyLabel = remember(settings, recommendation) {
         val m3u8 = if (settings.autoRecommend) recommendation.m3u8Concurrency else settings.customM3u8Concurrency
         val mp4 = if (settings.autoRecommend) recommendation.mp4Threads else settings.customMp4Threads
@@ -197,7 +226,179 @@ fun NoDownloadApp(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        if (isVaultUnlocked) {
+        // Keep BrowserScreen mounted at all times so switching Browser <-> Downloads <-> Library
+        // never destroys/recreates GeckoView or drops page paint state.
+        if (!isVaultUnlocked) {
+            BrowserScreen(
+                controller = browserController,
+                browserState = browserState,
+                history = browserHistory,
+                snifferState = snifferState,
+                isForeground = destination == AppDestination.BROWSER,
+                activeDownloadCount = activeDownloadCount,
+                libraryCount = library.size,
+                currentVersion = appUpdateManager.currentVersionName,
+                updateVersionBadge = availableRelease?.versionName,
+                updateDownloadPercent = (updateState as? UpdateUiState.Downloading)?.let {
+                    (it.progressFraction * 100f).toInt()
+                },
+                onCheckUpdate = {
+                    if (availableRelease != null || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.ReadyToInstall) {
+                        appUpdateManager.openDialog()
+                    } else {
+                        appUpdateManager.checkForUpdates(silent = false)
+                    }
+                },
+                onCopyCurrentUrl = { url -> copyTextToClipboard("url", url) },
+                onOpenSnifferSheet = { showSnifferSheet = true },
+                onOpenTabSwitcher = { showTabSwitcher = true },
+                onOpenDownloads = { destination = AppDestination.DOWNLOADS },
+                onOpenLibrary = {
+                    downloadManager.refreshLibrary()
+                    destination = AppDestination.LIBRARY
+                }
+            )
+
+            AnimatedContent(
+                targetState = destination,
+                transitionSpec = {
+                    val enterDur = ObsidianMotion.ScreenEnterMs
+                    val exitDur = ObsidianMotion.ScreenExitMs
+                    when {
+                        initialState == AppDestination.BROWSER -> {
+                            (fadeIn(tween(enterDur, easing = FastOutSlowInEasing)) +
+                                slideInVertically(tween(enterDur, easing = FastOutSlowInEasing)) { it / 16 } +
+                                scaleIn(tween(enterDur, easing = FastOutSlowInEasing), initialScale = 0.985f)) togetherWith
+                                fadeOut(tween(exitDur))
+                        }
+                        targetState == AppDestination.BROWSER -> {
+                            fadeIn(tween(150)) togetherWith
+                                (fadeOut(tween(exitDur, easing = FastOutSlowInEasing)) +
+                                    slideOutVertically(tween(exitDur, easing = FastOutSlowInEasing)) { it / 16 } +
+                                    scaleOut(tween(exitDur), targetScale = 0.985f))
+                        }
+                        targetState.ordinal > initialState.ordinal -> {
+                            (slideInHorizontally(tween(enterDur, easing = FastOutSlowInEasing)) { it / 5 } +
+                                fadeIn(tween(enterDur))) togetherWith
+                                (slideOutHorizontally(tween(exitDur, easing = FastOutSlowInEasing)) { -it / 6 } +
+                                    fadeOut(tween(exitDur)))
+                        }
+                        else -> {
+                            (slideInHorizontally(tween(enterDur, easing = FastOutSlowInEasing)) { -it / 5 } +
+                                fadeIn(tween(enterDur))) togetherWith
+                                (slideOutHorizontally(tween(exitDur, easing = FastOutSlowInEasing)) { it / 6 } +
+                                    fadeOut(tween(exitDur)))
+                        }
+                    }
+                },
+                label = "overlayDestination"
+            ) { target ->
+                when (target) {
+                    AppDestination.BROWSER -> Unit
+                    AppDestination.DOWNLOADS -> {
+                        DownloadsScreen(
+                            tasks = tasks,
+                            concurrencyLabel = concurrencyLabel,
+                            onOpenConcurrencySettings = {
+                                settingsStore.refreshRecommendation()
+                                showConcurrencySheet = true
+                            },
+                            onPause = { downloadManager.pauseTask(it) },
+                            onResume = { downloadManager.startTask(it) },
+                            onDelete = { downloadManager.deleteTask(it) },
+                            onPlayCompleted = { path ->
+                                val title = tasks.firstOrNull { it.outputFilePath == path }?.title ?: "离线视频"
+                                playingMedia = PlayingMedia(title = title, filePath = path)
+                            },
+                            onNavigateToBrowser = { destination = AppDestination.BROWSER }
+                        )
+                    }
+                    AppDestination.LIBRARY -> {
+                        LibraryScreen(
+                            videos = library,
+                            thumbnailCache = thumbnailCache,
+                            previewEngine = previewEngine,
+                            lastPlayedVideo = lastPlayed,
+                            onPlay = { video ->
+                                lastPlayed = video
+                                playingMedia = PlayingMedia(
+                                    title = video.title,
+                                    filePath = video.filePath,
+                                    durationMs = video.durationMs
+                                )
+                            },
+                            onHideToVault = { video ->
+                                if (!vaultRepository.isConfigured) {
+                                    Toast.makeText(context, "请先设置私密空间密码", Toast.LENGTH_SHORT).show()
+                                    showVaultUnlockDialog = true
+                                } else {
+                                    if (lastPlayed?.id == video.id) lastPlayed = null
+                                    previewEngine.invalidatePlain(video.filePath)
+                                    downloadManager.hideLibraryVideoToVault(video) { res ->
+                                        scope.launch {
+                                            val msg = if (res.isSuccess) "已加密隐藏并移出相册" else "隐藏失败：${res.exceptionOrNull()?.message}"
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            },
+                            onShare = { video ->
+                                runCatching {
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        File(video.filePath)
+                                    )
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "video/mp4"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "分享视频"))
+                                }.onFailure {
+                                    Toast.makeText(context, "分享失败：${it.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDelete = {
+                                if (lastPlayed?.id == it.id) lastPlayed = null
+                                previewEngine.invalidatePlain(it.filePath)
+                                downloadManager.deleteLibraryVideo(it)
+                            },
+                            onOpenVaultStealth = { showVaultUnlockDialog = true },
+                            onNavigateToBrowser = { destination = AppDestination.BROWSER }
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = destination != AppDestination.BROWSER,
+                enter = fadeIn(tween(200)) + slideInVertically(
+                    spring(dampingRatio = 0.82f, stiffness = 480f)
+                ) { it },
+                exit = fadeOut(tween(150)) + slideOutVertically(tween(170, easing = FastOutSlowInEasing)) { it },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                FloatingBottomNavBar(
+                    current = destination,
+                    activeDownloadCount = activeDownloadCount,
+                    onSelect = { target ->
+                        if (target == AppDestination.LIBRARY) downloadManager.refreshLibrary()
+                        destination = target
+                    }
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = isVaultUnlocked,
+            enter = fadeIn(tween(240, easing = FastOutSlowInEasing)) +
+                scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.96f),
+            exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.97f)
+        ) {
             VaultScreen(
                 videos = vaultVideos,
                 vaultRepository = vaultRepository,
@@ -229,127 +430,6 @@ fun NoDownloadApp(
                     vaultRepository.lock()
                 }
             )
-        } else {
-            // Keep BrowserScreen mounted at all times so switching Browser <-> Downloads <-> Library
-            // never destroys/recreates GeckoView or drops page paint state.
-            BrowserScreen(
-                controller = browserController,
-                browserState = browserState,
-                history = browserHistory,
-                snifferState = snifferState,
-                isForeground = destination == AppDestination.BROWSER,
-                activeDownloadCount = activeDownloadCount,
-                currentVersion = appUpdateManager.currentVersionName,
-                updateVersionBadge = availableRelease?.versionName,
-                updateDownloadPercent = (updateState as? UpdateUiState.Downloading)?.let {
-                    (it.progressFraction * 100f).toInt()
-                },
-                onCheckUpdate = {
-                    if (availableRelease != null || updateState is UpdateUiState.Downloading || updateState is UpdateUiState.ReadyToInstall) {
-                        appUpdateManager.openDialog()
-                    } else {
-                        appUpdateManager.checkForUpdates(silent = false)
-                    }
-                },
-                onCopyCurrentUrl = { url -> copyTextToClipboard("url", url) },
-                onOpenSnifferSheet = { showSnifferSheet = true },
-                onOpenTabSwitcher = { showTabSwitcher = true },
-                onOpenDownloads = { destination = AppDestination.DOWNLOADS },
-                onOpenLibrary = {
-                    downloadManager.refreshLibrary()
-                    destination = AppDestination.LIBRARY
-                }
-            )
-
-            when (destination) {
-                AppDestination.BROWSER -> Unit
-                AppDestination.DOWNLOADS -> {
-                    DownloadsScreen(
-                        tasks = tasks,
-                        concurrencyLabel = concurrencyLabel,
-                        onOpenConcurrencySettings = {
-                            settingsStore.refreshRecommendation()
-                            showConcurrencySheet = true
-                        },
-                        onPause = { downloadManager.pauseTask(it) },
-                        onResume = { downloadManager.startTask(it) },
-                        onDelete = { downloadManager.deleteTask(it) },
-                        onPlayCompleted = { path ->
-                            val title = tasks.firstOrNull { it.outputFilePath == path }?.title ?: "离线视频"
-                            playingMedia = PlayingMedia(title = title, filePath = path)
-                        }
-                    )
-                }
-                AppDestination.LIBRARY -> {
-                    LibraryScreen(
-                        videos = library,
-                        thumbnailCache = thumbnailCache,
-                        previewEngine = previewEngine,
-                        lastPlayedVideo = lastPlayed,
-                        onPlay = { video ->
-                            lastPlayed = video
-                            playingMedia = PlayingMedia(
-                                title = video.title,
-                                filePath = video.filePath,
-                                durationMs = video.durationMs
-                            )
-                        },
-                        onHideToVault = { video ->
-                            if (!vaultRepository.isConfigured) {
-                                Toast.makeText(context, "请先设置私密空间密码", Toast.LENGTH_SHORT).show()
-                                showVaultUnlockDialog = true
-                            } else {
-                                if (lastPlayed?.id == video.id) lastPlayed = null
-                                previewEngine.invalidatePlain(video.filePath)
-                                downloadManager.hideLibraryVideoToVault(video) { res ->
-                                    scope.launch {
-                                        val msg = if (res.isSuccess) "已加密隐藏并移出相册" else "隐藏失败：${res.exceptionOrNull()?.message}"
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                        },
-                        onShare = { video ->
-                            runCatching {
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    File(video.filePath)
-                                )
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "video/mp4"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "分享视频"))
-                            }.onFailure {
-                                Toast.makeText(context, "分享失败：${it.message}", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onDelete = {
-                            if (lastPlayed?.id == it.id) lastPlayed = null
-                            previewEngine.invalidatePlain(it.filePath)
-                            downloadManager.deleteLibraryVideo(it)
-                        },
-                        onOpenVaultStealth = { showVaultUnlockDialog = true }
-                    )
-                }
-            }
-
-            if (destination != AppDestination.BROWSER) {
-                FloatingBottomNavBar(
-                    current = destination,
-                    activeDownloadCount = activeDownloadCount,
-                    onSelect = { target ->
-                        if (target == AppDestination.LIBRARY) downloadManager.refreshLibrary()
-                        destination = target
-                    },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
-                )
-            }
         }
     }
 
@@ -494,44 +574,79 @@ fun NoDownloadApp(
 }
 
 @Composable
-private fun FloatingBottomNavBar(
+internal fun FloatingBottomNavBar(
     current: AppDestination,
     activeDownloadCount: Int,
     onSelect: (AppDestination) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val selectedIndex = current.ordinal.coerceIn(0, 2)
+    val pillShape = RoundedCornerShape(16.dp)
+
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = ObsidianColors.ElevatedCard.copy(alpha = 0.96f),
-        border = BorderStroke(1.dp, ObsidianColors.BorderBright),
-        shadowElevation = 14.dp,
+        shape = RoundedCornerShape(22.dp),
+        color = ObsidianColors.SheetSurface.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, ObsidianColors.TopLitBorderBrush),
+        shadowElevation = 18.dp,
         modifier = modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(58.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp, vertical = 5.dp)
         ) {
-            NavTabItem(
-                icon = Icons.Rounded.Explore,
-                label = "浏览",
-                selected = current == AppDestination.BROWSER,
-                onClick = { onSelect(AppDestination.BROWSER) }
+            val slotWidth = maxWidth / 3
+            val indicatorX by animateDpAsState(
+                targetValue = slotWidth * selectedIndex,
+                animationSpec = spring(
+                    dampingRatio = 0.80f,
+                    stiffness = 480f
+                ),
+                label = "bottomNavPill"
             )
-            NavTabItem(
-                icon = Icons.Rounded.Download,
-                label = if (activeDownloadCount > 0) "下载中 ($activeDownloadCount)" else "下载中",
-                selected = current == AppDestination.DOWNLOADS,
-                onClick = { onSelect(AppDestination.DOWNLOADS) }
+
+            // Sliding active pill indicator
+            Box(
+                modifier = Modifier
+                    .offset(x = indicatorX)
+                    .width(slotWidth)
+                    .fillMaxHeight()
+                    .clip(pillShape)
+                    .background(ObsidianColors.Cyan.copy(alpha = 0.14f))
+                    .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.30f), pillShape)
             )
-            NavTabItem(
-                icon = Icons.Rounded.VideoLibrary,
-                label = "视频库",
-                selected = current == AppDestination.LIBRARY,
-                onClick = { onSelect(AppDestination.LIBRARY) }
-            )
+
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                NavTabItem(
+                    icon = Icons.Rounded.Explore,
+                    label = "浏览",
+                    selected = current == AppDestination.BROWSER,
+                    badgeCount = 0,
+                    onClick = { onSelect(AppDestination.BROWSER) },
+                    modifier = Modifier.weight(1f)
+                )
+                NavTabItem(
+                    icon = Icons.Rounded.Download,
+                    label = "下载",
+                    selected = current == AppDestination.DOWNLOADS,
+                    badgeCount = activeDownloadCount,
+                    onClick = { onSelect(AppDestination.DOWNLOADS) },
+                    modifier = Modifier.weight(1f)
+                )
+                NavTabItem(
+                    icon = Icons.Rounded.VideoLibrary,
+                    label = "视频库",
+                    selected = current == AppDestination.LIBRARY,
+                    badgeCount = 0,
+                    onClick = { onSelect(AppDestination.LIBRARY) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
     }
 }
@@ -541,27 +656,70 @@ private fun NavTabItem(
     icon: ImageVector,
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    badgeCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val color = if (selected) ObsidianColors.Cyan else ObsidianColors.TextMuted
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = Modifier
-            .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 6.dp)
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) ObsidianColors.Cyan else ObsidianColors.TextSecondary,
+        animationSpec = tween(200),
+        label = "navContent"
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (selected) 1.10f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = 520f
+        ),
+        label = "navIconPop"
+    )
+    val pillShape = RoundedCornerShape(16.dp)
+
+    Row(
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(pillShape)
+            .tactileClickable(pressedScale = 0.94f, haptic = true, onClick = onClick)
+            .padding(horizontal = 8.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
-            tint = color,
-            modifier = Modifier.size(19.dp)
+            tint = contentColor,
+            modifier = Modifier
+                .size(18.dp)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                }
         )
         Text(
             text = label,
-            color = color,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold
+            color = contentColor,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.padding(start = 6.dp)
         )
+        if (badgeCount > 0) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .padding(start = 5.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ObsidianColors.Cyan.copy(alpha = 0.22f))
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+            ) {
+                ObsidianStatusDot(color = ObsidianColors.Cyan, pulsing = true, size = 5.dp)
+                AnimatedCounterText(
+                    count = badgeCount,
+                    style = ObsidianType.TelemetrySmall,
+                    color = ObsidianColors.Cyan,
+                    fontSize = 10.sp
+                )
+            }
+        }
     }
 }

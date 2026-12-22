@@ -15,8 +15,8 @@ val hasReleaseSigning =
         releaseKeyAlias != null &&
         releaseKeyPassword != null
 
-val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.4.0"
-val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 8
+val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.5.0"
+val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 9
 
 android {
     namespace = "com.nodownload.app"
@@ -78,6 +78,12 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
+
     packaging {
         jniLibs {
             // Compress GeckoView native .so libraries inside the APK (cuts APK size by >60%)
@@ -123,7 +129,11 @@ dependencies {
     implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.biometric:biometric:1.1.0")
 
-    // Unit Tests
+    // Unit Tests & Compose UI Tests
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

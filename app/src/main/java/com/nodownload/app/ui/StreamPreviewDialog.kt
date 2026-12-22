@@ -1,13 +1,13 @@
 package com.nodownload.app.ui
 
 import androidx.annotation.OptIn
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
@@ -34,7 +35,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -71,7 +71,16 @@ import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.m3u8.Variant
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaType
+import com.nodownload.app.ui.components.AnimatedMorphIcon
+import com.nodownload.app.ui.components.ObsidianBadge
+import com.nodownload.app.ui.components.ObsidianCard
+import com.nodownload.app.ui.components.ObsidianIconButton
+import com.nodownload.app.ui.components.ObsidianPrimaryButton
+import com.nodownload.app.ui.components.ObsidianSecondaryButton
+import com.nodownload.app.ui.components.ObsidianSlider
+import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
+import com.nodownload.app.ui.theme.ObsidianType
 import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 
@@ -128,7 +137,6 @@ data class StreamPreviewRequest(
 ) {
     val streamUrl: String
         get() = when {
-            // For Master Playlists with separated audio tracks, stream the master URL so ExoPlayer plays audio+video
             variant != null && variant.hasSeparateAudio -> media.url
             variant != null -> variant.url
             else -> media.url
@@ -173,7 +181,6 @@ fun StreamPreviewDialog(
 
         val mediaItemBuilder = MediaItem.Builder().setUri(request.streamUrl)
         if (media.type == MediaType.M3U8) {
-            // Force HLS extractor even for extensionless obfuscated playlist URLs
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
 
@@ -243,308 +250,332 @@ fun StreamPreviewDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = ObsidianColors.SheetSurface,
-            border = BorderStroke(1.dp, ObsidianColors.BorderBright),
-            shadowElevation = 24.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = media.displayTitle,
-                            color = ObsidianColors.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            InfoBadge("在线试播", ObsidianColors.Cyan)
-                            InfoBadge(
-                                text = if (media.type == MediaType.M3U8) "M3U8" else "MP4",
-                                color = if (media.type == MediaType.M3U8) ObsidianColors.Cyan else ObsidianColors.Emerald
-                            )
-                            request.qualityBadge?.let { InfoBadge(it, ObsidianColors.Emerald) }
-                            if (media.isLiveStream) InfoBadge("直播流", ObsidianColors.Amber)
+        @Suppress("OPT_IN_USAGE")
+        StreamPreviewCardChrome(
+            request = request,
+            isPlaying = isPlaying,
+            isBuffering = isBuffering,
+            isMuted = isMuted,
+            currentPosMs = if (isScrubbing) scrubPosMs else currentPosMs,
+            durationMs = durationMs,
+            errorMessage = errorMessage,
+            onToggleMute = {
+                isMuted = !isMuted
+                player.volume = if (isMuted) 0f else 1f
+            },
+            onScrub = {
+                isScrubbing = true
+                scrubPosMs = it
+            },
+            onScrubFinished = {
+                player.seekTo(scrubPosMs)
+                currentPosMs = scrubPosMs
+                isScrubbing = false
+            },
+            onTogglePlayPause = {
+                if (player.isPlaying) player.pause() else player.play()
+            },
+            onSeekDelta = { deltaMs ->
+                val maxPos = if (durationMs > 0L) durationMs else player.currentPosition + 10_000L
+                val target = (player.currentPosition + deltaMs).coerceIn(0L, maxPos)
+                player.seekTo(target)
+                currentPosMs = target
+            },
+            onConfirmDownload = {
+                onConfirmDownload()
+                onDismiss()
+            },
+            onDismiss = onDismiss,
+            playerViewport = {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            this.player = player
+                            useController = false
+                            keepScreenOn = true
                         }
-                    }
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭预览",
-                            tint = ObsidianColors.TextSecondary,
-                            modifier = Modifier.size(19.dp)
+                    },
+                    update = { view ->
+                        view.keepScreenOn = isPlaying
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        )
+    }
+}
+
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun StreamPreviewCardChrome(
+    request: StreamPreviewRequest,
+    isPlaying: Boolean,
+    isBuffering: Boolean,
+    isMuted: Boolean,
+    currentPosMs: Long,
+    durationMs: Long,
+    errorMessage: String?,
+    onToggleMute: () -> Unit,
+    onScrub: (Long) -> Unit,
+    onScrubFinished: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onSeekDelta: (Long) -> Unit,
+    onConfirmDownload: () -> Unit,
+    onDismiss: () -> Unit,
+    playerViewport: @Composable () -> Unit
+) {
+    val media = request.media
+    ObsidianCard(
+        shape = RoundedCornerShape(24.dp),
+        containerColor = ObsidianColors.SheetSurface,
+        accentBorder = if (request.isPrivateDownload) ObsidianColors.Amber else ObsidianColors.Cyan,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Header (subdued inline metadata instead of toggle-like chips)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = media.displayTitle,
+                        color = ObsidianColors.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val metaSummary = buildList {
+                        add("在线试播")
+                        add(if (media.type == MediaType.M3U8) "M3U8" else "MP4")
+                        request.qualityBadge?.let { add(it) }
+                    }.joinToString(" · ")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = metaSummary,
+                            style = ObsidianType.TelemetrySmall,
+                            color = ObsidianColors.TextSecondary,
+                            fontSize = 11.5.sp
                         )
+                        if (media.isLiveStream) {
+                            ObsidianBadge("直播流", ObsidianColors.Amber)
+                        }
                     }
                 }
+                Spacer(Modifier.width(8.dp))
+                ObsidianIconButton(
+                    icon = Icons.Rounded.Close,
+                    contentDescription = "关闭预览",
+                    size = 34.dp,
+                    iconSize = 17.dp,
+                    tint = ObsidianColors.TextSecondary,
+                    onClick = onDismiss
+                )
+            }
 
-                // 16:9 Live Preview Viewport
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.Black)
-                        .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(16.dp))
-                ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                this.player = player
-                                useController = false
-                                keepScreenOn = true
-                            }
-                        },
-                        update = { view ->
-                            view.keepScreenOn = isPlaying
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+            // 16:9 Live Preview Viewport
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black)
+                    .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(16.dp))
+            ) {
+                playerViewport()
 
-                    if (isBuffering && errorMessage == null) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.35f))
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    color = ObsidianColors.Cyan,
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                                Text(
-                                    text = "正在加载预览流…",
-                                    color = ObsidianColors.TextSecondary,
-                                    fontSize = 11.sp
-                                )
-                            }
-                        }
-                    }
-
-                    errorMessage?.let { err ->
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.84f))
-                                .padding(16.dp)
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = ObsidianColors.Amber,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                                Text(
-                                    text = err,
-                                    color = ObsidianColors.TextPrimary,
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp
-                                )
-                            }
-                        }
-                    }
-
-                    // Mute toggle overlay at top-right of video
+                if (isBuffering && errorMessage == null) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.55f))
-                            .border(1.dp, ObsidianColors.BorderBright, CircleShape)
-                            .clickable {
-                                isMuted = !isMuted
-                                player.volume = if (isMuted) 0f else 1f
-                            }
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.42f))
                     ) {
-                        Icon(
-                            imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                            contentDescription = if (isMuted) "取消静音" else "静音",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = ObsidianColors.Cyan,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text(
+                                text = "正在加载预览流…",
+                                color = ObsidianColors.TextSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
                     }
                 }
 
-                // Transport & Seekbar
-                if (errorMessage == null) {
-                    val displayedPos = if (isScrubbing) scrubPosMs else currentPosMs
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (!media.isLiveStream && durationMs > 0L) {
-                            Slider(
-                                value = displayedPos.toFloat().coerceIn(0f, durationMs.toFloat()),
-                                onValueChange = {
-                                    isScrubbing = true
-                                    scrubPosMs = it.toLong()
-                                },
-                                onValueChangeFinished = {
-                                    player.seekTo(scrubPosMs)
-                                    currentPosMs = scrubPosMs
-                                    isScrubbing = false
-                                },
-                                valueRange = 0f..durationMs.toFloat(),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = ObsidianColors.Cyan,
-                                    activeTrackColor = ObsidianColors.Cyan,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.16f)
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(26.dp)
+                errorMessage?.let { err ->
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.86f))
+                            .padding(16.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = ObsidianColors.Amber,
+                                modifier = Modifier.size(28.dp)
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(Formatters.formatDurationSeconds(displayedPos / 1000L), color = ObsidianColors.TextSecondary, fontSize = 11.sp)
-                                Text(Formatters.formatDurationSeconds(durationMs / 1000L), color = ObsidianColors.TextMuted, fontSize = 11.sp)
-                            }
-                        } else if (media.isLiveStream) {
                             Text(
-                                text = "正在预览实时直播流（拖动进度不可用）",
-                                color = ObsidianColors.Amber,
+                                text = err,
+                                color = ObsidianColors.TextPrimary,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp
+                            )
+                        }
+                    }
+                }
+
+                // Mute toggle overlay at top-right
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.58f))
+                        .border(1.dp, ObsidianColors.BorderBright, CircleShape)
+                        .tactileClickable(pressedScale = 0.90f, onClick = onToggleMute)
+                ) {
+                    AnimatedMorphIcon(
+                        icon = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = if (isMuted) "取消静音" else "静音",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            // Transport & Seekbar
+            if (errorMessage == null) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (!media.isLiveStream && durationMs > 0L) {
+                        ObsidianSlider(
+                            value = currentPosMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                            onValueChange = { onScrub(it.toLong()) },
+                            onValueChangeFinished = onScrubFinished,
+                            valueRange = 0f..durationMs.toFloat(),
+                            accent = ObsidianColors.Cyan,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = Formatters.formatDurationSeconds(currentPosMs / 1000L),
+                                style = ObsidianType.TelemetrySmall,
+                                color = ObsidianColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = Formatters.formatDurationSeconds(durationMs / 1000L),
+                                style = ObsidianType.TelemetrySmall,
+                                color = ObsidianColors.TextSecondary,
                                 fontSize = 11.sp
                             )
                         }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(
-                                onClick = {
-                                    val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
-                                    player.seekTo(target)
-                                    currentPosMs = target
-                                },
-                                enabled = !media.isLiveStream
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Replay10,
-                                    contentDescription = "快退 10 秒",
-                                    tint = if (media.isLiveStream) ObsidianColors.TextMuted else ObsidianColors.TextPrimary
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(ObsidianColors.Cyan.copy(alpha = 0.2f))
-                                    .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.55f), CircleShape)
-                                    .clickable {
-                                        if (player.isPlaying) player.pause() else player.play()
-                                    }
-                            ) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (isPlaying) "暂停" else "播放",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            IconButton(
-                                onClick = {
-                                    val maxPos = if (durationMs > 0L) durationMs else player.currentPosition + 10_000L
-                                    val target = (player.currentPosition + 10_000L).coerceAtMost(maxPos)
-                                    player.seekTo(target)
-                                    currentPosMs = target
-                                },
-                                enabled = !media.isLiveStream
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Forward10,
-                                    contentDescription = "快进 10 秒",
-                                    tint = if (media.isLiveStream) ObsidianColors.TextMuted else ObsidianColors.TextPrimary
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Bottom Action Buttons
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(ObsidianColors.InteractiveSurface)
-                            .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(13.dp))
-                            .clickable(onClick = onDismiss)
-                            .padding(vertical = 11.dp)
-                    ) {
+                    } else if (media.isLiveStream) {
                         Text(
-                            text = "返回列表",
-                            color = ObsidianColors.TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            text = "正在预览实时直播流（拖动进度不可用）",
+                            color = ObsidianColors.Amber,
+                            fontSize = 11.sp
                         )
                     }
 
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
-                        modifier = Modifier
-                            .weight(1.4f)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(
-                                if (request.isPrivateDownload) ObsidianColors.AmberGradient
-                                else ObsidianColors.PrimaryGradient
-                            )
-                            .clickable {
-                                onConfirmDownload()
-                                onDismiss()
-                            }
-                            .padding(vertical = 11.dp)
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Download,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (request.isPrivateDownload) "确认私密下载" else "确认下载此视频",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(ObsidianColors.InteractiveSurface)
+                                .border(1.dp, ObsidianColors.BorderHairline, CircleShape)
+                                .tactileClickable(enabled = !media.isLiveStream, pressedScale = 0.90f) {
+                                    onSeekDelta(-10_000L)
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Replay10,
+                                contentDescription = "快退 10 秒",
+                                tint = if (media.isLiveStream) ObsidianColors.TextMuted else ObsidianColors.TextPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(18.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(ObsidianColors.Cyan.copy(alpha = 0.18f))
+                                .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.55f), CircleShape)
+                                .tactileClickable(pressedScale = 0.90f, onClick = onTogglePlayPause)
+                        ) {
+                            AnimatedMorphIcon(
+                                icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (isPlaying) "暂停" else "播放",
+                                tint = Color.White,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(18.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(ObsidianColors.InteractiveSurface)
+                                .border(1.dp, ObsidianColors.BorderHairline, CircleShape)
+                                .tactileClickable(enabled = !media.isLiveStream, pressedScale = 0.90f) {
+                                    onSeekDelta(10_000L)
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Forward10,
+                                contentDescription = "快进 10 秒",
+                                tint = if (media.isLiveStream) ObsidianColors.TextMuted else ObsidianColors.TextPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
+
+            // Full-width Primary CTA (top-right × handles dismissal cleanly without duplicate button)
+            ObsidianPrimaryButton(
+                text = if (request.isPrivateDownload) "确认私密下载" else "确认下载此视频",
+                icon = if (request.isPrivateDownload) Icons.Rounded.Lock else Icons.Rounded.Download,
+                brush = if (request.isPrivateDownload) ObsidianColors.AmberGradient else ObsidianColors.PrimaryGradient,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onConfirmDownload
+            )
         }
     }
 }

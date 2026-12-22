@@ -1,22 +1,18 @@
 package com.nodownload.app.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -27,13 +23,17 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,7 +45,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodownload.app.browser.BrowserTabInfo
+import com.nodownload.app.ui.components.ObsidianBadge
+import com.nodownload.app.ui.components.ObsidianCard
+import com.nodownload.app.ui.components.ObsidianConfirmDialog
+import com.nodownload.app.ui.components.ObsidianDragHandle
+import com.nodownload.app.ui.components.ObsidianPrimaryButton
+import com.nodownload.app.ui.components.ObsidianSheetHeader
+import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
+import com.nodownload.app.ui.theme.ObsidianType
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,148 +68,155 @@ fun TabSwitcherSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ObsidianColors.SheetSurface,
         shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 12.dp, bottom = 6.dp)
-                    .width(40.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.White.copy(alpha = 0.22f))
-            )
-        }
+        dragHandle = { ObsidianDragHandle() }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "标签页预览",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = ObsidianColors.TextPrimary
-                    )
-                    Text(
-                        text = "已打开 ${tabs.size} 个标签页 · 点击切换，各标签嗅探记录独立保留",
-                        fontSize = 11.sp,
-                        color = ObsidianColors.TextSecondary
-                    )
-                }
+        TabSwitcherSheetContent(
+            tabs = tabs,
+            tabSniffedCounts = tabSniffedCounts,
+            onSelectTab = onSelectTab,
+            onCloseTab = onCloseTab,
+            onNewTab = onNewTab,
+            onNewPrivateTab = onNewPrivateTab,
+            onCloseAll = onCloseAll,
+            onDismiss = onDismiss
+        )
+    }
+}
 
+@Composable
+internal fun TabSwitcherSheetContent(
+    tabs: List<BrowserTabInfo>,
+    tabSniffedCounts: Map<String, Int>,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onNewTab: () -> Unit,
+    onNewPrivateTab: () -> Unit,
+    onCloseAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var confirmCloseAll by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        ObsidianSheetHeader(
+            title = "标签页管理 (${tabs.size})",
+            subtitle = "各标签页独立保活并保留嗅探记录",
+            onClose = onDismiss,
+            trailing = {
                 if (tabs.size > 1) {
-                    Text(
-                        text = "全部关闭",
-                        color = ObsidianColors.Danger,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                onCloseAll()
-                                onDismiss()
-                            }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            // 2-Column Tab Preview Card Grid
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 4.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 160.dp, max = 420.dp)
-                    .nestedScroll(ConsumeVerticalSheetDragConnection)
-            ) {
-                items(tabs, key = { it.id }) { tab ->
-                    TabPreviewCard(
-                        tab = tab,
-                        sniffedCount = tabSniffedCounts[tab.id] ?: 0,
-                        onSelect = {
-                            onSelectTab(tab.id)
-                            onDismiss()
-                        },
-                        onClose = { onCloseTab(tab.id) }
-                    )
-                }
-            }
-
-            // Bottom Action Bar: + New Tab & + Private Tab
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF7C3AED).copy(alpha = 0.22f))
-                        .border(1.dp, Color(0xFFC084FC).copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                        .clickable {
-                            onNewPrivateTab()
-                            onDismiss()
-                        }
-                        .padding(vertical = 12.dp)
-                ) {
-                    Text(
-                        text = "+ 无痕标签",
-                        color = Color(0xFFD8B4FE),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(ObsidianColors.PrimaryGradient)
-                        .clickable {
-                            onNewTab()
-                            onDismiss()
-                        }
-                        .padding(vertical = 12.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ObsidianColors.Danger.copy(alpha = 0.12f))
+                            .border(1.dp, ObsidianColors.Danger.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
+                            .tactileClickable(pressedScale = 0.94f) { confirmCloseAll = true }
+                            .padding(horizontal = 10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "新建标签页",
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
                         Text(
-                            text = "新建标签页",
-                            color = Color.White,
-                            fontSize = 13.5.sp,
+                            text = "全部关闭",
+                            color = ObsidianColors.Danger,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
             }
+        )
+
+        // 2-Column Tab Preview Card Grid
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(bottom = 4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 160.dp, max = 420.dp)
+                .nestedScroll(ConsumeVerticalSheetDragConnection)
+        ) {
+            items(tabs, key = { it.id }) { tab ->
+                TabPreviewCard(
+                    tab = tab,
+                    sniffedCount = tabSniffedCounts[tab.id] ?: 0,
+                    onSelect = {
+                        onSelectTab(tab.id)
+                        onDismiss()
+                    },
+                    onClose = { onCloseTab(tab.id) },
+                    modifier = Modifier.animateItem()
+                )
+            }
         }
+
+        // Bottom Action Bar: + Private Tab & + New Tab
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ObsidianColors.VioletDark.copy(alpha = 0.22f))
+                    .border(1.dp, ObsidianColors.VioletSoft.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .tactileClickable(pressedScale = 0.97f) {
+                        onNewPrivateTab()
+                        onDismiss()
+                    }
+                    .padding(horizontal = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.VisibilityOff,
+                    contentDescription = null,
+                    tint = ObsidianColors.VioletSoft,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = " 无痕标签",
+                    color = ObsidianColors.VioletSoft,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            ObsidianPrimaryButton(
+                text = "新建标签页",
+                icon = Icons.Rounded.Add,
+                modifier = Modifier.weight(1.3f),
+                onClick = {
+                    onNewTab()
+                    onDismiss()
+                }
+            )
+        }
+    }
+
+    if (confirmCloseAll) {
+        ObsidianConfirmDialog(
+            title = "关闭全部 ${tabs.size} 个标签页？",
+            message = "将关闭所有打开的网页并清空其临时嗅探队列，返回全新起始页。",
+            confirmText = "全部关闭",
+            onConfirm = {
+                onCloseAll()
+                onDismiss()
+            },
+            onDismiss = { confirmCloseAll = false }
+        )
     }
 }
 
@@ -210,138 +225,126 @@ private fun TabPreviewCard(
     tab: BrowserTabInfo,
     sniffedCount: Int,
     onSelect: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val accent = siteAccentColor(tab.hostName)
-    val borderColor = if (tab.isActive) ObsidianColors.Cyan else ObsidianColors.BorderHairline
-    val borderWidth = if (tab.isActive) 1.5.dp else 1.dp
+    val cleanHost = extractHost(tab.url).ifBlank { tab.hostName }
+    val accent = if (tab.isPrivate) ObsidianColors.VioletSoft else siteMonogramAccent(cleanHost)
+    val activeAccent = if (tab.isPrivate) ObsidianColors.Violet else ObsidianColors.Cyan
 
-    Surface(
+    ObsidianCard(
         shape = RoundedCornerShape(18.dp),
-        color = ObsidianColors.ElevatedCard,
-        border = BorderStroke(borderWidth, borderColor),
-        modifier = Modifier
+        containerColor = if (tab.isPrivate) ObsidianColors.PrivateDock else ObsidianColors.ElevatedCard,
+        accentBorder = if (tab.isActive) activeAccent else if (tab.isPrivate) ObsidianColors.Violet.copy(alpha = 0.5f) else null,
+        borderWidth = if (tab.isActive) 1.5.dp else 1.dp,
+        modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onSelect)
+            .tactileClickable(pressedScale = 0.965f, onClick = onSelect)
     ) {
-        Column {
-            // Card Top Bar: Site Badge + Title + Close Button
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        // Card Top Bar: Site Badge + Domain/Source + Accessible Close Button
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.White.copy(alpha = 0.035f))
+                .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color.White.copy(alpha = 0.04f))
-                    .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.18f))
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .background(accent.copy(alpha = 0.22f))
-                ) {
-                    if (!tab.hasLoadedPage) {
-                        Icon(
-                            imageVector = Icons.Rounded.Home,
-                            contentDescription = null,
-                            tint = ObsidianColors.Cyan,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    } else {
-                        Text(
-                            text = tab.hostName.firstOrNull()?.uppercase() ?: "W",
-                            color = accent,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
-
-                Text(
-                    text = tab.displayTitle,
-                    color = ObsidianColors.TextPrimary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.06f))
-                        .clickable(onClick = onClose)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭标签",
-                        tint = ObsidianColors.TextSecondary,
-                        modifier = Modifier.size(13.dp)
+                when {
+                    tab.isPrivate -> Icon(
+                        imageVector = Icons.Rounded.VisibilityOff,
+                        contentDescription = null,
+                        tint = ObsidianColors.VioletSoft,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    !tab.hasLoadedPage -> Icon(
+                        imageVector = Icons.Rounded.Home,
+                        contentDescription = null,
+                        tint = ObsidianColors.Cyan,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    else -> Text(
+                        text = cleanHost.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "W",
+                        color = accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold
                     )
                 }
             }
 
-            // Visual Mini Preview Body
-            Column(
-                verticalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(124.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                accent.copy(alpha = 0.14f),
-                                ObsidianColors.Canvas.copy(alpha = 0.92f)
-                            )
-                        )
-                    )
-                    .padding(10.dp)
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (tab.isActive) {
-                            InfoBadge("当前标签", ObsidianColors.Cyan)
-                        }
-                        if (tab.isPrivate) {
-                            InfoBadge("无痕", Color(0xFFC084FC))
-                        }
-                    }
-                    Text(
-                        text = if (tab.hasLoadedPage) tab.displayTitle else "noDownload 起始页",
-                        color = ObsidianColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        lineHeight = 16.sp
-                    )
-                    if (tab.hostName.isNotBlank()) {
-                        Text(
-                            text = tab.hostName,
-                            color = ObsidianColors.TextMuted,
-                            fontSize = 10.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+            Text(
+                text = if (tab.hasLoadedPage) cleanHost.ifBlank { tab.displayTitle } else "起始页",
+                color = ObsidianColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
 
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .tactileClickable(pressedScale = 0.86f, onClick = onClose)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "关闭标签",
+                    tint = ObsidianColors.TextMuted,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+
+        // Visual Mini Preview Body (consistent title vertical baseline across all cards)
+        Column(
+            verticalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(102.dp)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            accent.copy(alpha = 0.12f),
+                            if (tab.isPrivate) ObsidianColors.PrivateCanvas else ObsidianColors.Canvas.copy(alpha = 0.94f)
+                        )
+                    )
+                )
+                .padding(10.dp)
+        ) {
+            Text(
+                text = if (tab.hasLoadedPage) tab.displayTitle else "noDownload 起始页",
+                color = ObsidianColors.TextPrimary,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                lineHeight = 17.sp
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 if (sniffedCount > 0) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(ObsidianColors.Emerald.copy(alpha = 0.18f))
+                            .background(ObsidianColors.Emerald.copy(alpha = 0.16f))
                             .border(1.dp, ObsidianColors.Emerald.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                            .padding(horizontal = 7.dp, vertical = 2.5.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.VideoFile,
@@ -350,24 +353,30 @@ private fun TabPreviewCard(
                             modifier = Modifier.size(11.dp)
                         )
                         Text(
-                            text = "已嗅探 $sniffedCount 个视频",
+                            text = "已嗅探 $sniffedCount",
+                            style = ObsidianType.TelemetrySmall,
                             color = ObsidianColors.Emerald,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 9.5.sp
                         )
+                    }
+                } else {
+                    Text(
+                        text = if (tab.hasLoadedPage) "等待嗅探视频" else "新建会话",
+                        color = ObsidianColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (tab.isPrivate) {
+                        ObsidianBadge("无痕", ObsidianColors.VioletSoft)
+                    }
+                    if (tab.isActive) {
+                        ObsidianBadge("当前", activeAccent, filled = true)
                     }
                 }
             }
         }
     }
-}
-
-private fun siteAccentColor(host: String): Color = when {
-    host.contains("bilibili", true) -> Color(0xFFFB7299)
-    host.contains("ted.com", true) -> Color(0xFFE62B1E)
-    host.contains("hlsjs", true) || host.contains("mux", true) -> ObsidianColors.Cyan
-    host.contains("vimeo", true) -> Color(0xFF1AB7EA)
-    host.contains("dailymotion", true) -> Color(0xFF60A5FA)
-    host.isBlank() -> ObsidianColors.Cyan
-    else -> ObsidianColors.Emerald
 }

@@ -73,13 +73,13 @@ data class LibraryVideo(
 object Formatters {
     fun formatBytes(bytes: Long): String {
         if (bytes < 0L) return "未知大小"
-        if (bytes < 1024L) return "$bytes B"
+        if (bytes < 1024L) return "$bytes\u00A0B"
         val kb = bytes / 1024.0
-        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f\u00A0KB", kb)
         val mb = kb / 1024.0
-        if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+        if (mb < 1024.0) return String.format(Locale.US, "%.1f\u00A0MB", mb)
         val gb = mb / 1024.0
-        return String.format(Locale.US, "%.2f GB", gb)
+        return String.format(Locale.US, "%.2f\u00A0GB", gb)
     }
 
     fun formatSpeed(bytesPerSec: Long): String {
