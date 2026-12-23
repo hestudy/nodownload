@@ -15,8 +15,8 @@ val hasReleaseSigning =
         releaseKeyAlias != null &&
         releaseKeyPassword != null
 
-val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.7.4"
-val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 15
+val ciVersionName: String = System.getenv("RELEASE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.7.5"
+val ciVersionCode: Int = System.getenv("RELEASE_VERSION_CODE")?.toIntOrNull() ?: 16
 
 android {
     namespace = "com.nodownload.app"

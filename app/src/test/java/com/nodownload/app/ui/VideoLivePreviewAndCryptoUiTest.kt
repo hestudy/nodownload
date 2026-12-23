@@ -27,6 +27,8 @@ import com.nodownload.app.vault.VaultCryptoTaskProgress
 import com.nodownload.app.vault.VaultRepository
 import com.nodownload.app.vault.VaultVideo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -208,5 +210,90 @@ class VideoLivePreviewAndCryptoUiTest {
         composeRule.onNodeWithContentDescription("更多操作").performClick()
         composeRule.onNodeWithText("正在解密还原 (60%)…").assertIsDisplayed().assertIsNotEnabled().performClick()
         assertEquals("Disabled menu item must not trigger duplicate unhide", 0, unhideClicks)
+    }
+
+    @Test
+    fun remoteExtractorAutoWarmUpRequiresCachedPrefixAndHealthyBuffer() {
+        assertFalse(shouldAutoWarmUpRemoteExtractor(hasCachedPrefix = false, bufferedAheadMs = 30_000L))
+        assertFalse(shouldAutoWarmUpRemoteExtractor(hasCachedPrefix = true, bufferedAheadMs = 0L))
+        assertFalse(shouldAutoWarmUpRemoteExtractor(hasCachedPrefix = true, bufferedAheadMs = 9_999L))
+        assertTrue(shouldAutoWarmUpRemoteExtractor(hasCachedPrefix = true, bufferedAheadMs = 10_000L))
+        assertTrue(shouldAutoWarmUpRemoteExtractor(hasCachedPrefix = true, bufferedAheadMs = 25_000L))
+    }
+
+    @Test
+    fun downloadsScreenPausesRemoteTaskPollingWhileVideoIsPlaying() {
+        var refreshCalls = 0
+        composeRule.setContent {
+            NoDownloadTheme {
+                Box(modifier = Modifier.fillMaxSize().background(ObsidianColors.Canvas)) {
+                    DownloadsScreen(
+                        tasks = emptyList(),
+                        concurrencyLabel = "智能推荐",
+                        onOpenConcurrencySettings = {},
+                        onPause = {},
+                        onResume = {},
+                        onDelete = {},
+                        onPlayCompleted = {},
+                        remoteConfigured = true,
+                        remoteTasks = emptyList(),
+                        onRefreshRemoteTasks = { refreshCalls++ },
+                        isVideoPlaying = true
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("软路由 (0)").performClick()
+        composeRule.waitForIdle()
+        assertEquals("Remote task polling must stay paused during video playback", 0, refreshCalls)
+    }
+
+    @Test
+    fun gestureSeekMathScalesAcrossShortAndLongVideosAndClampsBounds() {
+        // Short clip (30s): full-width swipe covers full 30s
+        assertEquals(
+            15_000L,
+            computeGestureSeekTargetMs(startPosMs = 0L, deltaPx = 500f, viewportWidthPx = 1000f, durationMs = 30_000L)
+        )
+        // Normal video (10m = 600s): 28% = 168s full-width span -> half-width right = +84s
+        assertEquals(
+            144_000L,
+            computeGestureSeekTargetMs(startPosMs = 60_000L, deltaPx = 500f, viewportWidthPx = 1000f, durationMs = 600_000L)
+        )
+        // Long movie (2h = 7200s): capped at 180s full-width span -> half-width left = -90s
+        assertEquals(
+            210_000L,
+            computeGestureSeekTargetMs(startPosMs = 300_000L, deltaPx = -500f, viewportWidthPx = 1000f, durationMs = 7_200_000L)
+        )
+        // Clamps cleanly at 0 and durationMs
+        assertEquals(
+            0L,
+            computeGestureSeekTargetMs(startPosMs = 10_000L, deltaPx = -800f, viewportWidthPx = 1000f, durationMs = 600_000L)
+        )
+        assertEquals(
+            600_000L,
+            computeGestureSeekTargetMs(startPosMs = 590_000L, deltaPx = 800f, viewportWidthPx = 1000f, durationMs = 600_000L)
+        )
+    }
+
+    @Test
+    fun longPressBoostSpeedAndFormattingWorkAsExpected() {
+        assertEquals(2.0f, resolveLongPressBoostSpeed(0.75f), 0.001f)
+        assertEquals(2.0f, resolveLongPressBoostSpeed(1.0f), 0.001f)
+        assertEquals(2.0f, resolveLongPressBoostSpeed(1.5f), 0.001f)
+        assertEquals(3.0f, resolveLongPressBoostSpeed(2.0f), 0.001f)
+        assertEquals(3.0f, resolveLongPressBoostSpeed(3.0f), 0.001f)
+
+        assertEquals("+15s", formatSignedSeekDelta(15_000L))
+        assertEquals("-8s", formatSignedSeekDelta(-8_000L))
+        assertEquals("+01:24", formatSignedSeekDelta(84_000L))
+        assertEquals("-02:05", formatSignedSeekDelta(-125_000L))
+
+        assertEquals("0.5x", formatSpeedLabel(0.5f))
+        assertEquals("0.75x", formatSpeedLabel(0.75f))
+        assertEquals("1.0x", formatSpeedLabel(1.0f))
+        assertEquals("1.25x", formatSpeedLabel(1.25f))
+        assertEquals("2.0x", formatSpeedLabel(2.0f))
+        assertEquals("3.0x", formatSpeedLabel(3.0f))
     }
 }

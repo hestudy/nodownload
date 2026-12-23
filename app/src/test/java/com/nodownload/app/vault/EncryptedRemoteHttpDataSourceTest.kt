@@ -65,6 +65,7 @@ class EncryptedRemoteHttpDataSourceTest {
                 httpRequestCount.incrementAndGet()
                 val req = chain.request()
                 assertEquals(expectedAuth, req.header("Authorization"))
+                assertEquals("identity", req.header("Accept-Encoding"))
                 val range = req.header("Range").orEmpty()
                 val match = Regex("""bytes=(\d+)-(\d*)""").matchEntire(range)
                 val start = match?.groupValues?.get(1)?.toInt() ?: 0

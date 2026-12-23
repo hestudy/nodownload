@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ import (
 )
 
 const (
-	Version              = "1.7.3"
+	Version              = "1.7.5"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -598,7 +599,9 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 		})
 		// Ensure moov box precedes mdat so remote HTTP Range playback starts and seeks cleanly
 		if finalErr == nil {
-			_ = remux.MakeFaststart(outputPath, outputPath)
+			if fsErr := remux.MakeFaststart(outputPath, outputPath); fsErr != nil {
+				log.Printf("WARN task %s: faststart moov relocation skipped (%v); remote playback may seek slower", task.ID, fsErr)
+			}
 		}
 	} else {
 		finalSize, finalErr = m.runM3u8Task(ctx, task, rawM3u8, taskWorkDir, outputPath)

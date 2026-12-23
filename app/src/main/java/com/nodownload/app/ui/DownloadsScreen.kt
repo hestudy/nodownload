@@ -113,7 +113,8 @@ fun DownloadsScreen(
     onResumeRemote: ((String) -> Unit)? = null,
     onDeleteRemote: ((String) -> Unit)? = null,
     onPlayRemoteFile: ((fileId: String, title: String) -> Unit)? = null,
-    onFallbackRemoteToLocal: ((RemoteTask) -> Unit)? = null
+    onFallbackRemoteToLocal: ((RemoteTask) -> Unit)? = null,
+    isVideoPlaying: Boolean = false
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -132,8 +133,8 @@ fun DownloadsScreen(
         }
     }
 
-    LaunchedEffect(tabIndex, remoteConfigured) {
-        if (remoteConfigured && tabIndex == 2 && onRefreshRemoteTasks != null) {
+    LaunchedEffect(tabIndex, remoteConfigured, isVideoPlaying) {
+        if (remoteConfigured && tabIndex == 2 && !isVideoPlaying && onRefreshRemoteTasks != null) {
             while (true) {
                 onRefreshRemoteTasks()
                 delay(2000L)

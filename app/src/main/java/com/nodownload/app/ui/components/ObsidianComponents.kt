@@ -712,6 +712,7 @@ fun ObsidianSlider(
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
     steps: Int = 0,
     recommendedFraction: Float? = null,
+    bufferedFraction: Float? = null,
     onValueChangeFinished: (() -> Unit)? = null,
     accent: Color = ObsidianColors.Cyan,
     modifier: Modifier = Modifier
@@ -761,6 +762,16 @@ fun ObsidianSlider(
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color.White.copy(alpha = 0.14f))
                 ) {
+                    val safeBuffered = bufferedFraction?.coerceIn(0f, 1f) ?: 0f
+                    if (safeBuffered > 0.003f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(safeBuffered)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White.copy(alpha = 0.28f))
+                        )
+                    }
                     if (fraction > 0.003f) {
                         Box(
                             modifier = Modifier

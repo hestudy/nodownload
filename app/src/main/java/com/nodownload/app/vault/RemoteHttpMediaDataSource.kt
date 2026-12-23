@@ -272,6 +272,7 @@ class RemoteHttpMediaDataSource(
 
         val reqBuilder = Request.Builder()
             .url(url)
+            .header("Accept-Encoding", "identity")
             .header("Range", "bytes=$start-$end")
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 

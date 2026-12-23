@@ -126,6 +126,7 @@ class EncryptedRemoteHttpDataSource(
 
         val reqBuilder = Request.Builder()
             .url(url)
+            .header("Accept-Encoding", "identity")
             .header("Range", rangeHeader)
         authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
@@ -250,6 +251,7 @@ class EncryptedRemoteHttpDataSource(
 
         val reqBuilder = Request.Builder()
             .url(url)
+            .header("Accept-Encoding", "identity")
             .header("Range", "bytes=$encStart-$encEnd")
         authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
@@ -426,6 +428,7 @@ class EncryptedRemoteHttpDataSource(
 
         val reqBuilder = Request.Builder()
             .url(url)
+            .header("Accept-Encoding", "identity")
             .header("Range", "bytes=0-${VaultCipher.HEADER_SIZE - 1}")
         authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 

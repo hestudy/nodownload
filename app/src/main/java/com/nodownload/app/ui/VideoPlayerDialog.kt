@@ -22,7 +22,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,8 +47,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
@@ -54,14 +61,13 @@ import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -99,9 +105,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import okhttp3.OkHttpClient
-import java.util.concurrent.atomic.AtomicLong
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.TileRect
@@ -109,16 +114,74 @@ import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.ui.components.AnimatedMorphIcon
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianSlider
+import com.nodownload.app.ui.components.ObsidianStatusDot
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
 import com.nodownload.app.vault.EncryptedFileDataSource
 import com.nodownload.app.vault.EncryptedRemoteHttpDataSource
+import com.nodownload.app.vault.RemotePrefixCache
 import kotlinx.coroutines.delay
+import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.hypot
 
-private val PLAYBACK_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+internal val PLAYBACK_SPEEDS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
+private const val DEFAULT_SPEED_INDEX = 2 // 1.0x
+private const val REMOTE_WARMUP_MIN_BUFFERED_MS = 10_000L
+
+internal fun shouldAutoWarmUpRemoteExtractor(
+    hasCachedPrefix: Boolean,
+    bufferedAheadMs: Long
+): Boolean = hasCachedPrefix && bufferedAheadMs >= REMOTE_WARMUP_MIN_BUFFERED_MS
+
+/**
+ * Resolves the temporary playback rate applied during press-and-hold speed boost.
+ * Standard boost is 2.0x; if the user is already watching at >= 2.0x, bumps to 3.0x.
+ */
+internal fun resolveLongPressBoostSpeed(currentSpeed: Float): Float =
+    if (currentSpeed < 2.0f) 2.0f else 3.0f
+
+/**
+ * Maps a horizontal drag delta across the player viewport into a target seek position.
+ * A full-width swipe spans 28% of the video duration clamped to [90s, 180s] (or the full
+ * video duration for clips shorter than 90s), keeping scrubbing accurate on both short and long videos.
+ */
+internal fun computeGestureSeekTargetMs(
+    startPosMs: Long,
+    deltaPx: Float,
+    viewportWidthPx: Float,
+    durationMs: Long
+): Long {
+    if (durationMs <= 0L || viewportWidthPx <= 0f) return startPosMs.coerceAtLeast(0L)
+    val fullSwipeSpanMs = minOf(
+        durationMs,
+        (durationMs * 0.28).toLong().coerceIn(90_000L, 180_000L)
+    )
+    val deltaMs = ((deltaPx / viewportWidthPx) * fullSwipeSpanMs).toLong()
+    return (startPosMs + deltaMs).coerceIn(0L, durationMs)
+}
+
+internal fun formatSignedSeekDelta(deltaMs: Long): String {
+    val sign = if (deltaMs >= 0L) "+" else "-"
+    val absSec = abs(deltaMs) / 1000L
+    return if (absSec < 60L) {
+        "${sign}${absSec}s"
+    } else {
+        "${sign}${Formatters.formatDurationSeconds(absSec)}"
+    }
+}
+
+internal fun formatSpeedLabel(speed: Float): String {
+    val rounded = (speed * 100f).toInt()
+    return when {
+        rounded % 100 == 0 -> "${rounded / 100}.0x"
+        rounded % 10 == 0 -> "${rounded / 100}.${(rounded % 100) / 10}x"
+        else -> "${speed}x"
+    }
+}
 
 @Composable
 internal fun SpriteTileCanvas(
@@ -167,7 +230,6 @@ fun VideoPlayerDialog(
     }
 
     val transferredBytesCounter = remember(filePath, isEncryptedVault, remoteStreamUrl) { AtomicLong(0L) }
-
     val vaultKeyHash = vaultKeyBytes?.contentHashCode() ?: 0
 
     val player = remember(filePath, isEncryptedVault, vaultKeyHash, remoteStreamUrl, remoteHeaders, okHttpClient) {
@@ -267,19 +329,24 @@ fun VideoPlayerDialog(
     var isBuffering by remember { mutableStateOf(isRemoteStream) }
     var isPlayerReady by remember { mutableStateOf(false) }
     var playbackError by remember { mutableStateOf<String?>(null) }
+    var bufferedPosMs by remember { mutableLongStateOf(0L) }
     var bufferedAheadMs by remember { mutableLongStateOf(0L) }
     var remoteSpeedBytesPerSec by remember { mutableLongStateOf(0L) }
     var currentPosMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(durationHintMs.coerceAtLeast(1L)) }
-    var speedIndex by remember { mutableIntStateOf(1) } // 1.0x
+    var speedIndex by remember { mutableIntStateOf(DEFAULT_SPEED_INDEX) }
     var showControls by remember { mutableStateOf(true) }
     var showStoryboard by remember { mutableStateOf(false) }
+    var showSpeedPicker by remember { mutableStateOf(false) }
+    var isFillScreen by remember { mutableStateOf(false) }
+    var isScreenLocked by remember { mutableStateOf(false) }
+    var showLockPrompt by remember { mutableStateOf(false) }
     var interactionTick by remember { mutableIntStateOf(0) }
 
-    // Double-tap seek feedback indicator (-10 or +10)
+    // Double-tap cumulative ±10s seek indicator
     var doubleTapSeekDelta by remember { mutableStateOf<Int?>(null) }
 
-    // Scrubbing state
+    // Slider scrubbing state
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPosMs by remember { mutableLongStateOf(0L) }
     var spriteSheet by remember { mutableStateOf<SpriteSheet?>(null) }
@@ -287,23 +354,53 @@ fun VideoPlayerDialog(
     var isLoadingRealtimeFrame by remember { mutableStateOf(false) }
     var realtimeFrameFailed by remember { mutableStateOf(false) }
 
-    // Long-press live frame playback state inside player
-    var isLongPressPreviewing by remember { mutableStateOf(false) }
-    var wasPlayingBeforeLongPress by remember { mutableStateOf(false) }
-    var longPressPreviewPosMs by remember { mutableLongStateOf(0L) }
-    var longPressFrame by remember { mutableStateOf<Bitmap?>(null) }
-    var isLoadingLongPressFrame by remember { mutableStateOf(false) }
-    var longPressFrameFailed by remember { mutableStateOf(false) }
+    // Horizontal gesture seek state
+    var isGestureSeeking by remember { mutableStateOf(false) }
+    var gestureSeekStartPosMs by remember { mutableLongStateOf(0L) }
+    var gestureSeekTargetPosMs by remember { mutableLongStateOf(0L) }
+
+    // Long-press temporary speed boost state
+    var isSpeedBoosting by remember { mutableStateOf(false) }
+    var activeBoostSpeed by remember { mutableFloatStateOf(2.0f) }
+
+    val activePreviewScrubbing = isScrubbing || isGestureSeeking
 
     // Auto-hide HUD after 3.5s while playing cleanly
-    LaunchedEffect(showControls, isPlaying, isScrubbing, showStoryboard, isLongPressPreviewing, interactionTick) {
-        if (showControls && isPlaying && !isScrubbing && !showStoryboard && !isLongPressPreviewing) {
+    LaunchedEffect(
+        showControls,
+        isPlaying,
+        isScrubbing,
+        isGestureSeeking,
+        showStoryboard,
+        showSpeedPicker,
+        isSpeedBoosting,
+        isScreenLocked,
+        interactionTick
+    ) {
+        if (
+            showControls &&
+            isPlaying &&
+            !isScrubbing &&
+            !isGestureSeeking &&
+            !showStoryboard &&
+            !showSpeedPicker &&
+            !isSpeedBoosting &&
+            !isScreenLocked
+        ) {
             delay(3500L)
             showControls = false
         }
     }
 
-    // Auto-dismiss double-tap seek indicator
+    // Auto-hide lock unlock prompt after 2.5s
+    LaunchedEffect(isScreenLocked, showLockPrompt, interactionTick) {
+        if (isScreenLocked && showLockPrompt) {
+            delay(2500L)
+            showLockPrompt = false
+        }
+    }
+
+    // Auto-dismiss cumulative double-tap seek indicator
     LaunchedEffect(doubleTapSeekDelta, interactionTick) {
         if (doubleTapSeekDelta != null) {
             delay(650L)
@@ -325,8 +422,8 @@ fun VideoPlayerDialog(
         }
     }
 
-    LaunchedEffect(filePath, isEncryptedVault, vaultVideoId, isRemoteStream, showStoryboard, isScrubbing) {
-        if (!isRemoteStream && spriteSheet == null && (showStoryboard || isScrubbing)) {
+    LaunchedEffect(filePath, isEncryptedVault, vaultVideoId, isRemoteStream, showStoryboard, activePreviewScrubbing) {
+        if (!isRemoteStream && spriteSheet == null && (showStoryboard || activePreviewScrubbing)) {
             spriteSheet = previewEngine.getOrGenerateSprite(
                 filePath = filePath,
                 durationMs = durationHintMs,
@@ -337,20 +434,24 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Warm up remote MediaMetadataRetriever gently once playback is ready (reusing RemotePrefixCache
-    // populated by EncryptedRemoteHttpDataSource so moov parsing is instant on first scrub / long-press).
-    LaunchedEffect(isRemoteStream, isPlayerReady, realtimeExtractor) {
-        if (isRemoteStream && isPlayerReady && realtimeExtractor != null) {
+    // Only warm up remote MediaMetadataRetriever when the prefix cache is already populated
+    // AND playback has a healthy buffer ahead (>=10s), so slow links or uncached plaintext streams
+    // never lose playback bandwidth to unsolicited preview probes.
+    LaunchedEffect(isRemoteStream, isPlayerReady, realtimeExtractor, remoteStreamUrl) {
+        val url = remoteStreamUrl
+        if (isRemoteStream && isPlayerReady && realtimeExtractor != null && !url.isNullOrBlank()) {
             delay(1000L)
-            realtimeExtractor.warmUp()
+            val aheadMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+            if (shouldAutoWarmUpRemoteExtractor(RemotePrefixCache.get(url) != null, aheadMs)) {
+                realtimeExtractor.warmUp()
+            }
         }
     }
 
-    // Plan A fallback: extract on-demand live frames while scrubbing WITHOUT cancelling in-flight
-    // remote fetches on every finger pixel move (conflates continuously to the latest scrub bucket).
+    // Plan A fallback: extract on-demand live frames while slider-scrubbing OR horizontal gesture-seeking
     val latestScrubPosMs by rememberUpdatedState(scrubPosMs)
-    LaunchedEffect(isScrubbing, spriteSheet, realtimeExtractor) {
-        if (!isScrubbing) {
+    LaunchedEffect(activePreviewScrubbing, spriteSheet, realtimeExtractor) {
+        if (!activePreviewScrubbing) {
             isLoadingRealtimeFrame = false
             return@LaunchedEffect
         }
@@ -365,12 +466,12 @@ fun VideoPlayerDialog(
             realtimeFrameFailed = true
             return@LaunchedEffect
         }
-        val bucketMs = if (isRemoteStream) 1000L else 1000L
+        val bucketMs = 1000L
         var lastFetchedBucket = Long.MIN_VALUE
         var consecutiveFailures = 0
         realtimeFrameFailed = false
 
-        while (isScrubbing) {
+        while (activePreviewScrubbing) {
             val targetPos = latestScrubPosMs.coerceAtLeast(0L)
             val targetBucket = targetPos / bucketMs
             if (targetBucket == lastFetchedBucket) {
@@ -398,68 +499,7 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Long-press live frame playback loop inside the player
-    LaunchedEffect(isLongPressPreviewing, spriteSheet, realtimeExtractor) {
-        if (!isLongPressPreviewing) {
-            isLoadingLongPressFrame = false
-            longPressFrameFailed = false
-            return@LaunchedEffect
-        }
-        var safeDuration = player.duration.takeIf { it > 0L } ?: durationMs
-        if (safeDuration <= 1_000L && realtimeExtractor != null) {
-            val probed = realtimeExtractor.probeDurationMs()
-            if (probed > 1_000L) {
-                safeDuration = probed
-                durationMs = probed
-            }
-        }
-        safeDuration = safeDuration.coerceAtLeast(1L)
-        val stepMs = (safeDuration / 24L).coerceIn(2_000L, 30_000L)
-        var cursorMs = longPressPreviewPosMs.coerceIn(0L, safeDuration)
-        var consecutiveFailures = 0
-
-        while (isLongPressPreviewing) {
-            val startAt = System.currentTimeMillis()
-            val readySprite = spriteSheet
-            if (readySprite != null) {
-                longPressPreviewPosMs = cursorMs
-                isLoadingLongPressFrame = false
-                longPressFrameFailed = false
-                delay(460L)
-            } else {
-                val extractor = realtimeExtractor
-                if (extractor == null) {
-                    isLoadingLongPressFrame = false
-                    longPressFrameFailed = true
-                    break
-                }
-                isLoadingLongPressFrame = true
-                val bmp = extractor.extractFrameAt(cursorMs, bucketMs = 1000L)
-                isLoadingLongPressFrame = false
-                if (bmp != null) {
-                    longPressFrame = bmp
-                    longPressPreviewPosMs = cursorMs
-                    longPressFrameFailed = false
-                    consecutiveFailures = 0
-                } else {
-                    consecutiveFailures++
-                    if (longPressFrame == null && consecutiveFailures >= 3) {
-                        longPressFrameFailed = true
-                        break
-                    }
-                }
-                val elapsed = System.currentTimeMillis() - startAt
-                val paceDelay = (480L - elapsed).coerceAtLeast(120L)
-                delay(paceDelay)
-            }
-            cursorMs += stepMs
-            if (cursorMs >= safeDuration) {
-                cursorMs = (safeDuration * 0.02).toLong()
-            }
-        }
-    }
-
-    // Poll ExoPlayer playback position & remote streaming throughput
+    // Poll ExoPlayer playback position, buffered track, & remote streaming throughput
     LaunchedEffect(player, isRemoteStream) {
         var lastBytes = transferredBytesCounter.get()
         var lastSampleMs = System.currentTimeMillis()
@@ -467,11 +507,13 @@ fun VideoPlayerDialog(
             isPlaying = player.isPlaying
             val dur = player.duration
             if (dur > 0L) durationMs = dur
-            if (!isScrubbing) {
+            if (!isScrubbing && !isGestureSeeking) {
                 currentPosMs = player.currentPosition.coerceAtLeast(0L)
             }
             if (isRemoteStream) {
-                bufferedAheadMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+                val bufPos = player.bufferedPosition.coerceAtLeast(0L)
+                bufferedPosMs = bufPos
+                bufferedAheadMs = (bufPos - player.currentPosition).coerceAtLeast(0L)
                 val now = System.currentTimeMillis()
                 val elapsedMs = now - lastSampleMs
                 if (elapsedMs >= 500L) {
@@ -515,77 +557,47 @@ fun VideoPlayerDialog(
     }
 
     BackHandler {
-        if (showStoryboard) {
-            showStoryboard = false
-        } else {
-            onDismiss()
+        when {
+            isScreenLocked -> {
+                showLockPrompt = true
+                interactionTick++
+            }
+            showSpeedPicker -> showSpeedPicker = false
+            showStoryboard -> showStoryboard = false
+            else -> onDismiss()
         }
     }
 
     fun seekBy(deltaMs: Long) {
-        val next = (player.currentPosition + deltaMs).coerceIn(0L, durationMs)
+        val safeDur = player.duration.takeIf { it > 0L } ?: durationMs
+        if (safeDur > durationMs) durationMs = safeDur
+        val next = (player.currentPosition + deltaMs).coerceIn(0L, safeDur.coerceAtLeast(1L))
         player.seekTo(next)
         currentPosMs = next
         interactionTick++
     }
 
+    fun triggerDoubleTapSeek(deltaSec: Int) {
+        seekBy(deltaSec * 1000L)
+        val prev = doubleTapSeekDelta
+        doubleTapSeekDelta = if (prev != null && ((prev < 0 && deltaSec < 0) || (prev > 0 && deltaSec > 0))) {
+            prev + deltaSec
+        } else {
+            deltaSec
+        }
+    }
+
+    // Updated references for the unified gesture recognizer so pointerInput never restarts mid-gesture
+    val latestShowStoryboard by rememberUpdatedState(showStoryboard)
+    val latestShowSpeedPicker by rememberUpdatedState(showSpeedPicker)
+    val latestIsLocked by rememberUpdatedState(isScreenLocked)
+    val latestDurationMs by rememberUpdatedState(durationMs)
+    val latestBaseSpeed by rememberUpdatedState(PLAYBACK_SPEEDS[speedIndex])
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(showStoryboard, player) {
-                detectTapGestures(
-                    onPress = {
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            if (isLongPressPreviewing) {
-                                val targetMs = longPressPreviewPosMs.coerceIn(0L, durationMs.coerceAtLeast(1L))
-                                isLongPressPreviewing = false
-                                player.seekTo(targetMs)
-                                currentPosMs = targetMs
-                                if (wasPlayingBeforeLongPress) {
-                                    player.play()
-                                }
-                                interactionTick++
-                            }
-                        }
-                    },
-                    onLongPress = {
-                        if (!showStoryboard) {
-                            val liveDur = player.duration.takeIf { it > 0L } ?: durationMs
-                            if (liveDur > durationMs) durationMs = liveDur
-                            wasPlayingBeforeLongPress = player.isPlaying
-                            player.pause()
-                            longPressPreviewPosMs = player.currentPosition.coerceIn(0L, durationMs.coerceAtLeast(1L))
-                            longPressFrame = null
-                            longPressFrameFailed = false
-                            isLongPressPreviewing = true
-                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                        }
-                    },
-                    onTap = {
-                        if (showStoryboard) {
-                            showStoryboard = false
-                        } else {
-                            showControls = !showControls
-                            interactionTick++
-                        }
-                    },
-                    onDoubleTap = { offset ->
-                        if (!showStoryboard) {
-                            val half = size.width / 2f
-                            if (offset.x < half) {
-                                seekBy(-10_000L)
-                                doubleTapSeekDelta = -10
-                            } else {
-                                seekBy(10_000L)
-                                doubleTapSeekDelta = 10
-                            }
-                        }
-                    }
-                )
-            }
     ) {
         // 1. ExoPlayer Surface (native controller disabled in favor of Obsidian HUD)
         AndroidView(
@@ -594,116 +606,398 @@ fun VideoPlayerDialog(
                     this.player = player
                     useController = false
                     keepScreenOn = true
+                    resizeMode = if (isFillScreen) {
+                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    } else {
+                        AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    }
                 }
             },
             update = { view ->
                 view.keepScreenOn = isPlaying
+                val desiredMode = if (isFillScreen) {
+                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                } else {
+                    AspectRatioFrameLayout.RESIZE_MODE_FIT
+                }
+                if (view.resizeMode != desiredMode) {
+                    view.resizeMode = desiredMode
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
 
-        // 1.3 Long-Press Live Frame Playback Overlay (hold screen to browse live frames, release to seek)
-        AnimatedVisibility(
-            visible = isLongPressPreviewing,
-            enter = fadeIn(tween(140)),
-            exit = fadeOut(tween(120)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black)
-            ) {
-                val readySprite = spriteSheet
-                when {
-                    readySprite != null -> {
-                        SpriteTileCanvas(
-                            sprite = readySprite,
-                            tile = readySprite.tileForPosition(longPressPreviewPosMs),
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    longPressFrame != null -> {
-                        Image(
-                            bitmap = longPressFrame!!.asImageBitmap(),
-                            contentDescription = "实时帧预览",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    longPressFrameFailed -> {
-                        Text(
-                            text = "暂无法抽取实时帧",
-                            color = ObsidianColors.TextSecondary,
-                            fontSize = 13.sp,
-                            modifier = Modifier.align(Alignment.Center)
-                        )
-                    }
-                    else -> {
-                        CircularProgressIndicator(
-                            color = accent,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(30.dp)
-                        )
+        // 1.1 Dedicated Gesture Layer (placed below HUD buttons/slider so controls never fight video gestures)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(player) {
+                    val edgeGuardPx = 24.dp.toPx()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        val touchSlop = viewConfiguration.touchSlop
+                        val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis.coerceIn(280L, 450L)
+                        val doubleTapTimeoutMs = viewConfiguration.doubleTapTimeoutMillis.coerceIn(200L, 280L)
+
+                        // Screen-locked mode: only reveal the unlock pill on quick tap
+                        if (latestIsLocked) {
+                            var moved = false
+                            var consumedByChild = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) {
+                                    consumedByChild = true
+                                    break
+                                }
+                                if (!change.pressed) break
+                                if (hypot(change.position.x - down.position.x, change.position.y - down.position.y) > touchSlop) {
+                                    moved = true
+                                }
+                            }
+                            if (!moved && !consumedByChild) {
+                                showLockPrompt = !showLockPrompt
+                                interactionTick++
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        // Overlay dismissal mode when Storyboard or Speed Picker is open
+                        if (latestShowStoryboard || latestShowSpeedPicker) {
+                            var moved = false
+                            var consumedByChild = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) {
+                                    consumedByChild = true
+                                    break
+                                }
+                                if (!change.pressed) break
+                                if (hypot(change.position.x - down.position.x, change.position.y - down.position.y) > touchSlop) {
+                                    moved = true
+                                }
+                            }
+                            if (!moved && !consumedByChild) {
+                                showSpeedPicker = false
+                                showStoryboard = false
+                                interactionTick++
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        // Phase 1: Distinguish quick tap vs drag vs long-press speed boost
+                        var outcome = 0 // 0 = long-press timeout, 1 = quick up (tap), 2 = horizontal drag, 3 = ignored/consumed
+                        var dragStartDx = 0f
+
+                        val phase1Result = withTimeoutOrNull(longPressTimeoutMs) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null) {
+                                    outcome = 3
+                                    return@withTimeoutOrNull true
+                                }
+                                if (change.isConsumed) {
+                                    outcome = 3
+                                    return@withTimeoutOrNull true
+                                }
+                                if (!change.pressed) {
+                                    outcome = 1
+                                    return@withTimeoutOrNull true
+                                }
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (hypot(dx, dy) > touchSlop) {
+                                    val inSafeHorizontalBand = down.position.x in edgeGuardPx..(size.width - edgeGuardPx)
+                                    if (inSafeHorizontalBand && abs(dx) > abs(dy) * 1.15f) {
+                                        dragStartDx = dx
+                                        change.consume()
+                                        outcome = 2
+                                    } else {
+                                        outcome = 3
+                                    }
+                                    return@withTimeoutOrNull true
+                                }
+                            }
+                        }
+
+                        if (phase1Result == null) {
+                            // Long-press held still -> temporary 2.0x / 3.0x speed boost until finger releases
+                            val restoreSpeed = latestBaseSpeed
+                            val boost = resolveLongPressBoostSpeed(restoreSpeed)
+                            val wasPlaying = player.isPlaying
+                            activeBoostSpeed = boost
+                            isSpeedBoosting = true
+                            showSpeedPicker = false
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                            runCatching {
+                                player.setPlaybackSpeed(boost)
+                                if (!wasPlaying) player.play()
+                            }
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val stillPressed = event.changes.any { it.pressed }
+                                    event.changes.forEach { it.consume() }
+                                    if (!stillPressed) break
+                                }
+                            } finally {
+                                isSpeedBoosting = false
+                                runCatching {
+                                    player.setPlaybackSpeed(restoreSpeed)
+                                    if (!wasPlaying) player.pause()
+                                }
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        when (outcome) {
+                            1 -> {
+                                // Quick tap: wait briefly for a second tap to distinguish single tap vs double-tap ±10s
+                                val secondDown = withTimeoutOrNull(doubleTapTimeoutMs) {
+                                    awaitFirstDown(requireUnconsumed = true)
+                                }
+                                if (secondDown == null) {
+                                    showControls = !showControls
+                                    interactionTick++
+                                } else {
+                                    val nearFirstTap = hypot(
+                                        secondDown.position.x - down.position.x,
+                                        secondDown.position.y - down.position.y
+                                    ) <= touchSlop * 5f
+                                    var secondMoved = false
+                                    var secondConsumed = false
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == secondDown.id } ?: break
+                                        if (change.isConsumed) {
+                                            secondConsumed = true
+                                            break
+                                        }
+                                        if (!change.pressed) break
+                                        if (hypot(change.position.x - secondDown.position.x, change.position.y - secondDown.position.y) > touchSlop) {
+                                            secondMoved = true
+                                        }
+                                    }
+                                    if (!secondConsumed && !secondMoved && nearFirstTap) {
+                                        val isLeftHalf = secondDown.position.x < (size.width / 2f)
+                                        triggerDoubleTapSeek(if (isLeftHalf) -10 else 10)
+                                    } else if (!secondConsumed && !secondMoved) {
+                                        showControls = !showControls
+                                        interactionTick++
+                                    }
+                                }
+                            }
+                            2 -> {
+                                // Horizontal drag anywhere -> Gesture Seek with live frame preview
+                                val liveDur = player.duration.takeIf { it > 0L } ?: latestDurationMs
+                                if (liveDur > durationMs) durationMs = liveDur
+                                val startPos = player.currentPosition.coerceAtLeast(0L)
+                                val initialTarget = computeGestureSeekTargetMs(
+                                    startPosMs = startPos,
+                                    deltaPx = dragStartDx,
+                                    viewportWidthPx = size.width.toFloat(),
+                                    durationMs = liveDur
+                                )
+                                gestureSeekStartPosMs = startPos
+                                gestureSeekTargetPosMs = initialTarget
+                                scrubPosMs = initialTarget
+                                isGestureSeeking = true
+                                showSpeedPicker = false
+
+                                var committed = false
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                        if (change == null) break
+                                        if (!change.pressed) {
+                                            committed = !change.isConsumed
+                                            break
+                                        }
+                                        change.consume()
+                                        val totalDx = change.position.x - down.position.x
+                                        val target = computeGestureSeekTargetMs(
+                                            startPosMs = startPos,
+                                            deltaPx = totalDx,
+                                            viewportWidthPx = size.width.toFloat(),
+                                            durationMs = liveDur
+                                        )
+                                        gestureSeekTargetPosMs = target
+                                        scrubPosMs = target
+                                    }
+                                } finally {
+                                    val finalTarget = gestureSeekTargetPosMs
+                                    isGestureSeeking = false
+                                    if (committed) {
+                                        runCatching {
+                                            player.seekTo(finalTarget)
+                                            currentPosMs = finalTarget
+                                            interactionTick++
+                                        }
+                                    }
+                                }
+                            }
+                            else -> Unit
+                        }
                     }
                 }
+        )
 
-                // Top floating status pill
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = 18.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.Black.copy(alpha = 0.78f))
-                        .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+        // 1.2 Long-Press Speed Boost Floating Pill (top-center, unobstructed video)
+        AnimatedVisibility(
+            visible = isSpeedBoosting,
+            enter = fadeIn(tween(120)) + scaleIn(tween(140, easing = FastOutSlowInEasing), initialScale = 0.90f),
+            exit = fadeOut(tween(110)) + scaleOut(tween(110), targetScale = 0.92f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 18.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.80f))
+                    .border(1.dp, accent.copy(alpha = 0.72f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 15.dp, vertical = 8.dp)
+            ) {
+                ObsidianStatusDot(color = accent, pulsing = true, size = 7.dp)
+                Icon(
+                    imageVector = Icons.Rounded.FastForward,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "${formatSpeedLabel(activeBoostSpeed)} 倍速播放中",
+                    style = ObsidianType.Telemetry,
+                    color = Color.White,
+                    fontSize = 12.5.sp
+                )
+                Text(
+                    text = "· 松手恢复",
+                    color = ObsidianColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        // 1.3 Horizontal Gesture Seek Center HUD Card (with live frame preview when available)
+        AnimatedVisibility(
+            visible = isGestureSeeking,
+            enter = fadeIn(tween(110)) + scaleIn(tween(130, easing = FastOutSlowInEasing), initialScale = 0.92f),
+            exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.94f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            val seekDeltaMs = gestureSeekTargetPosMs - gestureSeekStartPosMs
+            val targetFraction = (gestureSeekTargetPosMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            val readySprite = spriteSheet
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = Color.Black.copy(alpha = 0.84f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
+                shadowElevation = 18.dp,
+                modifier = Modifier.width(196.dp)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(10.dp)
                 ) {
-                    if (isLoadingLongPressFrame && readySprite == null) {
-                        CircularProgressIndicator(
+                    if (readySprite != null || realtimeFrame != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ObsidianColors.ElevatedCard)
+                        ) {
+                            if (readySprite != null) {
+                                SpriteTileCanvas(
+                                    sprite = readySprite,
+                                    tile = readySprite.tileForPosition(gestureSeekTargetPosMs),
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else if (realtimeFrame != null) {
+                                Image(
+                                    bitmap = realtimeFrame!!.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            if (readySprite == null && isLoadingRealtimeFrame) {
+                                CircularProgressIndicator(
+                                    color = accent,
+                                    strokeWidth = 1.8.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .size(13.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (seekDeltaMs >= 0L) Icons.Rounded.FastForward else Icons.Rounded.FastRewind,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = formatSignedSeekDelta(seekDeltaMs),
+                            style = ObsidianType.Telemetry,
                             color = accent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(13.dp)
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
+
                     Text(
-                        text = "实时帧快览 · ${Formatters.formatDurationSeconds(longPressPreviewPosMs / 1000L)} / ${Formatters.formatDurationSeconds(durationMs / 1000L)} · 松手跳转",
+                        text = "${Formatters.formatDurationSeconds(gestureSeekTargetPosMs / 1000L)} / ${Formatters.formatDurationSeconds(durationMs / 1000L)}",
                         style = ObsidianType.TelemetrySmall,
                         color = Color.White,
-                        fontSize = 11.5.sp
+                        fontSize = 12.sp
                     )
-                }
 
-                // Bottom live preview progress track
-                val previewFraction = (longPressPreviewPosMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 22.dp)
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.White.copy(alpha = 0.22f))
-                ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(previewFraction.coerceAtLeast(0.02f))
-                            .height(5.dp)
+                            .fillMaxWidth()
+                            .height(4.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(accent)
-                    )
+                            .background(Color.White.copy(alpha = 0.20f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(targetFraction.coerceAtLeast(0.02f))
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(accent)
+                        )
+                    }
                 }
             }
         }
 
-        // 1.4 Remote Streaming Buffering & Error Indicator (tap error pill to retry)
+        // 1.4 Remote Streaming Buffering (when HUD is hidden) & Playback Error Pill (tap to retry)
+        val hudVisible = !isSpeedBoosting &&
+            !isGestureSeeking &&
+            !isScreenLocked &&
+            (showControls || isScrubbing || showStoryboard || showSpeedPicker)
+
         AnimatedVisibility(
-            visible = isRemoteStream && !isLongPressPreviewing && (isBuffering || playbackError != null),
+            visible = !isSpeedBoosting &&
+                !isGestureSeeking &&
+                (playbackError != null || (isRemoteStream && isBuffering && !hudVisible)),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center)
@@ -713,10 +1007,10 @@ fun VideoPlayerDialog(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.78f))
+                    .background(Color.Black.copy(alpha = 0.80f))
                     .border(
                         1.dp,
-                        if (playbackError != null) ObsidianColors.Danger.copy(alpha = 0.6f) else accent.copy(alpha = 0.5f),
+                        if (playbackError != null) ObsidianColors.Danger.copy(alpha = 0.65f) else accent.copy(alpha = 0.52f),
                         RoundedCornerShape(999.dp)
                     )
                     .then(
@@ -756,9 +1050,9 @@ fun VideoPlayerDialog(
             }
         }
 
-        // 1.5 Double-tap ±10s Seek Feedback Overlay
+        // 1.5 Cumulative Double-tap ±10s Seek Feedback Overlay
         AnimatedVisibility(
-            visible = doubleTapSeekDelta != null,
+            visible = doubleTapSeekDelta != null && !isGestureSeeking && !isSpeedBoosting,
             enter = fadeIn() + scaleIn(initialScale = 0.85f),
             exit = fadeOut() + scaleOut(targetScale = 0.9f),
             modifier = Modifier
@@ -771,8 +1065,8 @@ fun VideoPlayerDialog(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.72f))
-                    .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.76f))
+                    .border(1.dp, accent.copy(alpha = 0.58f), RoundedCornerShape(999.dp))
                     .padding(horizontal = 14.dp, vertical = 9.dp)
             ) {
                 Icon(
@@ -782,19 +1076,59 @@ fun VideoPlayerDialog(
                     modifier = Modifier.size(20.dp)
                 )
                 Text(
-                    text = if (delta < 0) "-10s" else "+10s",
+                    text = if (delta < 0) "${delta}s" else "+${delta}s",
                     style = ObsidianType.Telemetry,
                     color = Color.White,
-                    fontSize = 13.sp
+                    fontSize = 13.5.sp
+                )
+            }
+        }
+
+        // 1.6 Screen Lock Floating Unlock Pill
+        AnimatedVisibility(
+            visible = isScreenLocked && showLockPrompt,
+            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.9f),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .displayCutoutPadding()
+                .padding(start = 20.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.80f))
+                    .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                    .tactileClickable(pressedScale = 0.93f, haptic = true) {
+                        isScreenLocked = false
+                        showLockPrompt = false
+                        showControls = true
+                        interactionTick++
+                    }
+                    .padding(horizontal = 14.dp, vertical = 9.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = "解锁屏幕",
+                    tint = accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "屏幕已锁定 · 点击解锁",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
         }
 
         // 2. Obsidian Dark Custom Controls HUD
         AnimatedVisibility(
-            visible = !isLongPressPreviewing && (showControls || isScrubbing || showStoryboard),
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = hudVisible,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(140)),
             modifier = Modifier.fillMaxSize()
         ) {
             Box(
@@ -803,20 +1137,21 @@ fun VideoPlayerDialog(
                     .background(
                         Brush.verticalGradient(
                             listOf(
-                                Color.Black.copy(alpha = 0.78f),
-                                Color.Black.copy(alpha = 0.10f),
-                                Color.Black.copy(alpha = 0.10f),
-                                Color.Black.copy(alpha = 0.88f)
+                                Color.Black.copy(alpha = 0.82f),
+                                Color.Black.copy(alpha = 0.12f),
+                                Color.Black.copy(alpha = 0.12f),
+                                Color.Black.copy(alpha = 0.90f)
                             )
                         )
                     )
             ) {
-                // Clean, Uncrowded Top Bar: Back + Optional Vault Badge + Title + Rotate
+                // Clean, Two-Line Top Bar: Back + Full-Width Title / Telemetry Subtitle + Fit / Lock / Rotate
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .statusBarsPadding()
+                        .displayCutoutPadding()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
@@ -826,77 +1161,104 @@ fun VideoPlayerDialog(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.45f))
-                                .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                .tactileClickable(pressedScale = 0.90f, onClick = onDismiss)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
-                                tint = Color.White,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-
-                        if (isEncryptedVault) {
-                            ObsidianBadge("AES-256", ObsidianColors.Amber, filled = true)
-                        }
-                        if (isRemoteStream) {
-                            val telemetryLabel = if (remoteSpeedBytesPerSec > 0L) {
-                                "${Formatters.formatSpeed(remoteSpeedBytesPerSec)} · ${bufferedAheadMs / 1000L}s"
-                            } else {
-                                "缓冲 ${bufferedAheadMs / 1000L}s"
-                            }
-                            ObsidianBadge(telemetryLabel, accent)
-                        }
-
-                        Text(
-                            text = title,
-                            color = ObsidianColors.TextPrimary,
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
+                        PlayerTopIconButton(
+                            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            active = false,
+                            accent = accent,
+                            onClick = onDismiss
                         )
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = title,
+                                color = ObsidianColors.TextPrimary,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (isEncryptedVault) {
+                                    ObsidianBadge("AES-256", ObsidianColors.Amber, filled = true)
+                                }
+                                val subtitleText = when {
+                                    isRemoteStream && isBuffering -> buildList {
+                                        add("缓冲中")
+                                        if (remoteSpeedBytesPerSec > 0L) add(Formatters.formatSpeed(remoteSpeedBytesPerSec))
+                                        add("已缓冲 ${bufferedAheadMs / 1000L}s")
+                                    }.joinToString(" · ")
+                                    isRemoteStream -> buildList {
+                                        add(if (isEncryptedVault) "软路由密文串流" else "软路由串流")
+                                        if (remoteSpeedBytesPerSec > 0L) add(Formatters.formatSpeed(remoteSpeedBytesPerSec))
+                                        add("缓冲 ${bufferedAheadMs / 1000L}s")
+                                    }.joinToString(" · ")
+                                    isEncryptedVault -> "私密保险箱 · 零明文播放"
+                                    else -> "本地离线播放"
+                                }
+                                Text(
+                                    text = subtitleText,
+                                    style = ObsidianType.TelemetrySmall,
+                                    color = if (isRemoteStream && isBuffering) accent else ObsidianColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
 
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .padding(start = 10.dp)
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (isLandscape) accent.copy(alpha = 0.25f)
-                                else Color.Black.copy(alpha = 0.45f)
-                            )
-                            .border(
-                                1.dp,
-                                if (isLandscape) accent else Color.White.copy(alpha = 0.22f),
-                                CircleShape
-                            )
-                            .tactileClickable(pressedScale = 0.90f) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 10.dp)
+                    ) {
+                        PlayerTopIconButton(
+                            icon = Icons.Rounded.AspectRatio,
+                            contentDescription = if (isFillScreen) "切换适应画面" else "切换铺满画面",
+                            active = isFillScreen,
+                            accent = accent,
+                            onClick = {
+                                interactionTick++
+                                isFillScreen = !isFillScreen
+                            }
+                        )
+                        PlayerTopIconButton(
+                            icon = Icons.Rounded.LockOpen,
+                            contentDescription = "锁定屏幕",
+                            active = false,
+                            accent = accent,
+                            onClick = {
+                                isScreenLocked = true
+                                showLockPrompt = true
+                                showControls = false
+                                showSpeedPicker = false
+                                showStoryboard = false
+                                interactionTick++
+                            }
+                        )
+                        PlayerTopIconButton(
+                            icon = Icons.Rounded.ScreenRotation,
+                            contentDescription = if (isLandscape) "切换竖屏" else "横屏全屏",
+                            active = isLandscape,
+                            accent = accent,
+                            onClick = {
                                 interactionTick++
                                 onToggleLandscape()
                             }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ScreenRotation,
-                            contentDescription = if (isLandscape) "切换竖屏" else "横屏全屏",
-                            tint = if (isLandscape) accent else Color.White,
-                            modifier = Modifier.size(17.dp)
                         )
                     }
                 }
 
-                // Center Transport Controls
-                if (!showStoryboard) {
+                // Center Transport Controls (hidden while storyboard or error pill is shown)
+                if (!showStoryboard && playbackError == null) {
                     Row(
                         modifier = Modifier.align(Alignment.Center),
                         horizontalArrangement = Arrangement.spacedBy(32.dp),
@@ -905,7 +1267,7 @@ fun VideoPlayerDialog(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(50.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .background(Color.Black.copy(alpha = 0.50f))
                                 .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
@@ -915,34 +1277,46 @@ fun VideoPlayerDialog(
                                 imageVector = Icons.Rounded.Replay10,
                                 contentDescription = "后退10秒",
                                 tint = Color.White,
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(25.dp)
                             )
                         }
 
                         Box(
                             contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(66.dp)
-                                .clip(CircleShape)
-                                .background(if (isEncryptedVault) ObsidianColors.AmberGradient else ObsidianColors.PrimaryGradient)
-                                .border(1.dp, Color.White.copy(alpha = 0.30f), CircleShape)
-                                .tactileClickable(pressedScale = 0.92f, haptic = true) {
-                                    interactionTick++
-                                    if (player.isPlaying) player.pause() else player.play()
-                                }
+                            modifier = Modifier.size(72.dp)
                         ) {
-                            AnimatedMorphIcon(
-                                icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (isPlaying) "暂停" else "播放",
-                                tint = Color.White,
-                                modifier = Modifier.size(36.dp)
-                            )
+                            if (isBuffering) {
+                                CircularProgressIndicator(
+                                    color = accent,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(72.dp)
+                                )
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(62.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isEncryptedVault) ObsidianColors.AmberGradient else ObsidianColors.PrimaryGradient)
+                                    .border(1.dp, Color.White.copy(alpha = 0.30f), CircleShape)
+                                    .tactileClickable(pressedScale = 0.92f, haptic = true) {
+                                        interactionTick++
+                                        if (player.isPlaying) player.pause() else player.play()
+                                    }
+                            ) {
+                                AnimatedMorphIcon(
+                                    icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (isPlaying) "暂停" else "播放",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
                         }
 
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(50.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .background(Color.Black.copy(alpha = 0.50f))
                                 .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
@@ -952,23 +1326,77 @@ fun VideoPlayerDialog(
                                 imageVector = Icons.Rounded.Forward10,
                                 contentDescription = "前进10秒",
                                 tint = Color.White,
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(25.dp)
                             )
                         }
                     }
                 }
 
-                // Bottom Scrubbing Bar + Floating Frame Preview Bubble + Tool Deck
+                // Bottom Scrubbing Bar + Inline Speed Picker + Floating Frame Preview Bubble + Tool Deck
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .navigationBarsPadding()
+                        .displayCutoutPadding()
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     val activePos = if (isScrubbing) scrubPosMs else currentPosMs
                     val fraction = (activePos.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                    val bufferedFraction = if (isRemoteStream) {
+                        (bufferedPosMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                    } else null
+
+                    // Inline Speed Selector Strip (direct one-tap speed selection)
+                    AnimatedVisibility(
+                        visible = showSpeedPicker && !isScrubbing && !showStoryboard,
+                        enter = fadeIn(tween(140)) + slideInVertically(tween(160, easing = FastOutSlowInEasing)) { it / 3 },
+                        exit = fadeOut(tween(110)) + slideOutVertically(tween(120)) { it / 3 }
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 4.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ObsidianColors.SheetSurface.copy(alpha = 0.94f))
+                                .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 8.dp, vertical = 7.dp)
+                        ) {
+                            PLAYBACK_SPEEDS.forEachIndexed { idx, candidate ->
+                                val selected = idx == speedIndex
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(if (selected) accent.copy(alpha = 0.24f) else Color.Transparent)
+                                        .border(
+                                            1.dp,
+                                            if (selected) accent.copy(alpha = 0.72f) else Color.Transparent,
+                                            RoundedCornerShape(9.dp)
+                                        )
+                                        .tactileClickable(pressedScale = 0.94f) {
+                                            speedIndex = idx
+                                            player.setPlaybackSpeed(candidate)
+                                            showSpeedPicker = false
+                                            interactionTick++
+                                        }
+                                        .padding(vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = formatSpeedLabel(candidate),
+                                        style = ObsidianType.TelemetrySmall,
+                                        color = if (selected) accent else ObsidianColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     // Floating Thumbnail Preview Bubble tracking the user's thumb (spring pop)
                     AnimatedVisibility(
@@ -1079,7 +1507,9 @@ fun VideoPlayerDialog(
 
                     ObsidianSlider(
                         value = fraction,
+                        bufferedFraction = bufferedFraction,
                         onValueChange = { newFrac ->
+                            showSpeedPicker = false
                             isScrubbing = true
                             scrubPosMs = (newFrac * durationMs).toLong().coerceIn(0L, durationMs)
                         },
@@ -1093,7 +1523,7 @@ fun VideoPlayerDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Bottom Control Bar: Timecode on left, Speed & 24-Frame Storyboard pills on right
+                    // Bottom Control Bar: Timecode on left, Speed Picker & Storyboard / Fit status on right
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1127,24 +1557,31 @@ fun VideoPlayerDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val speed = PLAYBACK_SPEEDS[speedIndex]
+                            val speedActive = showSpeedPicker || speed != 1.0f
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(Color.White.copy(alpha = 0.12f))
-                                    .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(999.dp))
+                                    .background(
+                                        if (speedActive) accent.copy(alpha = 0.22f)
+                                        else Color.White.copy(alpha = 0.12f)
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (speedActive) accent.copy(alpha = 0.72f) else ObsidianColors.BorderBright,
+                                        RoundedCornerShape(999.dp)
+                                    )
                                     .tactileClickable(pressedScale = 0.94f) {
                                         interactionTick++
-                                        speedIndex = (speedIndex + 1) % PLAYBACK_SPEEDS.size
-                                        player.setPlaybackSpeed(PLAYBACK_SPEEDS[speedIndex])
+                                        showSpeedPicker = !showSpeedPicker
                                     }
                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Speed,
-                                    contentDescription = "倍速",
-                                    tint = accent,
+                                    contentDescription = "倍速选择",
+                                    tint = if (speedActive) accent else ObsidianColors.TextPrimary,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 AnimatedContent(
@@ -1156,9 +1593,9 @@ fun VideoPlayerDialog(
                                     label = "playerSpeedMorph"
                                 ) { targetSpeed ->
                                     Text(
-                                        text = "${targetSpeed}x",
+                                        text = formatSpeedLabel(targetSpeed),
                                         style = ObsidianType.TelemetrySmall,
-                                        color = accent,
+                                        color = if (speedActive) accent else ObsidianColors.TextPrimary,
                                         fontSize = 11.5.sp
                                     )
                                 }
@@ -1181,6 +1618,7 @@ fun VideoPlayerDialog(
                                         )
                                         .tactileClickable(pressedScale = 0.94f) {
                                             interactionTick++
+                                            showSpeedPicker = false
                                             showStoryboard = !showStoryboard
                                         }
                                         .padding(horizontal = 11.dp, vertical = 5.dp)
@@ -1199,9 +1637,10 @@ fun VideoPlayerDialog(
                                     )
                                 }
                             } else {
-                                ObsidianBadge(
-                                    text = if (isEncryptedVault) "软路由密文串流" else "软路由串流",
-                                    color = if (isEncryptedVault) ObsidianColors.Amber else ObsidianColors.Emerald
+                                Text(
+                                    text = "滑动快进 · 长按倍速",
+                                    color = ObsidianColors.TextMuted,
+                                    fontSize = 10.5.sp
                                 )
                             }
                         }
@@ -1229,6 +1668,7 @@ fun VideoPlayerDialog(
                     modifier = Modifier
                         .fillMaxSize()
                         .navigationBarsPadding()
+                        .displayCutoutPadding()
                         .padding(horizontal = 14.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -1340,5 +1780,38 @@ fun VideoPlayerDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PlayerTopIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    active: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(
+                if (active) accent.copy(alpha = 0.25f)
+                else Color.Black.copy(alpha = 0.48f)
+            )
+            .border(
+                1.dp,
+                if (active) accent else Color.White.copy(alpha = 0.22f),
+                CircleShape
+            )
+            .tactileClickable(pressedScale = 0.90f, onClick = onClick)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (active) accent else Color.White,
+            modifier = Modifier.size(17.dp)
+        )
     }
 }

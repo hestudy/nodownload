@@ -391,7 +391,8 @@ fun NoDownloadApp(
                                         Toast.makeText(context, "回退失败：${err.message}", Toast.LENGTH_SHORT).show()
                                     }
                                 }
-                            }
+                            },
+                            isVideoPlaying = playingMedia != null
                         )
                     }
                     AppDestination.LIBRARY -> {
