@@ -2,6 +2,7 @@ package com.nodownload.app.ui
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
@@ -65,6 +66,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -166,7 +168,9 @@ fun VideoPlayerDialog(
 
     val transferredBytesCounter = remember(filePath, isEncryptedVault, remoteStreamUrl) { AtomicLong(0L) }
 
-    val player = remember(filePath, isEncryptedVault, remoteStreamUrl, remoteHeaders, okHttpClient) {
+    val vaultKeyHash = vaultKeyBytes?.contentHashCode() ?: 0
+
+    val player = remember(filePath, isEncryptedVault, vaultKeyHash, remoteStreamUrl, remoteHeaders, okHttpClient) {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -195,10 +199,10 @@ fun VideoPlayerDialog(
         if (isRemoteStream) {
             val loadControl = DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                    /* minBufferMs = */ 20_000,
-                    /* maxBufferMs = */ 90_000,
+                    /* minBufferMs = */ 15_000,
+                    /* maxBufferMs = */ 45_000,
                     /* bufferForPlaybackMs = */ 1_500,
-                    /* bufferForPlaybackAfterRebufferMs = */ 3_000
+                    /* bufferForPlaybackAfterRebufferMs = */ 2_500
                 )
                 .setBackBuffer(/* backBufferDurationMs = */ 15_000, /* retainBackBufferFromKeyframe = */ true)
                 .build()
@@ -240,7 +244,7 @@ fun VideoPlayerDialog(
     }
 
     // Plan A: persistent single-threaded live frame extractor for both local files AND remote HTTP Range streams
-    val realtimeExtractor = remember(filePath, isEncryptedVault, isRemoteStream, remoteStreamUrl, remoteHeaders, okHttpClient) {
+    val realtimeExtractor = remember(filePath, isEncryptedVault, vaultKeyHash, isRemoteStream, remoteStreamUrl, remoteHeaders, okHttpClient) {
         when {
             isRemoteStream && !remoteStreamUrl.isNullOrBlank() && okHttpClient != null &&
                 (!isEncryptedVault || vaultKeyBytes != null) -> {
@@ -261,6 +265,7 @@ fun VideoPlayerDialog(
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(isRemoteStream) }
+    var isPlayerReady by remember { mutableStateOf(false) }
     var playbackError by remember { mutableStateOf<String?>(null) }
     var bufferedAheadMs by remember { mutableLongStateOf(0L) }
     var remoteSpeedBytesPerSec by remember { mutableLongStateOf(0L) }
@@ -332,8 +337,19 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Plan A fallback: extract on-demand live frame while scrubbing (works for BOTH local and remote streams)
-    LaunchedEffect(isScrubbing, scrubPosMs, spriteSheet, realtimeExtractor) {
+    // Warm up remote MediaMetadataRetriever gently once playback is ready (reusing RemotePrefixCache
+    // populated by EncryptedRemoteHttpDataSource so moov parsing is instant on first scrub / long-press).
+    LaunchedEffect(isRemoteStream, isPlayerReady, realtimeExtractor) {
+        if (isRemoteStream && isPlayerReady && realtimeExtractor != null) {
+            delay(1000L)
+            realtimeExtractor.warmUp()
+        }
+    }
+
+    // Plan A fallback: extract on-demand live frames while scrubbing WITHOUT cancelling in-flight
+    // remote fetches on every finger pixel move (conflates continuously to the latest scrub bucket).
+    val latestScrubPosMs by rememberUpdatedState(scrubPosMs)
+    LaunchedEffect(isScrubbing, spriteSheet, realtimeExtractor) {
         if (!isScrubbing) {
             isLoadingRealtimeFrame = false
             return@LaunchedEffect
@@ -349,16 +365,36 @@ fun VideoPlayerDialog(
             realtimeFrameFailed = true
             return@LaunchedEffect
         }
-        isLoadingRealtimeFrame = true
+        val bucketMs = if (isRemoteStream) 1000L else 1000L
+        var lastFetchedBucket = Long.MIN_VALUE
+        var consecutiveFailures = 0
         realtimeFrameFailed = false
-        delay(if (isRemoteStream) 110L else 45L)
-        val bmp = extractor.extractFrameAt(scrubPosMs)
-        isLoadingRealtimeFrame = false
-        if (bmp != null) {
-            realtimeFrame = bmp
-            realtimeFrameFailed = false
-        } else if (realtimeFrame == null) {
-            realtimeFrameFailed = true
+
+        while (isScrubbing) {
+            val targetPos = latestScrubPosMs.coerceAtLeast(0L)
+            val targetBucket = targetPos / bucketMs
+            if (targetBucket == lastFetchedBucket) {
+                delay(45L)
+                continue
+            }
+            isLoadingRealtimeFrame = true
+            lastFetchedBucket = targetBucket
+            val bmp = extractor.extractFrameAt(targetPos, bucketMs = bucketMs)
+            isLoadingRealtimeFrame = false
+            if (bmp != null) {
+                realtimeFrame = bmp
+                realtimeFrameFailed = false
+                consecutiveFailures = 0
+            } else {
+                val movedBucket = latestScrubPosMs.coerceAtLeast(0L) / bucketMs
+                if (movedBucket == targetBucket) {
+                    consecutiveFailures++
+                    if (realtimeFrame == null && consecutiveFailures >= 2) {
+                        realtimeFrameFailed = true
+                    }
+                    delay(180L)
+                }
+            }
         }
     }
 
@@ -383,10 +419,10 @@ fun VideoPlayerDialog(
         var consecutiveFailures = 0
 
         while (isLongPressPreviewing) {
-            longPressPreviewPosMs = cursorMs
             val startAt = System.currentTimeMillis()
             val readySprite = spriteSheet
             if (readySprite != null) {
+                longPressPreviewPosMs = cursorMs
                 isLoadingLongPressFrame = false
                 longPressFrameFailed = false
                 delay(460L)
@@ -402,11 +438,12 @@ fun VideoPlayerDialog(
                 isLoadingLongPressFrame = false
                 if (bmp != null) {
                     longPressFrame = bmp
+                    longPressPreviewPosMs = cursorMs
                     longPressFrameFailed = false
                     consecutiveFailures = 0
                 } else {
                     consecutiveFailures++
-                    if (longPressFrame == null && consecutiveFailures >= 2) {
+                    if (longPressFrame == null && consecutiveFailures >= 3) {
                         longPressFrameFailed = true
                         break
                     }
@@ -458,11 +495,13 @@ fun VideoPlayerDialog(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
+                    isPlayerReady = true
                     playbackError = null
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                Log.w("VideoPlayerDialog", "Playback error (${error.errorCodeName}): ${error.message}", error)
                 isBuffering = false
                 playbackError = "播放中断：${error.errorCodeName}"
             }
@@ -662,7 +701,7 @@ fun VideoPlayerDialog(
             }
         }
 
-        // 1.4 Remote Streaming Buffering & Error Indicator
+        // 1.4 Remote Streaming Buffering & Error Indicator (tap error pill to retry)
         AnimatedVisibility(
             visible = isRemoteStream && !isLongPressPreviewing && (isBuffering || playbackError != null),
             enter = fadeIn(),
@@ -680,6 +719,18 @@ fun VideoPlayerDialog(
                         if (playbackError != null) ObsidianColors.Danger.copy(alpha = 0.6f) else accent.copy(alpha = 0.5f),
                         RoundedCornerShape(999.dp)
                     )
+                    .then(
+                        if (playbackError != null) {
+                            Modifier.clickable {
+                                playbackError = null
+                                isBuffering = true
+                                val resumePos = currentPosMs.coerceAtLeast(0L)
+                                player.seekTo(resumePos)
+                                player.prepare()
+                                player.playWhenReady = true
+                            }
+                        } else Modifier
+                    )
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 if (playbackError == null) {
@@ -689,7 +740,7 @@ fun VideoPlayerDialog(
                         modifier = Modifier.size(16.dp)
                     )
                 }
-                val statusText = playbackError ?: buildList {
+                val statusText = playbackError?.let { "$it · 点击重试" } ?: buildList {
                     add("缓冲中")
                     if (remoteSpeedBytesPerSec > 0L) {
                         add(Formatters.formatSpeed(remoteSpeedBytesPerSec))

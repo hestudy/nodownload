@@ -3,6 +3,7 @@ package com.nodownload.app.remote
 import android.util.Base64
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.vault.CryptoOperationType
+import com.nodownload.app.vault.RemotePrefixCache
 import com.nodownload.app.vault.VaultCipher
 import com.nodownload.app.vault.VaultCryptoTaskProgress
 import com.nodownload.app.vault.VaultMode
@@ -75,10 +76,10 @@ class RemoteWorkerRepository(
     @Volatile
     private var cachedVaultSalt: Pair<String, ByteArray>? = null
 
-    @Volatile
+    private val remoteKeyLock = Any()
+
     private var unlockedRemoteVaultKey: ByteArray? = null
 
-    @Volatile
     private var unlockedRemoteVaultKeyBase: String? = null
 
     private val _health = MutableStateFlow<RemoteHealth?>(null)
@@ -103,15 +104,20 @@ class RemoteWorkerRepository(
         return "$base/api/v1/vault/files/$fileId/stream"
     }
 
-    fun currentRemoteVaultKey(): ByteArray? = unlockedRemoteVaultKey?.copyOf()
+    fun currentRemoteVaultKey(): ByteArray? = synchronized(remoteKeyLock) {
+        unlockedRemoteVaultKey?.copyOf()
+    }
 
     fun clearRemoteVaultMemoryCache() {
         activeVaultPullJobs.values.forEach { it.cancel() }
         activeVaultPullJobs.clear()
         _vaultPullTasks.value = emptyMap()
-        unlockedRemoteVaultKey?.fill(0)
-        unlockedRemoteVaultKey = null
-        unlockedRemoteVaultKeyBase = null
+        synchronized(remoteKeyLock) {
+            unlockedRemoteVaultKey?.fill(0)
+            unlockedRemoteVaultKey = null
+            unlockedRemoteVaultKeyBase = null
+        }
+        RemotePrefixCache.clear()
         _vaultVideos.value = emptyList()
         _vaultTasks.value = emptyList()
         _vaultError.value = null
@@ -199,10 +205,14 @@ class RemoteWorkerRepository(
             return@withContext Result.failure(IllegalStateException("私密空间未解锁"))
         }
         val base = s.normalizedBaseUrl()
-        if (vaultRepository.mode.value == VaultMode.REAL && unlockedRemoteVaultKeyBase == base) {
-            unlockedRemoteVaultKey?.let { cached ->
-                if (cached.size == 32) {
-                    return@withContext Result.success(cached.copyOf())
+        if (vaultRepository.mode.value == VaultMode.REAL) {
+            synchronized(remoteKeyLock) {
+                if (unlockedRemoteVaultKeyBase == base) {
+                    unlockedRemoteVaultKey?.let { cached ->
+                        if (cached.size == 32) {
+                            return@withContext Result.success(cached.copyOf())
+                        }
+                    }
                 }
             }
         }
@@ -221,9 +231,11 @@ class RemoteWorkerRepository(
         val derived = vaultRepository.deriveRemoteVaultKey(salt, requireRealUnlocked = requireRealUnlocked)
             ?: return@withContext Result.failure(IllegalStateException("请先用 6 位 PIN 解锁一次私密空间以绑定远端派生密钥"))
         if (vaultRepository.mode.value == VaultMode.REAL) {
-            unlockedRemoteVaultKey?.fill(0)
-            unlockedRemoteVaultKey = derived.copyOf()
-            unlockedRemoteVaultKeyBase = base
+            synchronized(remoteKeyLock) {
+                unlockedRemoteVaultKey?.fill(0)
+                unlockedRemoteVaultKey = derived.copyOf()
+                unlockedRemoteVaultKeyBase = base
+            }
         }
         Result.success(derived)
     }

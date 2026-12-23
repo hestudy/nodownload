@@ -917,7 +917,7 @@ private fun RemoteVaultVideoCard(
                         consecutiveFailures = 0
                     } else {
                         consecutiveFailures++
-                        if (liveFrame == null && consecutiveFailures >= 2) {
+                        if (liveFrame == null && consecutiveFailures >= 3) {
                             previewFailed = true
                             return@LaunchedEffect
                         }

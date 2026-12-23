@@ -8,6 +8,10 @@
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
 
+# Keep custom MediaDataSource subclasses invoked across JNI by libmedia_jni
+-keep class com.nodownload.app.vault.RemoteHttpMediaDataSource { *; }
+-keep class com.nodownload.app.vault.EncryptedMediaDataSource { *; }
+
 # Keep OkHttp / Okio / transitive SnakeYAML
 -dontwarn okhttp3.**
 -dontwarn okio.**

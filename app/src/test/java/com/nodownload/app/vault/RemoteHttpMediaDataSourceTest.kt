@@ -148,6 +148,56 @@ class RemoteHttpMediaDataSourceTest {
     }
 
     @Test
+    fun truncatedRangeBlockIsNotCachedAndRetriesCleanly() {
+        RemotePrefixCache.clear()
+        val raw = ByteArray(40_000)
+        Random(123).nextBytes(raw)
+        val attempts = AtomicInteger(0)
+
+        val flakyClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val n = attempts.incrementAndGet()
+                val req = chain.request()
+                val range = req.header("Range").orEmpty()
+                val match = Regex("""bytes=(\d+)-(\d*)""").matchEntire(range)
+                val start = match?.groupValues?.get(1)?.toInt() ?: 0
+                val endRaw = match?.groupValues?.get(2)?.takeIf { it.isNotEmpty() }?.toInt()
+                val end = (endRaw ?: (raw.size - 1)).coerceAtMost(raw.size - 1)
+                // First request for block 1 returns truncated partial body; retry returns full block
+                val slice = if (start > 0 && n == 2) {
+                    raw.copyOfRange(start, start + 100)
+                } else {
+                    raw.copyOfRange(start, end + 1)
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes $start-$end/${raw.size}")
+                    .body(slice.toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val ds = RemoteHttpMediaDataSource(
+            url = "http://100.127.244.12:9830/api/v1/files/flaky/stream",
+            baseClient = flakyClient,
+            blockSize = 16 * 1024,
+            maxCachedBlocks = 4
+        )
+        try {
+            assertEquals(raw.size.toLong(), ds.size)
+            val buf = ByteArray(10_000)
+            assertEquals(10_000, ds.readAt(16_384L, buf, 0, 10_000))
+            assertArrayEquals(raw.copyOfRange(16_384, 26_384), buf)
+            assertEquals(3, attempts.get()) // block 0 + truncated block 1 + retried block 1
+        } finally {
+            ds.close()
+        }
+    }
+
+    @Test
     fun parseTotalLengthFromContentRange_handlesValidAndInvalidHeaders() {
         assertEquals(1024L, RemoteHttpMediaDataSource.parseTotalLengthFromContentRange("bytes 0-511/1024"))
         assertEquals(9876543210L, RemoteHttpMediaDataSource.parseTotalLengthFromContentRange("bytes 0-262143/9876543210"))

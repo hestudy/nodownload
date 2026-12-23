@@ -9,9 +9,11 @@ import android.graphics.Rect
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.util.Log
 import android.util.LruCache
 import com.nodownload.app.vault.EncryptedMediaDataSource
 import com.nodownload.app.vault.RemoteHttpMediaDataSource
+import com.nodownload.app.vault.RemotePrefixCache
 import com.nodownload.app.vault.VaultCipher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -227,6 +229,7 @@ class VideoFramePreviewEngine(context: Context) {
         memoryCache.snapshot().keys
             .filter { it.startsWith("vault_") }
             .forEach { memoryCache.remove(it) }
+        RemotePrefixCache.clear()
     }
 
     fun openRealtimeExtractor(
@@ -352,20 +355,40 @@ class VideoFramePreviewEngine(context: Context) {
             targetWidth: Int,
             targetHeight: Int
         ): Bitmap? {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(
-                    timeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    targetWidth,
-                    targetHeight
-                )
-            } else {
-                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { src ->
-                    val scaled = Bitmap.createScaledBitmap(src, targetWidth, targetHeight, true)
-                    if (scaled != src) src.recycle()
-                    scaled
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                val scaled = runCatching {
+                    retriever.getScaledFrameAtTime(
+                        timeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        targetWidth,
+                        targetHeight
+                    )
+                }.getOrNull()
+                if (scaled != null) return scaled
             }
+            // Fallback for vendor ROMs / codecs where getScaledFrameAtTime or OPTION_CLOSEST_SYNC returns null
+            val fallbackOptions = intArrayOf(
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                MediaMetadataRetriever.OPTION_PREVIOUS_SYNC
+            )
+            for (opt in fallbackOptions) {
+                val raw = runCatching { retriever.getFrameAtTime(timeUs, opt) }.getOrNull() ?: continue
+                val scaled = scalePreservingAspect(raw, targetWidth, targetHeight)
+                if (scaled !== raw) raw.recycle()
+                return scaled
+            }
+            return null
+        }
+
+        private fun scalePreservingAspect(src: Bitmap, maxW: Int, maxH: Int): Bitmap {
+            if (src.width <= maxW && src.height <= maxH) return src
+            val ratio = minOf(
+                maxW.toFloat() / src.width.coerceAtLeast(1).toFloat(),
+                maxH.toFloat() / src.height.coerceAtLeast(1).toFloat()
+            )
+            val dstW = (src.width * ratio).toInt().coerceAtLeast(1)
+            val dstH = (src.height * ratio).toInt().coerceAtLeast(1)
+            return Bitmap.createScaledBitmap(src, dstW, dstH, true)
         }
 
         private fun drawCenterCrop(canvas: Canvas, src: Bitmap, dst: Rect) {
@@ -407,8 +430,18 @@ class RealtimeFrameExtractor(
     @Volatile
     private var closed = false
     private val latestRequestSeq = AtomicLong(0L)
+    private var consecutiveExtractFailures = 0
 
     private val bucketCache = object : LruCache<Long, Bitmap>(28) {}
+
+    /**
+     * Pre-initializes [MediaMetadataRetriever] (parsing MP4 moov on the serial extractor thread)
+     * so subsequent scrubbing or long-press frame requests return immediately.
+     */
+    suspend fun warmUp(): Boolean = withContext(dispatcher) {
+        if (closed) return@withContext false
+        ensureRetriever() != null
+    }
 
     suspend fun probeDurationMs(): Long = withContext(dispatcher) {
         if (closed) return@withContext 0L
@@ -445,14 +478,31 @@ class RealtimeFrameExtractor(
             val sampleTimeUs = (bucket * safeBucketMs) * 1000L
             val bmp = runCatching {
                 VideoFramePreviewEngine.extractScaledFrame(r, sampleTimeUs, targetWidth, targetHeight)
+            }.onFailure { err ->
+                Log.w("RealtimeFrameExtractor", "Frame extraction failed at ${sampleTimeUs / 1000L}ms: ${err.message}")
             }.getOrNull()
             if (bmp != null && !closed) {
+                consecutiveExtractFailures = 0
                 synchronized(bucketCache) {
                     bucketCache.put(cacheKey, bmp)
+                }
+            } else if (!closed) {
+                consecutiveExtractFailures++
+                // Recover from a transiently poisoned native MediaMetadataRetriever (e.g. after a Mesh timeout)
+                if (consecutiveExtractFailures >= 2) {
+                    resetRetrieverLocked()
                 }
             }
             bmp
         }
+    }
+
+    private fun resetRetrieverLocked() {
+        runCatching { retriever?.release() }
+        runCatching { mediaDataSource?.close() }
+        retriever = null
+        mediaDataSource = null
+        consecutiveExtractFailures = 0
     }
 
     private fun ensureRetriever(): MediaMetadataRetriever? {
@@ -486,7 +536,8 @@ class RealtimeFrameExtractor(
             }
             retriever = r
             r
-        }.onFailure {
+        }.onFailure { err ->
+            Log.w("RealtimeFrameExtractor", "Failed to initialize MediaMetadataRetriever: ${err.message}")
             runCatching { mediaDataSource?.close() }
             mediaDataSource = null
         }.getOrNull()

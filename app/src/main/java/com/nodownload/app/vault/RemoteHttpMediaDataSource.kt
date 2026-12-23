@@ -11,6 +11,51 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
+ * Small in-memory raw prefix cache (up to 2 MiB per URL, max 2 URLs) shared between
+ * [EncryptedRemoteHttpDataSource] (ExoPlayer playback) and [RemoteHttpMediaDataSource]
+ * (MediaMetadataRetriever live frames). Eliminates duplicate HTTP Range fetches of the
+ * `NDVLT001` header and MP4 `moov` box when scrubbing or long-pressing during playback.
+ */
+object RemotePrefixCache {
+    const val MAX_PREFIX_BYTES = 2 * 1024 * 1024
+    private const val MAX_ENTRIES = 2
+
+    data class PrefixEntry(
+        val prefixBytes: ByteArray,
+        val totalRawSize: Long
+    )
+
+    private val entries = object : LinkedHashMap<String, PrefixEntry>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PrefixEntry>?): Boolean {
+            return size > MAX_ENTRIES
+        }
+    }
+
+    @Synchronized
+    fun put(url: String, prefixBytes: ByteArray, totalRawSize: Long) {
+        if (url.isBlank() || prefixBytes.isEmpty()) return
+        val capped = if (prefixBytes.size > MAX_PREFIX_BYTES) {
+            prefixBytes.copyOf(MAX_PREFIX_BYTES)
+        } else {
+            prefixBytes.copyOf()
+        }
+        val existing = entries[url]
+        if (existing != null && existing.prefixBytes.size >= capped.size && existing.totalRawSize >= totalRawSize) {
+            return
+        }
+        entries[url] = PrefixEntry(capped, totalRawSize)
+    }
+
+    @Synchronized
+    fun get(url: String): PrefixEntry? = entries[url]
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
+}
+
+/**
  * Android [MediaDataSource] backed by OkHttp HTTP Range requests with an in-memory block cache,
  * allowing [android.media.MediaMetadataRetriever] to extract live keyframes from both plaintext
  * remote router videos and AES-256-CTR (`NDVLT001`) encrypted remote vault videos with zero
@@ -22,12 +67,13 @@ class RemoteHttpMediaDataSource(
     private val headers: Map<String, String> = emptyMap(),
     private val vaultKeyBytes: ByteArray? = null,
     private val blockSize: Int = DEFAULT_BLOCK_SIZE,
-    private val maxCachedBlocks: Int = DEFAULT_MAX_CACHED_BLOCKS
+    private val maxCachedBlocks: Int = DEFAULT_MAX_CACHED_BLOCKS,
+    private val useSharedPrefixCache: Boolean = true
 ) : MediaDataSource() {
 
     private val client: OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val isEncrypted: Boolean = vaultKeyBytes != null
@@ -39,12 +85,21 @@ class RemoteHttpMediaDataSource(
     private var rawFileSize: Long = -1L
     private var plaintextLength: Long = -1L
     private var vaultHeader: VaultCipher.EncryptedFileHeader? = null
+    private var sharedPrefix: RemotePrefixCache.PrefixEntry? = null
 
     @Volatile
     private var closed: Boolean = false
 
     @Volatile
     private var activeCall: Call? = null
+
+    // Pin initial blocks (header + MP4 moov) so repeated mdat keyframe seeks never evict them
+    private val pinnedPrefixBlockLimit: Long = if (maxCachedBlocks >= 8) {
+        (PINNED_PREFIX_BYTES / blockSize.toLong()).coerceAtLeast(1L).coerceAtMost((maxCachedBlocks / 3).toLong())
+    } else {
+        0L
+    }
+    private val pinnedBlocks = HashMap<Long, ByteArray>()
 
     // Access-ordered LRU block cache so MP4 moov/stbl parsing & adjacent reads avoid repeated RTTs
     private val blockCache = object : LinkedHashMap<Long, ByteArray>(16, 0.75f, true) {
@@ -106,7 +161,9 @@ class RemoteHttpMediaDataSource(
         runCatching { activeCall?.cancel() }
         activeCall = null
         synchronized(this) {
+            pinnedBlocks.clear()
             blockCache.clear()
+            sharedPrefix = null
         }
     }
 
@@ -114,9 +171,17 @@ class RemoteHttpMediaDataSource(
         if (initialized) return
         if (closed) throw IOException("RemoteHttpMediaDataSource closed")
 
-        // Fetch block 0 in a single RTT: gives Content-Range total size, block 0 bytes, and NDVLT001 header
-        val block0 = fetchRangeBlock(0L)
-            ?: throw IOException("Failed to fetch initial remote media range")
+        val cached = if (useSharedPrefixCache) RemotePrefixCache.get(url) else null
+        val block0 = if (cached != null && cached.totalRawSize > 0L && cached.prefixBytes.size >= minOf(blockSize.toLong(), cached.totalRawSize).toInt()) {
+            sharedPrefix = cached
+            rawFileSize = cached.totalRawSize
+            val len = minOf(blockSize.toLong(), cached.prefixBytes.size.toLong()).toInt()
+            cached.prefixBytes.copyOfRange(0, len)
+        } else {
+            // Fetch block 0 in a single RTT: gives Content-Range total size, block 0 bytes, and NDVLT001 header
+            fetchRangeBlockWithRetry(0L)
+                ?: throw IOException("Failed to fetch initial remote media range")
+        }
 
         val resolvedRawSize = if (rawFileSize < 0L) block0.size.toLong() else rawFileSize
 
@@ -132,15 +197,67 @@ class RemoteHttpMediaDataSource(
             plaintextLength = resolvedRawSize
         }
         rawFileSize = resolvedRawSize
-        blockCache[0L] = block0
+        cacheBlock(0L, block0)
         initialized = true
     }
 
+    private fun cacheBlock(blockIndex: Long, data: ByteArray) {
+        if (blockIndex < pinnedPrefixBlockLimit) {
+            pinnedBlocks[blockIndex] = data
+        } else {
+            blockCache[blockIndex] = data
+        }
+    }
+
     private fun getOrFetchBlock(blockIndex: Long): ByteArray? {
+        pinnedBlocks[blockIndex]?.let { return it }
         blockCache[blockIndex]?.let { return it }
-        val fetched = fetchRangeBlock(blockIndex) ?: return null
-        blockCache[blockIndex] = fetched
+
+        // Check shared prefix cache populated by playback before issuing a network Range request
+        val prefix = sharedPrefix ?: if (useSharedPrefixCache) RemotePrefixCache.get(url)?.also { sharedPrefix = it } else null
+        if (prefix != null) {
+            val startLong = blockIndex * blockSize.toLong()
+            val expectedEnd = if (rawFileSize > 0L) {
+                minOf(startLong + blockSize.toLong(), rawFileSize)
+            } else {
+                startLong + blockSize.toLong()
+            }
+            if (startLong >= 0L && expectedEnd <= prefix.prefixBytes.size.toLong() && expectedEnd > startLong) {
+                val slice = prefix.prefixBytes.copyOfRange(startLong.toInt(), expectedEnd.toInt())
+                cacheBlock(blockIndex, slice)
+                return slice
+            }
+        }
+
+        val fetched = fetchRangeBlockWithRetry(blockIndex) ?: return null
+        cacheBlock(blockIndex, fetched)
         return fetched
+    }
+
+    private fun fetchRangeBlockWithRetry(blockIndex: Long): ByteArray? {
+        var lastError: Throwable? = null
+        for (attempt in 0 until MAX_BLOCK_ATTEMPTS) {
+            if (closed) return null
+            try {
+                return fetchRangeBlock(blockIndex)
+            } catch (httpErr: HttpStatusException) {
+                // Non-retryable HTTP status codes (401, 404, 416, 5xx) fail immediately
+                throw httpErr
+            } catch (ioe: IOException) {
+                if (closed) return null
+                lastError = ioe
+                if (attempt + 1 < MAX_BLOCK_ATTEMPTS) {
+                    try {
+                        Thread.sleep(150L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
+                    }
+                }
+            }
+        }
+        if (lastError != null) throw lastError
+        return null
     }
 
     private fun fetchRangeBlock(blockIndex: Long): ByteArray? {
@@ -169,7 +286,7 @@ class RemoteHttpMediaDataSource(
             call.execute().use { resp ->
                 if (closed) return null
                 if (resp.code != 200 && resp.code != 206) {
-                    throw IOException("Remote media range HTTP ${resp.code}")
+                    throw HttpStatusException(resp.code, "Remote media range HTTP ${resp.code}")
                 }
 
                 // Parse total file length from Content-Range (206) or Content-Length (200)
@@ -189,11 +306,22 @@ class RemoteHttpMediaDataSource(
                     skipFully(bodyStream, start)
                 }
 
-                val expected = (end - start + 1L).toInt().coerceAtMost(blockSize)
+                val resolvedEnd = if (rawFileSize > 0L) {
+                    minOf(end, rawFileSize - 1L)
+                } else {
+                    end
+                }
+                val expected = (resolvedEnd - start + 1L).toInt().coerceAtMost(blockSize).coerceAtLeast(0)
+                if (expected == 0) return null
+
                 val data = readUpTo(bodyStream, expected)
                 // If server ignored Range (200) on a large file, cancel immediately after reading the block
                 if (resp.code == 200 && rawFileSize > start + data.size) {
                     call.cancel()
+                }
+                // Guard against caching truncated partial responses on transient disconnects
+                if (!closed && rawFileSize > 0L && data.size < expected) {
+                    throw IOException("Truncated remote range block $blockIndex: got ${data.size}/$expected bytes")
                 }
                 data
             }
@@ -211,27 +339,36 @@ class RemoteHttpMediaDataSource(
         val ks = keySpec ?: return
         val hdr = vaultHeader ?: return
 
-        if (position != cipherPosition) {
-            val blockIndex = position / 16L
-            val intraBlockOffset = (position % 16L).toInt()
-            val counterIv = VaultCipher.computeCtrIv(hdr.baseIv, blockIndex)
-            c.init(Cipher.DECRYPT_MODE, ks, IvParameterSpec(counterIv))
-            if (intraBlockOffset > 0) {
-                c.update(ByteArray(intraBlockOffset))
+        try {
+            if (position != cipherPosition) {
+                val blockIndex = position / 16L
+                val intraBlockOffset = (position % 16L).toInt()
+                val counterIv = VaultCipher.computeCtrIv(hdr.baseIv, blockIndex)
+                c.init(Cipher.DECRYPT_MODE, ks, IvParameterSpec(counterIv))
+                if (intraBlockOffset > 0) {
+                    c.update(ByteArray(intraBlockOffset))
+                }
+                cipherPosition = position
             }
-            cipherPosition = position
-        }
 
-        val plain = c.update(buffer, offset, length)
-        if (plain != null && plain.isNotEmpty()) {
-            System.arraycopy(plain, 0, buffer, offset, minOf(plain.size, length))
+            val plain = c.update(buffer, offset, length)
+            if (plain != null && plain.isNotEmpty()) {
+                System.arraycopy(plain, 0, buffer, offset, minOf(plain.size, length))
+            }
+            cipherPosition += length
+        } catch (t: Throwable) {
+            cipherPosition = -1L
+            throw t
         }
-        cipherPosition += length
     }
 
+    private class HttpStatusException(val statusCode: Int, message: String) : IOException(message)
+
     companion object {
-        const val DEFAULT_BLOCK_SIZE = 256 * 1024 // 256 KB per cached range block
-        const val DEFAULT_MAX_CACHED_BLOCKS = 24  // 6 MB max cache per extractor
+        const val DEFAULT_BLOCK_SIZE = 128 * 1024 // 128 KB per cached range block (fast keyframe seeks over Mesh)
+        const val DEFAULT_MAX_CACHED_BLOCKS = 48  // 6 MB max LRU cache per extractor
+        private const val PINNED_PREFIX_BYTES = 1024 * 1024L // Pin first 1 MB (header + moov)
+        private const val MAX_BLOCK_ATTEMPTS = 2
 
         internal fun parseTotalLengthFromContentRange(header: String?): Long? {
             if (header.isNullOrBlank()) return null
