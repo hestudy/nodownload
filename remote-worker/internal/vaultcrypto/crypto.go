@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 )
 
 const (
@@ -60,6 +61,11 @@ func DeriveKeyPBKDF2SHA256(password, salt []byte, iter, keyLen int) []byte {
 // EncryptFileToVault streams srcPath into dstPath using NDVLT001 (AES-256-CTR),
 // byte-for-byte compatible with Android VaultCipher.encryptStreamToFile.
 func EncryptFileToVault(srcPath, dstPath string, key []byte) (int64, error) {
+	return EncryptFileToVaultWithProgress(srcPath, dstPath, key, nil)
+}
+
+// EncryptFileToVaultWithProgress encrypts srcPath into dstPath while emitting periodic byte progress.
+func EncryptFileToVaultWithProgress(srcPath, dstPath string, key []byte, onProgress func(done, total int64)) (int64, error) {
 	if len(key) != 32 {
 		return 0, fmt.Errorf("vault key must be 32 bytes, got %d", len(key))
 	}
@@ -74,6 +80,7 @@ func EncryptFileToVault(srcPath, dstPath string, key []byte) (int64, error) {
 		return 0, err
 	}
 	plainLen := uint64(fi.Size())
+	totalPlain := fi.Size()
 
 	var baseIV [16]byte
 	if _, err := io.ReadFull(rand.Reader, baseIV[:]); err != nil {
@@ -104,9 +111,18 @@ func EncryptFileToVault(srcPath, dstPath string, key []byte) (int64, error) {
 		return 0, err
 	}
 
-	inBuf := make([]byte, 64*1024)
-	outBuf := make([]byte, 64*1024)
+	inBuf := make([]byte, 256*1024)
+	outBuf := make([]byte, 256*1024)
 	var totalWritten int64 = HeaderSize
+	var processed int64
+	lastReport := time.Time{}
+	reportedFinal := false
+	if onProgress != nil {
+		onProgress(0, totalPlain)
+		if totalPlain == 0 {
+			reportedFinal = true
+		}
+	}
 
 	for {
 		n, rErr := src.Read(inBuf)
@@ -116,6 +132,14 @@ func EncryptFileToVault(srcPath, dstPath string, key []byte) (int64, error) {
 				return 0, wErr
 			}
 			totalWritten += int64(n)
+			processed += int64(n)
+			if onProgress != nil && (time.Since(lastReport) >= 100*time.Millisecond || processed >= totalPlain) {
+				lastReport = time.Now()
+				onProgress(processed, totalPlain)
+				if processed >= totalPlain {
+					reportedFinal = true
+				}
+			}
 		}
 		if rErr != nil {
 			if errors.Is(rErr, io.EOF) {
@@ -133,6 +157,9 @@ func EncryptFileToVault(srcPath, dstPath string, key []byte) (int64, error) {
 	}
 	if err := os.Rename(tmpDst, dstPath); err != nil {
 		return 0, err
+	}
+	if onProgress != nil && !reportedFinal {
+		onProgress(totalPlain, totalPlain)
 	}
 	return totalWritten, nil
 }

@@ -6,20 +6,25 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.util.LruCache
 import com.nodownload.app.vault.EncryptedMediaDataSource
+import com.nodownload.app.vault.RemoteHttpMediaDataSource
 import com.nodownload.app.vault.VaultCipher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 data class TileRect(
     val x: Int,
@@ -234,6 +239,21 @@ class VideoFramePreviewEngine(context: Context) {
         vaultKeyBytes = vaultKeyBytes
     )
 
+    fun openRemoteRealtimeExtractor(
+        streamUrl: String,
+        headers: Map<String, String>,
+        okHttpClient: OkHttpClient,
+        isEncryptedVault: Boolean,
+        vaultKeyBytes: ByteArray?
+    ): RealtimeFrameExtractor = RealtimeFrameExtractor(
+        file = null,
+        remoteStreamUrl = streamUrl,
+        remoteHeaders = headers,
+        okHttpClient = okHttpClient,
+        isEncryptedVault = isEncryptedVault,
+        vaultKeyBytes = vaultKeyBytes
+    )
+
     private fun generateSpriteSheet(
         file: File,
         hintDurationMs: Long,
@@ -366,63 +386,128 @@ class VideoFramePreviewEngine(context: Context) {
 }
 
 /**
- * Plan A fallback: single persistent MediaMetadataRetriever on a dedicated serial thread
- * for immediate scrubbing frames while the Sprite Sheet is still generating.
+ * Plan A fallback & live-frame engine: single persistent MediaMetadataRetriever on a dedicated
+ * serial thread supporting local files (plaintext or AES-256-CTR vault) AND remote HTTP Range
+ * streams (plaintext or AES-256-CTR remote vault).
  */
 class RealtimeFrameExtractor(
-    private val file: File,
-    private val isEncryptedVault: Boolean,
-    private val vaultKeyBytes: ByteArray?
+    private val file: File? = null,
+    private val remoteStreamUrl: String? = null,
+    private val remoteHeaders: Map<String, String> = emptyMap(),
+    private val okHttpClient: OkHttpClient? = null,
+    private val isEncryptedVault: Boolean = false,
+    private val vaultKeyBytes: ByteArray? = null
 ) : Closeable {
 
     private val executor = Executors.newSingleThreadExecutor()
     private val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
     private var retriever: MediaMetadataRetriever? = null
-    private var encSource: EncryptedMediaDataSource? = null
+    @Volatile
+    private var mediaDataSource: MediaDataSource? = null
+    @Volatile
     private var closed = false
+    private val latestRequestSeq = AtomicLong(0L)
 
-    private val bucketCache = object : LruCache<Long, Bitmap>(24) {}
+    private val bucketCache = object : LruCache<Long, Bitmap>(28) {}
 
-    suspend fun extractFrameAt(positionMs: Long): Bitmap? = withContext(dispatcher) {
-        if (closed) return@withContext null
-        val bucket = (positionMs.coerceAtLeast(0L) / 2000L)
-        bucketCache.get(bucket)?.let { return@withContext it }
+    suspend fun probeDurationMs(): Long = withContext(dispatcher) {
+        if (closed) return@withContext 0L
+        val r = ensureRetriever() ?: return@withContext 0L
+        runCatching {
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        }.getOrDefault(0L)
+    }
 
-        val r = ensureRetriever() ?: return@withContext null
-        val bmp = runCatching {
-            VideoFramePreviewEngine.extractScaledFrame(r, bucket * 2_000_000L, 320, 180)
-        }.getOrNull()
-        if (bmp != null) {
-            bucketCache.put(bucket, bmp)
+    suspend fun extractFrameAt(
+        positionMs: Long,
+        bucketMs: Long = 2000L,
+        targetWidth: Int = 320,
+        targetHeight: Int = 180
+    ): Bitmap? {
+        if (closed) return null
+        val safeBucketMs = bucketMs.coerceAtLeast(250L)
+        val bucket = positionMs.coerceAtLeast(0L) / safeBucketMs
+        val cacheKey = (bucket shl 16) xor (safeBucketMs and 0xFFFFL)
+        synchronized(bucketCache) {
+            bucketCache.get(cacheKey)
+        }?.let { return it }
+
+        val reqSeq = latestRequestSeq.incrementAndGet()
+        return withContext(dispatcher) {
+            if (closed || !isActive || reqSeq != latestRequestSeq.get()) return@withContext null
+            synchronized(bucketCache) {
+                bucketCache.get(cacheKey)
+            }?.let { return@withContext it }
+
+            val r = ensureRetriever() ?: return@withContext null
+            if (closed || !isActive || reqSeq != latestRequestSeq.get()) return@withContext null
+
+            val sampleTimeUs = (bucket * safeBucketMs) * 1000L
+            val bmp = runCatching {
+                VideoFramePreviewEngine.extractScaledFrame(r, sampleTimeUs, targetWidth, targetHeight)
+            }.getOrNull()
+            if (bmp != null && !closed) {
+                synchronized(bucketCache) {
+                    bucketCache.put(cacheKey, bmp)
+                }
+            }
+            bmp
         }
-        bmp
     }
 
     private fun ensureRetriever(): MediaMetadataRetriever? {
+        if (closed) return null
         retriever?.let { return it }
         return runCatching {
             val r = MediaMetadataRetriever()
-            if (isEncryptedVault && vaultKeyBytes != null) {
-                val src = EncryptedMediaDataSource(file, vaultKeyBytes)
-                encSource = src
-                r.setDataSource(src)
-            } else {
-                r.setDataSource(file.absolutePath)
+            when {
+                !remoteStreamUrl.isNullOrBlank() && okHttpClient != null -> {
+                    val src = RemoteHttpMediaDataSource(
+                        url = remoteStreamUrl,
+                        baseClient = okHttpClient,
+                        headers = remoteHeaders,
+                        vaultKeyBytes = if (isEncryptedVault) vaultKeyBytes else null
+                    )
+                    mediaDataSource = src
+                    r.setDataSource(src)
+                }
+                file != null && isEncryptedVault && vaultKeyBytes != null -> {
+                    val src = EncryptedMediaDataSource(file, vaultKeyBytes)
+                    mediaDataSource = src
+                    r.setDataSource(src)
+                }
+                file != null -> {
+                    r.setDataSource(file.absolutePath)
+                }
+                else -> {
+                    r.release()
+                    return null
+                }
             }
             retriever = r
             r
+        }.onFailure {
+            runCatching { mediaDataSource?.close() }
+            mediaDataSource = null
         }.getOrNull()
     }
 
     override fun close() {
         closed = true
-        executor.execute {
-            runCatching { retriever?.release() }
-            runCatching { encSource?.close() }
-            retriever = null
-            encSource = null
-            bucketCache.evictAll()
-            executor.shutdown()
+        latestRequestSeq.incrementAndGet()
+        // Immediately close remote/local MediaDataSource to abort any blocking HTTP range read
+        runCatching { mediaDataSource?.close() }
+        runCatching {
+            executor.execute {
+                runCatching { retriever?.release() }
+                runCatching { mediaDataSource?.close() }
+                retriever = null
+                mediaDataSource = null
+                synchronized(bucketCache) {
+                    bucketCache.evictAll()
+                }
+                executor.shutdown()
+            }
         }
     }
 }

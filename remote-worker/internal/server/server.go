@@ -225,6 +225,10 @@ func (s *Server) handleFileByID(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusNotFound, "file not found")
 					return
 				}
+				if errors.Is(err, worker.ErrImportInProgress) {
+					writeError(w, http.StatusConflict, err.Error())
+					return
+				}
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -292,7 +296,12 @@ func (s *Server) serveFileStream(w http.ResponseWriter, r *http.Request, id stri
 }
 
 func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request, id string) {
-	thumbPath := s.manager.ThumbnailPath(id)
+	rf := s.manager.GetFile(id)
+	if rf == nil {
+		writeError(w, http.StatusNotFound, "thumbnail unavailable")
+		return
+	}
+	thumbPath := s.manager.ThumbnailPath(rf.ID)
 	f, err := os.Open(thumbPath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "thumbnail unavailable")
@@ -398,15 +407,34 @@ func (s *Server) handleVaultFileByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/vault/import/"), "/")
+	if rest == "" {
+		writeError(w, http.StatusNotFound, "file id required")
+		return
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) == 2 && parts[1] == "progress" {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		p := s.manager.GetVaultImportProgress(parts[0])
+		if p == nil {
+			writeError(w, http.StatusNotFound, "no active import progress")
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
+		return
+	}
+	if len(parts) != 1 {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	fileID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/vault/import/"), "/")
-	if fileID == "" {
-		writeError(w, http.StatusNotFound, "file id required")
-		return
-	}
+	fileID := parts[0]
 	body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "failed to read body")
@@ -432,6 +460,10 @@ func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		if errors.Is(err, worker.ErrImportInProgress) {
+			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())

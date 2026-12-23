@@ -160,6 +160,10 @@ fun NoDownloadApp(
     val remoteVaultFreeBytes by remoteWorkerRepository.vaultFreeBytes.collectAsState()
     val remoteVaultPullTasksMap by remoteWorkerRepository.vaultPullTasks.collectAsState()
     val remoteVaultPullTasks = remember(remoteVaultPullTasksMap) { remoteVaultPullTasksMap.values.toList() }
+    val localVaultCryptoTasksMap by vaultRepository.cryptoTasks.collectAsState()
+    val localVaultCryptoTasks = remember(localVaultCryptoTasksMap) { localVaultCryptoTasksMap.values.toList() }
+    val remoteVaultImportTasksMap by remoteWorkerRepository.vaultImportTasks.collectAsState()
+    val remoteVaultImportTasks = remember(remoteVaultImportTasksMap) { remoteVaultImportTasksMap.values.toList() }
 
     var destination by remember { mutableStateOf(AppDestination.BROWSER) }
     var showSnifferSheet by remember { mutableStateOf(false) }
@@ -450,6 +454,13 @@ fun NoDownloadApp(
                             remoteFiles = remoteFiles,
                             remoteError = remoteError,
                             remoteFreeBytes = remoteHealth?.freeSpaceBytes,
+                            localCryptoTasks = localVaultCryptoTasks.filter {
+                                it.operation == com.nodownload.app.vault.CryptoOperationType.ENCRYPT_TO_LOCAL_VAULT
+                            },
+                            remoteCryptoTasks = remoteVaultImportTasks,
+                            okHttpClient = okHttpClient,
+                            remoteStreamUrlProvider = { rf -> remoteWorkerRepository.streamUrlFor(rf.id) },
+                            remoteHeadersProvider = { remoteWorkerRepository.authHeaders() },
                             onOpenRemoteSettings = { showRemoteSettingsSheet = true },
                             onRefreshRemoteFiles = {
                                 remoteWorkerRepository.refreshFilesAsync()
@@ -573,6 +584,11 @@ fun NoDownloadApp(
                 remoteVaultError = remoteVaultError,
                 remoteVaultFreeBytes = remoteVaultFreeBytes,
                 remoteVaultPullTasks = remoteVaultPullTasks,
+                cryptoTasks = localVaultCryptoTasks,
+                okHttpClient = okHttpClient,
+                remoteVaultStreamUrlProvider = { rv -> remoteWorkerRepository.vaultStreamUrlFor(rv.id) },
+                remoteHeadersProvider = { remoteWorkerRepository.authHeaders() },
+                remoteVaultKeyProvider = { remoteWorkerRepository.currentRemoteVaultKey() },
                 onRefreshRemoteVault = {
                     scope.launch { remoteWorkerRepository.refreshRemoteVault(vaultRepository) }
                 },

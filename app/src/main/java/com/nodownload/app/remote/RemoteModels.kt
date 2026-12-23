@@ -145,6 +145,14 @@ data class RemoteVaultVideo(
     val addedAt: Long = 0L
 )
 
+data class RemoteVaultImportProgressResponse(
+    val fileId: String,
+    val bytesProcessed: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long = 0L,
+    val done: Boolean = false
+)
+
 data class RemoteVaultPullProgress(
     val videoId: String,
     val title: String,

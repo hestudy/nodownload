@@ -18,7 +18,10 @@ import (
 	"github.com/nodownload/remote-worker/internal/vaultcrypto"
 )
 
-var validVaultIDRegex = regexp.MustCompile(`^[a-fA-F0-9]{12,64}$`)
+var (
+	validVaultIDRegex   = regexp.MustCompile(`^[a-fA-F0-9]{12,64}$`)
+	ErrImportInProgress = errors.New("file is already being imported to vault")
+)
 
 type vaultPlainMetadata struct {
 	ID              string `json:"id"`
@@ -169,6 +172,8 @@ func (m *Manager) DeleteVaultFile(id string) error {
 	if !validVaultIDRegex.MatchString(id) {
 		return os.ErrNotExist
 	}
+	m.vaultMu.Lock()
+	defer m.vaultMu.Unlock()
 	encPath := filepath.Join(m.vaultBlobsDir(), id+".enc")
 	metaPath := filepath.Join(m.vaultBlobsDir(), id+".meta.enc")
 	if _, err := os.Stat(encPath); errors.Is(err, os.ErrNotExist) {
@@ -179,6 +184,14 @@ func (m *Manager) DeleteVaultFile(id string) error {
 }
 
 func (m *Manager) EncryptMp4ToVault(plainMp4Path, title string, key []byte) (*VaultEncryptedFile, error) {
+	return m.EncryptMp4ToVaultWithProgress(plainMp4Path, title, key, nil)
+}
+
+func (m *Manager) EncryptMp4ToVaultWithProgress(
+	plainMp4Path, title string,
+	key []byte,
+	onProgress func(done, total int64),
+) (*VaultEncryptedFile, error) {
 	if len(key) != 32 {
 		return nil, errors.New("invalid vault key length")
 	}
@@ -200,7 +213,7 @@ func (m *Manager) EncryptMp4ToVault(plainMp4Path, title string, key []byte) (*Va
 	encPath := filepath.Join(blobsDir, id+".enc")
 	metaPath := filepath.Join(blobsDir, id+".meta.enc")
 
-	encSize, err := vaultcrypto.EncryptFileToVault(plainMp4Path, encPath, key)
+	encSize, err := vaultcrypto.EncryptFileToVaultWithProgress(plainMp4Path, encPath, key, onProgress)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt video to vault: %w", err)
 	}
@@ -248,6 +261,17 @@ func (m *Manager) EncryptMp4ToVault(plainMp4Path, title string, key []byte) (*Va
 	}, nil
 }
 
+func (m *Manager) GetVaultImportProgress(fileID string) *VaultImportProgress {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p := m.importProgress[fileID]
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
 // ImportPublicFileToVault encrypts an existing public router video into the encrypted vault
 // and removes the plaintext public copy.
 func (m *Manager) ImportPublicFileToVault(fileID string, key []byte) (*VaultEncryptedFile, error) {
@@ -263,7 +287,50 @@ func (m *Manager) ImportPublicFileToVault(fileID string, key []byte) (*VaultEncr
 		return nil, os.ErrNotExist
 	}
 
-	vf, err := m.EncryptMp4ToVault(rf.FilePath, rf.Title, key)
+	m.mu.Lock()
+	if _, active := m.importProgress[fileID]; active {
+		m.mu.Unlock()
+		return nil, ErrImportInProgress
+	}
+	m.importProgress[fileID] = &VaultImportProgress{
+		FileID:     fileID,
+		TotalBytes: rf.SizeBytes,
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.importProgress, fileID)
+		m.mu.Unlock()
+	}()
+
+	lastAt := time.Now()
+	var lastBytes int64
+	vf, err := m.EncryptMp4ToVaultWithProgress(rf.FilePath, rf.Title, key, func(done, total int64) {
+		now := time.Now()
+		elapsed := now.Sub(lastAt)
+		var speed int64
+		if elapsed >= 120*time.Millisecond {
+			delta := done - lastBytes
+			if delta < 0 {
+				delta = 0
+			}
+			speed = int64(float64(delta) / elapsed.Seconds())
+			lastAt = now
+			lastBytes = done
+		}
+		m.mu.Lock()
+		if p, ok := m.importProgress[fileID]; ok {
+			p.BytesProcessed = done
+			if total > 0 {
+				p.TotalBytes = total
+			}
+			if speed > 0 {
+				p.SpeedBytesPerSec = speed
+			}
+			p.Done = total > 0 && done >= total
+		}
+		m.mu.Unlock()
+	})
 	if err != nil {
 		return nil, err
 	}

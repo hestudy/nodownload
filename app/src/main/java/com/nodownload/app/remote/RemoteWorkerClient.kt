@@ -28,6 +28,13 @@ class RemoteWorkerClient(
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    // Long-running router-side encryption (large files on USB storage) needs an extended read timeout
+    private val longOpClient: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.MINUTES)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
     suspend fun checkHealth(baseUrl: String, token: String): Result<RemoteHealth> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -241,12 +248,30 @@ class RemoteWorkerClient(
         runCatching {
             val url = "${normalizeUrl(baseUrl)}/api/v1/vault/import/$fileId"
             val body = JSONObject().put("vaultKeyB64", vaultKeyB64).toString().toRequestBody(JSON_MEDIA_TYPE)
-            val o = executeJson(newRequest(url, token).post(body).build())
+            val o = executeJson(newRequest(url, token).post(body).build(), httpClient = longOpClient)
             RemoteVaultEncryptedFile(
                 id = o.optString("id"),
                 encSizeBytes = o.optLong("encSizeBytes", 0L),
                 metaEncB64 = o.optString("metaEncB64", ""),
                 addedAt = o.optLong("addedAt", 0L)
+            )
+        }
+    }
+
+    suspend fun getVaultImportProgress(
+        baseUrl: String,
+        token: String,
+        fileId: String
+    ): Result<RemoteVaultImportProgressResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/vault/import/$fileId/progress"
+            val o = executeJson(newRequest(url, token).get().build())
+            RemoteVaultImportProgressResponse(
+                fileId = o.optString("fileId", fileId),
+                bytesProcessed = o.optLong("bytesProcessed", 0L),
+                totalBytes = o.optLong("totalBytes", 0L),
+                speedBytesPerSec = o.optLong("speedBytesPerSec", 0L),
+                done = o.optBoolean("done", false)
             )
         }
     }
@@ -278,8 +303,8 @@ class RemoteWorkerClient(
         return b
     }
 
-    private fun executeJson(request: Request): JSONObject {
-        client.newCall(request).execute().use { resp ->
+    private fun executeJson(request: Request, httpClient: OkHttpClient = client): JSONObject {
+        httpClient.newCall(request).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val serverMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()

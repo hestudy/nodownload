@@ -2,7 +2,9 @@ package com.nodownload.app.remote
 
 import android.util.Base64
 import com.nodownload.app.sniffer.DetectedMedia
+import com.nodownload.app.vault.CryptoOperationType
 import com.nodownload.app.vault.VaultCipher
+import com.nodownload.app.vault.VaultCryptoTaskProgress
 import com.nodownload.app.vault.VaultMode
 import com.nodownload.app.vault.VaultRepository
 import com.nodownload.app.vault.VaultVideo
@@ -12,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,7 +37,8 @@ data class LocalFallbackPayload(
 
 class RemoteWorkerRepository(
     val settingsStore: RemoteSettingsStore,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val importPollIntervalMs: Long = 350L
 ) {
     private val client = RemoteWorkerClient(okHttpClient)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -62,7 +66,11 @@ class RemoteWorkerRepository(
     private val _vaultPullTasks = MutableStateFlow<Map<String, RemoteVaultPullProgress>>(emptyMap())
     val vaultPullTasks: StateFlow<Map<String, RemoteVaultPullProgress>> = _vaultPullTasks.asStateFlow()
 
+    private val _vaultImportTasks = MutableStateFlow<Map<String, VaultCryptoTaskProgress>>(emptyMap())
+    val vaultImportTasks: StateFlow<Map<String, VaultCryptoTaskProgress>> = _vaultImportTasks.asStateFlow()
+
     private val activeVaultPullJobs = ConcurrentHashMap<String, Job>()
+    private val activeVaultImportIds = ConcurrentHashMap<String, Boolean>()
 
     @Volatile
     private var cachedVaultSalt: Pair<String, ByteArray>? = null
@@ -275,20 +283,79 @@ class RemoteWorkerRepository(
     suspend fun hidePublicRemoteFileToRemoteVault(
         file: RemoteFile,
         vaultRepository: VaultRepository
-    ): Result<Unit> {
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         val s = settings.value
-        if (!s.isConfigured) return Result.failure(IllegalStateException("未配置软路由"))
-        val key = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = false)
-            .getOrElse { return Result.failure(it) }
-        return try {
-            val keyB64 = Base64.encodeToString(key, Base64.NO_WRAP)
-            val res = client.importPublicFileToVault(s.normalizedBaseUrl(), s.token, file.id, keyB64)
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        // Atomically claim file.id BEFORE suspending on network I/O to eliminate TOCTOU duplicate imports
+        if (activeVaultImportIds.putIfAbsent(file.id, true) != null) {
+            return@withContext Result.failure(IllegalStateException("该视频正在软路由端加密入库中"))
+        }
+
+        val base = s.normalizedBaseUrl()
+        _vaultImportTasks.update {
+            it + (
+                file.id to VaultCryptoTaskProgress(
+                    id = file.id,
+                    title = file.title,
+                    operation = CryptoOperationType.ENCRYPT_TO_REMOTE_VAULT,
+                    bytesProcessed = 0L,
+                    totalBytes = file.sizeBytes.coerceAtLeast(0L),
+                    stageLabel = "软路由端 AES-256 加密入库中…",
+                    isIndeterminate = true
+                )
+            )
+        }
+
+        var key: ByteArray? = null
+        var pollJob: Job? = null
+        return@withContext try {
+            val resolvedKey = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = false)
+                .getOrElse { return@withContext Result.failure(it) }
+            key = resolvedKey
+
+            pollJob = scope.launch {
+                var notFoundCount = 0
+                while (true) {
+                    delay(importPollIntervalMs)
+                    val progressRes = client.getVaultImportProgress(base, s.token, file.id)
+                    progressRes.onSuccess { p ->
+                        notFoundCount = 0
+                        val total = p.totalBytes.takeIf { it > 0L } ?: file.sizeBytes.coerceAtLeast(0L)
+                        _vaultImportTasks.update { cur ->
+                            if (!cur.containsKey(file.id)) cur else cur + (
+                                file.id to VaultCryptoTaskProgress(
+                                    id = file.id,
+                                    title = file.title,
+                                    operation = CryptoOperationType.ENCRYPT_TO_REMOTE_VAULT,
+                                    bytesProcessed = p.bytesProcessed,
+                                    totalBytes = total,
+                                    speedBytesPerSec = p.speedBytesPerSec,
+                                    stageLabel = "软路由端 AES-256-CTR 加密中",
+                                    isIndeterminate = total <= 0L
+                                )
+                            )
+                        }
+                    }.onFailure { err ->
+                        if (err is RemoteApiException && err.statusCode == 404) {
+                            // Older router without /progress endpoint or not yet registered
+                            notFoundCount++
+                            if (notFoundCount >= 5) return@launch
+                        }
+                    }
+                }
+            }
+
+            val keyB64 = Base64.encodeToString(resolvedKey, Base64.NO_WRAP)
+            val res = client.importPublicFileToVault(base, s.token, file.id, keyB64)
             if (res.isSuccess) {
                 refreshFiles()
             }
             res.map { Unit }
         } finally {
-            key.fill(0)
+            pollJob?.cancel()
+            activeVaultImportIds.remove(file.id)
+            _vaultImportTasks.update { it - file.id }
+            key?.fill(0)
         }
     }
 

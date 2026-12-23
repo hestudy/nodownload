@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -83,6 +84,7 @@ import androidx.compose.ui.unit.sp
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.SpriteSheet
+import com.nodownload.app.download.SpriteTileMath
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.remote.RemoteFile
@@ -96,7 +98,9 @@ import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.components.tactileCombinedClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
+import com.nodownload.app.vault.VaultCryptoTaskProgress
 import kotlinx.coroutines.delay
+import okhttp3.OkHttpClient
 
 private val CoverGradients = listOf(
     Brush.linearGradient(listOf(Color(0xFF1E3A8A), Color(0xFF0E7490))),
@@ -129,6 +133,11 @@ fun LibraryScreen(
     remoteFiles: List<RemoteFile> = emptyList(),
     remoteError: String? = null,
     remoteFreeBytes: Long? = null,
+    localCryptoTasks: List<VaultCryptoTaskProgress> = emptyList(),
+    remoteCryptoTasks: List<VaultCryptoTaskProgress> = emptyList(),
+    okHttpClient: OkHttpClient? = null,
+    remoteStreamUrlProvider: ((RemoteFile) -> String)? = null,
+    remoteHeadersProvider: (() -> Map<String, String>)? = null,
     onOpenRemoteSettings: (() -> Unit)? = null,
     onRefreshRemoteFiles: (() -> Unit)? = null,
     onPlayRemote: ((RemoteFile) -> Unit)? = null,
@@ -138,16 +147,24 @@ fun LibraryScreen(
 ) {
     val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
     val remoteTotalBytes = remember(remoteFiles) { remoteFiles.sumOf { it.sizeBytes } }
+    val localCryptoById = remember(localCryptoTasks) { localCryptoTasks.associateBy { it.id } }
+    val remoteCryptoById = remember(remoteCryptoTasks) { remoteCryptoTasks.associateBy { it.id } }
     var tapCount by remember { mutableIntStateOf(0) }
     var lastTapMs by remember { mutableLongStateOf(0L) }
     var libraryTab by remember { mutableIntStateOf(0) }
     var previewingVideoId by remember { mutableStateOf<String?>(null) }
+    var previewingRemoteFileId by remember { mutableStateOf<String?>(null) }
     var sortOption by remember { mutableStateOf(LibrarySortOption.NEWEST) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var searchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var pendingDeleteVideo by remember { mutableStateOf<LibraryVideo?>(null) }
     var pendingDeleteRemoteFile by remember { mutableStateOf<RemoteFile?>(null) }
+
+    LaunchedEffect(libraryTab) {
+        previewingVideoId = null
+        previewingRemoteFileId = null
+    }
 
     LaunchedEffect(remoteConfigured) {
         if (!remoteConfigured && libraryTab == 1) libraryTab = 0
@@ -427,8 +444,8 @@ fun LibraryScreen(
                             text = when {
                                 !remoteError.isNullOrBlank() -> remoteError
                                 remoteFreeBytes != null && remoteFreeBytes > 0L ->
-                                    "软路由剩余 ${Formatters.formatBytes(remoteFreeBytes)} · 点击直接串流播放"
-                                else -> "经 Mesh 远程串流播放或拉回本机"
+                                    "软路由剩余 ${Formatters.formatBytes(remoteFreeBytes)} · 点击串流 · 长按播放实时帧"
+                                else -> "经 Mesh 远程串流播放 · 长按卡片播放实时帧"
                             },
                             fontSize = 11.sp,
                             color = if (!remoteError.isNullOrBlank()) ObsidianColors.Danger else ObsidianColors.TextSecondary,
@@ -461,6 +478,11 @@ fun LibraryScreen(
                 }
             }
 
+            if (remoteCryptoTasks.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                VaultCryptoProgressList(tasks = remoteCryptoTasks)
+            }
+
             Spacer(Modifier.height(14.dp))
 
             if (displayedRemoteFiles.isEmpty()) {
@@ -490,8 +512,20 @@ fun LibraryScreen(
                     itemsIndexed(displayedRemoteFiles, key = { _, f -> f.id }) { idx, file ->
                         RemoteLibraryCard(
                             file = file,
+                            previewEngine = previewEngine,
+                            okHttpClient = okHttpClient,
+                            streamUrl = remoteStreamUrlProvider?.invoke(file),
+                            headers = remoteHeadersProvider?.invoke().orEmpty(),
+                            cryptoProgress = remoteCryptoById[file.id],
+                            isPreviewing = previewingRemoteFileId == file.id,
+                            onTogglePreview = {
+                                previewingRemoteFileId = if (previewingRemoteFileId == file.id) null else file.id
+                            },
                             coverBrush = CoverGradients[idx % CoverGradients.size],
-                            onPlay = { onPlayRemote?.invoke(file) },
+                            onPlay = {
+                                previewingRemoteFileId = null
+                                onPlayRemote?.invoke(file)
+                            },
                             onPullToGallery = { onPullRemoteToLocal?.invoke(file, false) },
                             onPullToVault = { onPullRemoteToLocal?.invoke(file, true) },
                             onHideToRemoteVault = onHideRemoteToRemoteVault?.let { cb -> { cb(file) } },
@@ -548,7 +582,7 @@ fun LibraryScreen(
                         fontSize = 14.sp
                     )
                     Text(
-                        text = "Movies/noDownload/ · 长按卡片巡览多帧",
+                        text = "Movies/noDownload/ · 长按卡片播放实时帧",
                         fontSize = 11.sp,
                         color = ObsidianColors.TextSecondary,
                         maxLines = 1,
@@ -557,6 +591,11 @@ fun LibraryScreen(
                 }
             }
             ObsidianBadge(text = "已同步相册", color = ObsidianColors.Emerald, icon = Icons.Rounded.Check)
+        }
+
+        if (localCryptoTasks.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            VaultCryptoProgressList(tasks = localCryptoTasks)
         }
 
         Spacer(Modifier.height(14.dp))
@@ -594,6 +633,7 @@ fun LibraryScreen(
                         video = video,
                         thumbnailCache = thumbnailCache,
                         previewEngine = previewEngine,
+                        cryptoProgress = localCryptoById[video.id],
                         isPreviewing = previewingVideoId == video.id,
                         onTogglePreview = {
                             previewingVideoId = if (previewingVideoId == video.id) null else video.id
@@ -713,9 +753,17 @@ fun LibraryScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RemoteLibraryCard(
     file: RemoteFile,
+    previewEngine: VideoFramePreviewEngine,
+    okHttpClient: OkHttpClient?,
+    streamUrl: String?,
+    headers: Map<String, String>,
+    cryptoProgress: VaultCryptoTaskProgress? = null,
+    isPreviewing: Boolean,
+    onTogglePreview: () -> Unit,
     coverBrush: Brush,
     onPlay: () -> Unit,
     onPullToGallery: () -> Unit,
@@ -724,13 +772,85 @@ private fun RemoteLibraryCard(
     onRequestDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
+    var menuExpanded by remember(file.id) { mutableStateOf(false) }
+    var liveFrame by remember(file.id) { mutableStateOf<Bitmap?>(null) }
+    var liveTimestampMs by remember(file.id) { mutableStateOf(0L) }
+    var liveProgress by remember(file.id) { mutableStateOf(0f) }
+    var previewFailed by remember(file.id) { mutableStateOf(false) }
+    val cryptoPct = cryptoProgress?.takeIf { !it.isIndeterminate }?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
+
+    LaunchedEffect(isPreviewing, file.id, streamUrl) {
+        if (!isPreviewing) {
+            liveFrame = null
+            liveTimestampMs = 0L
+            liveProgress = 0f
+            previewFailed = false
+            return@LaunchedEffect
+        }
+        if (okHttpClient == null || streamUrl.isNullOrBlank()) {
+            previewFailed = true
+            return@LaunchedEffect
+        }
+        previewFailed = false
+        val extractor = previewEngine.openRemoteRealtimeExtractor(
+            streamUrl = streamUrl,
+            headers = headers,
+            okHttpClient = okHttpClient,
+            isEncryptedVault = false,
+            vaultKeyBytes = null
+        )
+        try {
+            val resolvedDuration = if (file.durationMs > 0L) file.durationMs else extractor.probeDurationMs()
+            val sampleCount = 16
+            var consecutiveFailures = 0
+            while (isPreviewing) {
+                for (idx in 0 until sampleCount) {
+                    if (!isPreviewing) break
+                    val tsMs = if (resolvedDuration > 0L) {
+                        SpriteTileMath.timestampForFrame(idx, sampleCount, resolvedDuration)
+                    } else {
+                        (idx + 1) * 5_000L
+                    }
+                    val startAt = System.currentTimeMillis()
+                    val bmp = extractor.extractFrameAt(tsMs, bucketMs = 1000L)
+                    if (bmp != null) {
+                        liveFrame = bmp
+                        liveTimestampMs = tsMs
+                        liveProgress = (idx + 1).toFloat() / sampleCount.toFloat()
+                        previewFailed = false
+                        consecutiveFailures = 0
+                    } else {
+                        consecutiveFailures++
+                        if (liveFrame == null && consecutiveFailures >= 2) {
+                            previewFailed = true
+                            return@LaunchedEffect
+                        }
+                    }
+                    val elapsed = System.currentTimeMillis() - startAt
+                    delay((560L - elapsed).coerceAtLeast(160L))
+                }
+            }
+        } finally {
+            extractor.close()
+        }
+    }
 
     ObsidianCard(
         shape = RoundedCornerShape(16.dp),
+        accentBorder = when {
+            cryptoProgress != null -> ObsidianColors.Amber
+            isPreviewing -> ObsidianColors.Emerald
+            else -> null
+        },
+        borderWidth = if (isPreviewing || cryptoProgress != null) 1.5.dp else 1.dp,
         modifier = modifier
             .fillMaxWidth()
-            .tactileClickable(pressedScale = 0.97f, onClick = onPlay)
+            .tactileCombinedClickable(
+                pressedScale = 0.965f,
+                rippleColor = ObsidianColors.Emerald,
+                onClick = onPlay,
+                onLongClick = onTogglePreview
+            )
     ) {
         Box(
             modifier = Modifier
@@ -738,61 +858,119 @@ private fun RemoteLibraryCard(
                 .aspectRatio(16f / 10f)
                 .background(coverBrush)
         ) {
+            val activeLive = liveFrame
+            if (isPreviewing && activeLive != null) {
+                Image(
+                    bitmap = activeLive.asImageBitmap(),
+                    contentDescription = file.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (!isPreviewing) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .border(1.dp, ObsidianColors.Emerald.copy(alpha = 0.55f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "远程播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            } else if (previewFailed) {
+                DarkPillTag(
+                    text = "暂无实时帧",
+                    accent = ObsidianColors.TextSecondary,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else {
+                CircularProgressIndicator(
+                    color = ObsidianColors.Emerald,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(24.dp)
+                )
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                Color.Black.copy(alpha = 0.14f),
+                                Color.Black.copy(alpha = 0.24f),
+                                Color.Transparent,
                                 Color.Black.copy(alpha = 0.50f)
                             )
                         )
                     )
             )
 
-            Box(
-                contentAlignment = Alignment.Center,
+            DarkPillTag(
+                text = when {
+                    cryptoPct != null -> "加密中 $cryptoPct%"
+                    cryptoProgress != null -> "加密中…"
+                    isPreviewing -> "实时帧"
+                    file.resolutionLabel.isNotBlank() -> file.resolutionLabel
+                    else -> "软路由"
+                },
+                accent = if (cryptoProgress != null) ObsidianColors.Amber else ObsidianColors.Emerald,
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.56f))
-                    .border(1.dp, ObsidianColors.Emerald.copy(alpha = 0.55f), CircleShape)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = "远程播放",
-                    tint = Color.White,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
+                    .align(Alignment.TopStart)
+                    .padding(7.dp)
+            )
 
-            if (file.resolutionLabel.isNotBlank()) {
-                DarkPillTag(
-                    text = file.resolutionLabel,
-                    accent = ObsidianColors.Emerald,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(7.dp)
-                )
-            } else {
-                DarkPillTag(
-                    text = "软路由",
-                    accent = ObsidianColors.Emerald,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(7.dp)
-                )
+            val shownSec = when {
+                isPreviewing && activeLive != null -> liveTimestampMs / 1000L
+                file.durationMs > 0L -> file.durationMs / 1000L
+                else -> 0L
             }
-
-            if (file.durationMs > 0L) {
+            if (shownSec > 0L || (isPreviewing && activeLive != null)) {
                 DarkPillTag(
-                    text = Formatters.formatDurationSeconds(file.durationMs / 1000L),
+                    text = Formatters.formatDurationSeconds(shownSec),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(7.dp)
                 )
+            }
+
+            if (cryptoProgress != null && !cryptoProgress.isIndeterminate) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(cryptoProgress.progress.coerceIn(0.02f, 1f))
+                            .height(3.dp)
+                            .background(ObsidianColors.Amber)
+                    )
+                }
+            } else if (isPreviewing && activeLive != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(liveProgress.coerceIn(0.02f, 1f))
+                            .height(3.dp)
+                            .background(ObsidianColors.Emerald)
+                    )
+                }
             }
         }
 
@@ -874,8 +1052,27 @@ private fun RemoteLibraryCard(
                     )
                     if (onHideToRemoteVault != null) {
                         DropdownMenuItem(
-                            text = { Text("移入软路由私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
-                            leadingIcon = { Icon(Icons.Rounded.Router, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                            text = {
+                                Text(
+                                    text = when {
+                                        cryptoPct != null -> "正在加密移入 ($cryptoPct%)…"
+                                        cryptoProgress != null -> "正在软路由加密入库…"
+                                        else -> "移入软路由私密空间"
+                                    },
+                                    color = if (cryptoProgress != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            enabled = cryptoProgress == null,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Router,
+                                    null,
+                                    tint = if (cryptoProgress != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
                             onClick = {
                                 menuExpanded = false
                                 onHideToRemoteVault()
@@ -903,6 +1100,7 @@ private fun LibraryVideoCard(
     video: LibraryVideo,
     thumbnailCache: VideoThumbnailCache,
     previewEngine: VideoFramePreviewEngine,
+    cryptoProgress: VaultCryptoTaskProgress? = null,
     isPreviewing: Boolean,
     onTogglePreview: () -> Unit,
     coverBrush: Brush,
@@ -918,32 +1116,77 @@ private fun LibraryVideoCard(
 
     var sprite by remember(video.id) { mutableStateOf<SpriteSheet?>(null) }
     var previewFrameIdx by remember(video.id) { mutableIntStateOf(0) }
+    var liveFrame by remember(video.id) { mutableStateOf<Bitmap?>(null) }
+    var liveTimestampMs by remember(video.id) { mutableStateOf(0L) }
+    var liveProgress by remember(video.id) { mutableStateOf(0f) }
     var menuExpanded by remember(video.id) { mutableStateOf(false) }
+    val cryptoPct = cryptoProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
 
-    // Long-press cycles through the 24-frame Sprite Sheet right on the cover
+    // Long-press plays cached 24-frame SpriteSheet immediately, or streams live frames right away
     LaunchedEffect(isPreviewing, video.filePath) {
         if (!isPreviewing) {
             previewFrameIdx = 0
+            liveFrame = null
+            liveTimestampMs = 0L
+            liveProgress = 0f
             return@LaunchedEffect
         }
-        val ready = sprite ?: previewEngine.getOrGenerateSprite(
+        val cached = sprite ?: previewEngine.getCachedSprite(
             filePath = video.filePath,
             durationMs = video.durationMs,
             isEncryptedVault = false
-        ).also { sprite = it } ?: return@LaunchedEffect
+        )?.also { sprite = it }
 
-        while (isPreviewing) {
-            for (i in 0 until ready.frameCount) {
-                previewFrameIdx = i
-                delay(520L)
+        if (cached != null) {
+            while (isPreviewing) {
+                for (i in 0 until cached.frameCount) {
+                    previewFrameIdx = i
+                    delay(500L)
+                }
             }
+            return@LaunchedEffect
+        }
+
+        val extractor = previewEngine.openRealtimeExtractor(
+            filePath = video.filePath,
+            isEncryptedVault = false,
+            vaultKeyBytes = null
+        )
+        try {
+            val resolvedDuration = if (video.durationMs > 0L) video.durationMs else extractor.probeDurationMs()
+            val sampleCount = 16
+            while (isPreviewing) {
+                for (idx in 0 until sampleCount) {
+                    if (!isPreviewing) break
+                    val tsMs = if (resolvedDuration > 0L) {
+                        SpriteTileMath.timestampForFrame(idx, sampleCount, resolvedDuration)
+                    } else {
+                        (idx + 1) * 5_000L
+                    }
+                    val startAt = System.currentTimeMillis()
+                    val bmp = extractor.extractFrameAt(tsMs, bucketMs = 1000L)
+                    if (bmp != null) {
+                        liveFrame = bmp
+                        liveTimestampMs = tsMs
+                        liveProgress = (idx + 1).toFloat() / sampleCount.toFloat()
+                    }
+                    val elapsed = System.currentTimeMillis() - startAt
+                    delay((500L - elapsed).coerceAtLeast(140L))
+                }
+            }
+        } finally {
+            extractor.close()
         }
     }
 
     ObsidianCard(
         shape = RoundedCornerShape(16.dp),
-        accentBorder = if (isPreviewing) ObsidianColors.Cyan else null,
-        borderWidth = if (isPreviewing) 1.5.dp else 1.dp,
+        accentBorder = when {
+            cryptoProgress != null -> ObsidianColors.Amber
+            isPreviewing -> ObsidianColors.Cyan
+            else -> null
+        },
+        borderWidth = if (isPreviewing || cryptoProgress != null) 1.5.dp else 1.dp,
         modifier = modifier
             .fillMaxWidth()
             .tactileCombinedClickable(
@@ -959,12 +1202,40 @@ private fun LibraryVideoCard(
                 .background(coverBrush)
         ) {
             val activeSprite = sprite
+            val activeLive = liveFrame
             if (isPreviewing && activeSprite != null) {
                 SpriteTileCanvas(
                     sprite = activeSprite,
                     tile = activeSprite.tileForIndex(previewFrameIdx),
                     modifier = Modifier.fillMaxSize()
                 )
+            } else if (isPreviewing && activeLive != null) {
+                Image(
+                    bitmap = activeLive.asImageBitmap(),
+                    contentDescription = video.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (thumbnail != null) {
+                Image(
+                    bitmap = thumbnail!!.asImageBitmap(),
+                    contentDescription = video.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            if (isPreviewing && activeSprite == null && activeLive == null) {
+                CircularProgressIndicator(
+                    color = ObsidianColors.Cyan,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(22.dp)
+                )
+            }
+
+            if (cryptoProgress != null) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -974,18 +1245,31 @@ private fun LibraryVideoCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth((previewFrameIdx + 1).toFloat() / activeSprite.frameCount.toFloat())
+                            .fillMaxWidth(cryptoProgress.progress.coerceIn(0.02f, 1f))
+                            .height(3.dp)
+                            .background(ObsidianColors.Amber)
+                    )
+                }
+            } else if (isPreviewing && (activeSprite != null || activeLive != null)) {
+                val frac = if (activeSprite != null) {
+                    (previewFrameIdx + 1).toFloat() / activeSprite.frameCount.toFloat()
+                } else {
+                    liveProgress.coerceIn(0.02f, 1f)
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(frac)
                             .height(3.dp)
                             .background(ObsidianColors.Cyan)
                     )
                 }
-            } else if (thumbnail != null) {
-                Image(
-                    bitmap = thumbnail!!.asImageBitmap(),
-                    contentDescription = video.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
             }
 
             // Soft vignette scrim so overlay badges stay crisp on any frame luminance
@@ -1003,26 +1287,35 @@ private fun LibraryVideoCard(
                     )
             )
 
-            // Top-left resolution / preview tag with smooth crossfade
+            // Top-left resolution / preview / crypto tag with smooth crossfade
             AnimatedContent(
-                targetState = isPreviewing,
+                targetState = Triple(cryptoPct, isPreviewing, activeSprite != null),
                 transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(7.dp),
                 label = "libPreviewTag"
-            ) { preview ->
+            ) { (pct, preview, hasSprite) ->
                 DarkPillTag(
-                    text = if (preview) "多帧巡览" else video.resolutionLabel,
-                    accent = if (preview) ObsidianColors.Cyan else Color.White
+                    text = when {
+                        pct != null -> "加密中 $pct%"
+                        preview && hasSprite -> "多帧巡览"
+                        preview -> "实时帧"
+                        else -> video.resolutionLabel
+                    },
+                    accent = when {
+                        pct != null -> ObsidianColors.Amber
+                        preview -> ObsidianColors.Cyan
+                        else -> Color.White
+                    }
                 )
             }
 
             // Bottom-right tabular duration pill
-            val shownSec = if (isPreviewing && activeSprite != null) {
-                activeSprite.timestampForIndex(previewFrameIdx) / 1000L
-            } else {
-                video.durationMs / 1000L
+            val shownSec = when {
+                isPreviewing && activeSprite != null -> activeSprite.timestampForIndex(previewFrameIdx) / 1000L
+                isPreviewing && activeLive != null -> liveTimestampMs / 1000L
+                else -> video.durationMs / 1000L
             }
             DarkPillTag(
                 text = Formatters.formatDurationSeconds(shownSec),
@@ -1086,8 +1379,23 @@ private fun LibraryVideoCard(
                     border = BorderStroke(1.dp, ObsidianColors.BorderBright)
                 ) {
                     DropdownMenuItem(
-                        text = { Text("隐藏至私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
-                        leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                        text = {
+                            Text(
+                                text = if (cryptoPct != null) "正在加密入库 ($cryptoPct%)…" else "隐藏至私密空间",
+                                color = if (cryptoPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        },
+                        enabled = cryptoPct == null,
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Lock,
+                                null,
+                                tint = if (cryptoPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onHideToVault()

@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,6 +34,26 @@ enum class PinVerifyResult {
     INVALID
 }
 
+enum class CryptoOperationType {
+    ENCRYPT_TO_LOCAL_VAULT,
+    DECRYPT_TO_GALLERY,
+    ENCRYPT_TO_REMOTE_VAULT
+}
+
+data class VaultCryptoTaskProgress(
+    val id: String,
+    val title: String,
+    val operation: CryptoOperationType,
+    val bytesProcessed: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val stageLabel: String = "",
+    val isIndeterminate: Boolean = false
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (bytesProcessed.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
 data class VaultVideo(
     val id: String,
     val title: String,
@@ -48,10 +69,11 @@ data class VaultVideo(
 class VaultRepository(
     private val context: Context,
     private val exporter: MediaStoreExporter,
-    private val publicThumbCache: VideoThumbnailCache
+    private val publicThumbCache: VideoThumbnailCache,
+    private val customKeyProvider: (() -> ByteArray)? = null
 ) {
     private val prefs = context.getSharedPreferences("nodownload_vault_auth", Context.MODE_PRIVATE)
-    private val keyManager = AndroidVaultKeyManager(context)
+    private val keyManager by lazy { AndroidVaultKeyManager(context) }
 
     private val vaultRoot = File(context.filesDir, "vault").apply { mkdirs() }
     private val mediaDir = File(vaultRoot, "blobs").apply { mkdirs() }
@@ -65,6 +87,11 @@ class VaultRepository(
     private val _videos = MutableStateFlow<List<VaultVideo>>(emptyList())
     val videos: StateFlow<List<VaultVideo>> = _videos.asStateFlow()
 
+    private val _cryptoTasks = MutableStateFlow<Map<String, VaultCryptoTaskProgress>>(emptyMap())
+    val cryptoTasks: StateFlow<Map<String, VaultCryptoTaskProgress>> = _cryptoTasks.asStateFlow()
+
+    fun isCryptoInProgress(id: String): Boolean = _cryptoTasks.value.containsKey(id)
+
     val isConfigured: Boolean
         get() = !prefs.getString(KEY_REAL_HASH, null).isNullOrBlank()
 
@@ -77,7 +104,7 @@ class VaultRepository(
     val hasRemoteVaultPinBinding: Boolean
         get() = !prefs.getString(KEY_WRAPPED_REAL_PIN, null).isNullOrBlank()
 
-    fun dataKey(): ByteArray = keyManager.getOrCreateDataKey()
+    fun dataKey(): ByteArray = customKeyProvider?.invoke() ?: keyManager.getOrCreateDataKey()
 
     /**
      * Derives the portable 256-bit Remote Vault key from the user's 6-digit real PIN and
@@ -91,7 +118,7 @@ class VaultRepository(
         return runCatching {
             val plainPin = VaultCipher.decryptGcm(
                 Base64.decode(wrappedB64, Base64.NO_WRAP),
-                keyManager.getOrCreateDataKey()
+                dataKey()
             ).toString(Charsets.UTF_8)
             VaultCipher.hashPin(plainPin, routerSalt)
         }.getOrNull()
@@ -101,7 +128,7 @@ class VaultRepository(
         runCatching {
             val enc = VaultCipher.encryptGcm(
                 realPin.toByteArray(Charsets.UTF_8),
-                keyManager.getOrCreateDataKey()
+                dataKey()
             )
             prefs.edit()
                 .putString(KEY_WRAPPED_REAL_PIN, Base64.encodeToString(enc, Base64.NO_WRAP))
@@ -135,7 +162,7 @@ class VaultRepository(
         editor.apply()
 
         // Ensure data key exists, cache wrapped PIN for remote vault key derivation, and unlock REAL vault
-        keyManager.getOrCreateDataKey()
+        dataKey()
         storeWrappedRealPin(realPin)
         unlock(VaultMode.REAL)
     }
@@ -194,23 +221,31 @@ class VaultRepository(
     suspend fun ingestMp4Directly(
         sourceMp4: File,
         title: String,
-        qualityLabel: String?
+        qualityLabel: String?,
+        onProgress: ((bytesProcessed: Long, totalBytes: Long) -> Unit)? = null
     ): VaultVideo = withContext(Dispatchers.IO) {
         val (durationMs, metaRes) = exporter.inspectVideoMetadata(sourceMp4)
         val resLabel = qualityLabel?.takeIf { it.isNotBlank() } ?: metaRes
         val id = UUID.randomUUID().toString()
         val encVideoFile = File(mediaDir, "$id.enc")
         val encThumbFile = File(thumbsDir, "$id.tenc")
-        val key = keyManager.getOrCreateDataKey()
+        val key = dataKey()
 
         // 1. Encrypt thumbnail in memory (never leaves plaintext JPG in cacheDir)
         val thumbSaved = extractAndEncryptThumbnail(sourceMp4, durationMs, encThumbFile, key)
 
         // 2. Full-file AES-256-CTR encryption
-        sourceMp4.inputStream().buffered().use { input ->
-            encVideoFile.outputStream().buffered().use { output ->
-                VaultCipher.encryptStreamToFile(input, sourceMp4.length(), output, key)
+        val totalLen = sourceMp4.length()
+        try {
+            sourceMp4.inputStream().buffered(256 * 1024).use { input ->
+                encVideoFile.outputStream().buffered(256 * 1024).use { output ->
+                    VaultCipher.encryptStreamToFile(input, totalLen, output, key, onProgress)
+                }
             }
+        } catch (t: Throwable) {
+            encVideoFile.delete()
+            if (thumbSaved) encThumbFile.delete()
+            throw t
         }
 
         val entry = VaultVideo(
@@ -218,7 +253,7 @@ class VaultRepository(
             title = title,
             encryptedFilePath = encVideoFile.absolutePath,
             encryptedThumbPath = if (thumbSaved) encThumbFile.absolutePath else null,
-            sizeBytes = sourceMp4.length(),
+            sizeBytes = totalLen,
             durationMs = durationMs,
             resolutionLabel = resLabel,
             addedAt = System.currentTimeMillis(),
@@ -247,7 +282,7 @@ class VaultRepository(
     ): VaultVideo = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString()
         val encVideoFile = File(mediaDir, "$id.enc")
-        val key = keyManager.getOrCreateDataKey()
+        val key = dataKey()
 
         try {
             encVideoFile.outputStream().buffered().use { output ->
@@ -284,31 +319,91 @@ class VaultRepository(
     suspend fun hideExistingLibraryVideo(video: LibraryVideo): VaultVideo = withContext(Dispatchers.IO) {
         val srcFile = File(video.filePath)
         require(srcFile.exists()) { "原视频文件不存在" }
-
-        val entry = ingestMp4Directly(
-            sourceMp4 = srcFile,
-            title = video.title,
-            qualityLabel = video.resolutionLabel
-        )
-
-        // Remove local public copy + public thumbnail + MediaStore gallery copy
-        srcFile.delete()
-        publicThumbCache.invalidate(video.filePath)
-        video.mediaStoreUri?.let { uriStr ->
-            runCatching {
-                context.contentResolver.delete(Uri.parse(uriStr), null, null)
-            }
+        if (_cryptoTasks.value.containsKey(video.id)) {
+            throw IllegalStateException("该视频正在加密入库中")
         }
-        // Also best-effort remove any matching filename in Movies/noDownload/ via MediaStore query
-        runCatching {
-            val fileName = srcFile.name
-            context.contentResolver.delete(
-                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                "${android.provider.MediaStore.Video.Media.DISPLAY_NAME} = ?",
-                arrayOf(fileName)
+
+        val totalBytes = srcFile.length().coerceAtLeast(video.sizeBytes)
+        var lastSampleMs = System.currentTimeMillis()
+        var lastSampleBytes = 0L
+        _cryptoTasks.update {
+            it + (
+                video.id to VaultCryptoTaskProgress(
+                    id = video.id,
+                    title = video.title,
+                    operation = CryptoOperationType.ENCRYPT_TO_LOCAL_VAULT,
+                    bytesProcessed = 0L,
+                    totalBytes = totalBytes,
+                    stageLabel = "准备 AES-256 加密入库…"
+                )
             )
         }
-        entry
+
+        try {
+            val entry = ingestMp4Directly(
+                sourceMp4 = srcFile,
+                title = video.title,
+                qualityLabel = video.resolutionLabel
+            ) { done, total ->
+                val now = System.currentTimeMillis()
+                val elapsed = (now - lastSampleMs).coerceAtLeast(1L)
+                val speed = if (elapsed >= 120L) {
+                    val spd = ((done - lastSampleBytes).coerceAtLeast(0L) * 1000L) / elapsed
+                    lastSampleMs = now
+                    lastSampleBytes = done
+                    spd
+                } else {
+                    _cryptoTasks.value[video.id]?.speedBytesPerSec ?: 0L
+                }
+                _cryptoTasks.update { current ->
+                    current + (
+                        video.id to VaultCryptoTaskProgress(
+                            id = video.id,
+                            title = video.title,
+                            operation = CryptoOperationType.ENCRYPT_TO_LOCAL_VAULT,
+                            bytesProcessed = done,
+                            totalBytes = total.coerceAtLeast(totalBytes),
+                            speedBytesPerSec = speed,
+                            stageLabel = "AES-256-CTR 加密入库中"
+                        )
+                    )
+                }
+            }
+
+            _cryptoTasks.update { current ->
+                current + (
+                    video.id to VaultCryptoTaskProgress(
+                        id = video.id,
+                        title = video.title,
+                        operation = CryptoOperationType.ENCRYPT_TO_LOCAL_VAULT,
+                        bytesProcessed = totalBytes,
+                        totalBytes = totalBytes,
+                        stageLabel = "清理相册明文副本…"
+                    )
+                )
+            }
+
+            // Remove local public copy + public thumbnail + MediaStore gallery copy
+            srcFile.delete()
+            publicThumbCache.invalidate(video.filePath)
+            video.mediaStoreUri?.let { uriStr ->
+                runCatching {
+                    context.contentResolver.delete(Uri.parse(uriStr), null, null)
+                }
+            }
+            // Also best-effort remove any matching filename in Movies/noDownload/ via MediaStore query
+            runCatching {
+                val fileName = srcFile.name
+                context.contentResolver.delete(
+                    android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    "${android.provider.MediaStore.Video.Media.DISPLAY_NAME} = ?",
+                    arrayOf(fileName)
+                )
+            }
+            entry
+        } finally {
+            _cryptoTasks.update { it - video.id }
+        }
     }
 
     /**
@@ -317,19 +412,77 @@ class VaultRepository(
     suspend fun unhideToGallery(video: VaultVideo) = withContext(Dispatchers.IO) {
         val encFile = File(video.encryptedFilePath)
         require(encFile.exists()) { "加密文件不存在" }
-        val key = keyManager.getOrCreateDataKey()
+        if (_cryptoTasks.value.containsKey(video.id)) {
+            throw IllegalStateException("该视频正在解密还原中")
+        }
+
+        val key = dataKey()
         val tempFile = File(context.cacheDir, "unhide_${video.id}.mp4")
+        val expectedTotal = video.sizeBytes.coerceAtLeast((encFile.length() - VaultCipher.HEADER_SIZE).coerceAtLeast(0L))
+        var lastSampleMs = System.currentTimeMillis()
+        var lastSampleBytes = 0L
+
+        _cryptoTasks.update {
+            it + (
+                video.id to VaultCryptoTaskProgress(
+                    id = video.id,
+                    title = video.title,
+                    operation = CryptoOperationType.DECRYPT_TO_GALLERY,
+                    bytesProcessed = 0L,
+                    totalBytes = expectedTotal,
+                    stageLabel = "AES-256-CTR 解密中"
+                )
+            )
+        }
+
         try {
-            encFile.inputStream().buffered().use { input ->
-                tempFile.outputStream().buffered().use { output ->
-                    VaultCipher.decryptFileToStream(input, output, key)
+            encFile.inputStream().buffered(256 * 1024).use { input ->
+                tempFile.outputStream().buffered(256 * 1024).use { output ->
+                    VaultCipher.decryptFileToStream(input, output, key) { done, total ->
+                        val now = System.currentTimeMillis()
+                        val elapsed = (now - lastSampleMs).coerceAtLeast(1L)
+                        val speed = if (elapsed >= 120L) {
+                            val spd = ((done - lastSampleBytes).coerceAtLeast(0L) * 1000L) / elapsed
+                            lastSampleMs = now
+                            lastSampleBytes = done
+                            spd
+                        } else {
+                            _cryptoTasks.value[video.id]?.speedBytesPerSec ?: 0L
+                        }
+                        _cryptoTasks.update { current ->
+                            current + (
+                                video.id to VaultCryptoTaskProgress(
+                                    id = video.id,
+                                    title = video.title,
+                                    operation = CryptoOperationType.DECRYPT_TO_GALLERY,
+                                    bytesProcessed = done,
+                                    totalBytes = total.coerceAtLeast(expectedTotal),
+                                    speedBytesPerSec = speed,
+                                    stageLabel = "AES-256-CTR 解密中"
+                                )
+                            )
+                        }
+                    }
                 }
             }
+            _cryptoTasks.update { current ->
+                current + (
+                    video.id to VaultCryptoTaskProgress(
+                        id = video.id,
+                        title = video.title,
+                        operation = CryptoOperationType.DECRYPT_TO_GALLERY,
+                        bytesProcessed = expectedTotal,
+                        totalBytes = expectedTotal,
+                        stageLabel = "正在导出至系统相册…"
+                    )
+                )
+            }
             exporter.exportToGallery(tempFile, video.title)
+            deleteVaultVideo(video)
         } finally {
             tempFile.delete()
+            _cryptoTasks.update { it - video.id }
         }
-        deleteVaultVideo(video)
     }
 
     suspend fun deleteVaultVideo(video: VaultVideo) = withContext(Dispatchers.IO) {
@@ -348,7 +501,7 @@ class VaultRepository(
         val file = File(path)
         if (!file.exists()) return@withContext null
         runCatching {
-            val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), keyManager.getOrCreateDataKey())
+            val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), dataKey())
             BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
         }.getOrNull()
     }
@@ -391,7 +544,7 @@ class VaultRepository(
         val file = if (isDecoy) decoyIndexFile else realIndexFile
         if (!file.exists()) return emptyList()
         return runCatching {
-            val plain = VaultCipher.decryptGcm(file.readBytes(), keyManager.getOrCreateDataKey())
+            val plain = VaultCipher.decryptGcm(file.readBytes(), dataKey())
             val arr = JSONArray(plain.toString(Charsets.UTF_8))
             buildList {
                 for (i in 0 until arr.length()) {
@@ -434,7 +587,7 @@ class VaultRepository(
                 }
             )
         }
-        val enc = VaultCipher.encryptGcm(arr.toString().toByteArray(Charsets.UTF_8), keyManager.getOrCreateDataKey())
+        val enc = VaultCipher.encryptGcm(arr.toString().toByteArray(Charsets.UTF_8), dataKey())
         file.writeBytes(enc)
     }
 

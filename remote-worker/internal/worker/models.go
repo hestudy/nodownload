@@ -104,6 +104,14 @@ type VaultImportRequest struct {
 	VaultKeyB64 string `json:"vaultKeyB64"`
 }
 
+type VaultImportProgress struct {
+	FileID           string `json:"fileId"`
+	BytesProcessed   int64  `json:"bytesProcessed"`
+	TotalBytes       int64  `json:"totalBytes"`
+	SpeedBytesPerSec int64  `json:"speedBytesPerSec"`
+	Done             bool   `json:"done"`
+}
+
 func (t *RemoteTask) IsActive() bool {
 	return t.Status == StatusQueued || t.Status == StatusDownloading || t.Status == StatusRemuxing
 }

@@ -72,9 +72,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -154,6 +156,7 @@ fun VideoPlayerDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val hapticFeedback = LocalHapticFeedback.current
     val isRemoteStream = !remoteStreamUrl.isNullOrBlank()
     val accent = when {
         isEncryptedVault -> ObsidianColors.Amber
@@ -163,7 +166,7 @@ fun VideoPlayerDialog(
 
     val transferredBytesCounter = remember(filePath, isEncryptedVault, remoteStreamUrl) { AtomicLong(0L) }
 
-    val player = remember(filePath, isEncryptedVault, remoteStreamUrl) {
+    val player = remember(filePath, isEncryptedVault, remoteStreamUrl, remoteHeaders, okHttpClient) {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -236,9 +239,24 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Plan A: persistent single-threaded fallback frame extractor while Sprite Sheet builds (local files only)
-    val realtimeExtractor = remember(filePath, isEncryptedVault, isRemoteStream) {
-        if (isRemoteStream) null else previewEngine.openRealtimeExtractor(filePath, isEncryptedVault, vaultKeyBytes)
+    // Plan A: persistent single-threaded live frame extractor for both local files AND remote HTTP Range streams
+    val realtimeExtractor = remember(filePath, isEncryptedVault, isRemoteStream, remoteStreamUrl, remoteHeaders, okHttpClient) {
+        when {
+            isRemoteStream && !remoteStreamUrl.isNullOrBlank() && okHttpClient != null &&
+                (!isEncryptedVault || vaultKeyBytes != null) -> {
+                previewEngine.openRemoteRealtimeExtractor(
+                    streamUrl = remoteStreamUrl,
+                    headers = remoteHeaders,
+                    okHttpClient = okHttpClient,
+                    isEncryptedVault = isEncryptedVault,
+                    vaultKeyBytes = vaultKeyBytes
+                )
+            }
+            !isRemoteStream && filePath.isNotBlank() -> {
+                previewEngine.openRealtimeExtractor(filePath, isEncryptedVault, vaultKeyBytes)
+            }
+            else -> null
+        }
     }
 
     var isPlaying by remember { mutableStateOf(true) }
@@ -261,10 +279,20 @@ fun VideoPlayerDialog(
     var scrubPosMs by remember { mutableLongStateOf(0L) }
     var spriteSheet by remember { mutableStateOf<SpriteSheet?>(null) }
     var realtimeFrame by remember { mutableStateOf<Bitmap?>(null) }
+    var isLoadingRealtimeFrame by remember { mutableStateOf(false) }
+    var realtimeFrameFailed by remember { mutableStateOf(false) }
+
+    // Long-press live frame playback state inside player
+    var isLongPressPreviewing by remember { mutableStateOf(false) }
+    var wasPlayingBeforeLongPress by remember { mutableStateOf(false) }
+    var longPressPreviewPosMs by remember { mutableLongStateOf(0L) }
+    var longPressFrame by remember { mutableStateOf<Bitmap?>(null) }
+    var isLoadingLongPressFrame by remember { mutableStateOf(false) }
+    var longPressFrameFailed by remember { mutableStateOf(false) }
 
     // Auto-hide HUD after 3.5s while playing cleanly
-    LaunchedEffect(showControls, isPlaying, isScrubbing, showStoryboard, interactionTick) {
-        if (showControls && isPlaying && !isScrubbing && !showStoryboard) {
+    LaunchedEffect(showControls, isPlaying, isScrubbing, showStoryboard, isLongPressPreviewing, interactionTick) {
+        if (showControls && isPlaying && !isScrubbing && !showStoryboard && !isLongPressPreviewing) {
             delay(3500L)
             showControls = false
         }
@@ -304,11 +332,93 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Plan A fallback: extract on-demand frame while scrubbing if Sprite Sheet isn't ready yet
-    LaunchedEffect(isScrubbing, scrubPosMs, spriteSheet, isRemoteStream) {
-        if (!isRemoteStream && isScrubbing && spriteSheet == null && realtimeExtractor != null) {
-            delay(50L)
-            realtimeFrame = realtimeExtractor.extractFrameAt(scrubPosMs)
+    // Plan A fallback: extract on-demand live frame while scrubbing (works for BOTH local and remote streams)
+    LaunchedEffect(isScrubbing, scrubPosMs, spriteSheet, realtimeExtractor) {
+        if (!isScrubbing) {
+            isLoadingRealtimeFrame = false
+            return@LaunchedEffect
+        }
+        if (spriteSheet != null) {
+            isLoadingRealtimeFrame = false
+            realtimeFrameFailed = false
+            return@LaunchedEffect
+        }
+        val extractor = realtimeExtractor
+        if (extractor == null) {
+            isLoadingRealtimeFrame = false
+            realtimeFrameFailed = true
+            return@LaunchedEffect
+        }
+        isLoadingRealtimeFrame = true
+        realtimeFrameFailed = false
+        delay(if (isRemoteStream) 110L else 45L)
+        val bmp = extractor.extractFrameAt(scrubPosMs)
+        isLoadingRealtimeFrame = false
+        if (bmp != null) {
+            realtimeFrame = bmp
+            realtimeFrameFailed = false
+        } else if (realtimeFrame == null) {
+            realtimeFrameFailed = true
+        }
+    }
+
+    // Long-press live frame playback loop inside the player
+    LaunchedEffect(isLongPressPreviewing, spriteSheet, realtimeExtractor) {
+        if (!isLongPressPreviewing) {
+            isLoadingLongPressFrame = false
+            longPressFrameFailed = false
+            return@LaunchedEffect
+        }
+        var safeDuration = player.duration.takeIf { it > 0L } ?: durationMs
+        if (safeDuration <= 1_000L && realtimeExtractor != null) {
+            val probed = realtimeExtractor.probeDurationMs()
+            if (probed > 1_000L) {
+                safeDuration = probed
+                durationMs = probed
+            }
+        }
+        safeDuration = safeDuration.coerceAtLeast(1L)
+        val stepMs = (safeDuration / 24L).coerceIn(2_000L, 30_000L)
+        var cursorMs = longPressPreviewPosMs.coerceIn(0L, safeDuration)
+        var consecutiveFailures = 0
+
+        while (isLongPressPreviewing) {
+            longPressPreviewPosMs = cursorMs
+            val startAt = System.currentTimeMillis()
+            val readySprite = spriteSheet
+            if (readySprite != null) {
+                isLoadingLongPressFrame = false
+                longPressFrameFailed = false
+                delay(460L)
+            } else {
+                val extractor = realtimeExtractor
+                if (extractor == null) {
+                    isLoadingLongPressFrame = false
+                    longPressFrameFailed = true
+                    break
+                }
+                isLoadingLongPressFrame = true
+                val bmp = extractor.extractFrameAt(cursorMs, bucketMs = 1000L)
+                isLoadingLongPressFrame = false
+                if (bmp != null) {
+                    longPressFrame = bmp
+                    longPressFrameFailed = false
+                    consecutiveFailures = 0
+                } else {
+                    consecutiveFailures++
+                    if (longPressFrame == null && consecutiveFailures >= 2) {
+                        longPressFrameFailed = true
+                        break
+                    }
+                }
+                val elapsed = System.currentTimeMillis() - startAt
+                val paceDelay = (480L - elapsed).coerceAtLeast(120L)
+                delay(paceDelay)
+            }
+            cursorMs += stepMs
+            if (cursorMs >= safeDuration) {
+                cursorMs = (safeDuration * 0.02).toLong()
+            }
         }
     }
 
@@ -384,8 +494,37 @@ fun VideoPlayerDialog(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(showStoryboard, durationMs) {
+            .pointerInput(showStoryboard, player) {
                 detectTapGestures(
+                    onPress = {
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            if (isLongPressPreviewing) {
+                                val targetMs = longPressPreviewPosMs.coerceIn(0L, durationMs.coerceAtLeast(1L))
+                                isLongPressPreviewing = false
+                                player.seekTo(targetMs)
+                                currentPosMs = targetMs
+                                if (wasPlayingBeforeLongPress) {
+                                    player.play()
+                                }
+                                interactionTick++
+                            }
+                        }
+                    },
+                    onLongPress = {
+                        if (!showStoryboard) {
+                            val liveDur = player.duration.takeIf { it > 0L } ?: durationMs
+                            if (liveDur > durationMs) durationMs = liveDur
+                            wasPlayingBeforeLongPress = player.isPlaying
+                            player.pause()
+                            longPressPreviewPosMs = player.currentPosition.coerceIn(0L, durationMs.coerceAtLeast(1L))
+                            longPressFrame = null
+                            longPressFrameFailed = false
+                            isLongPressPreviewing = true
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                    },
                     onTap = {
                         if (showStoryboard) {
                             showStoryboard = false
@@ -424,9 +563,108 @@ fun VideoPlayerDialog(
             modifier = Modifier.fillMaxSize()
         )
 
+        // 1.3 Long-Press Live Frame Playback Overlay (hold screen to browse live frames, release to seek)
+        AnimatedVisibility(
+            visible = isLongPressPreviewing,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(120)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                val readySprite = spriteSheet
+                when {
+                    readySprite != null -> {
+                        SpriteTileCanvas(
+                            sprite = readySprite,
+                            tile = readySprite.tileForPosition(longPressPreviewPosMs),
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    longPressFrame != null -> {
+                        Image(
+                            bitmap = longPressFrame!!.asImageBitmap(),
+                            contentDescription = "实时帧预览",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    longPressFrameFailed -> {
+                        Text(
+                            text = "暂无法抽取实时帧",
+                            color = ObsidianColors.TextSecondary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
+                    else -> {
+                        CircularProgressIndicator(
+                            color = accent,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(30.dp)
+                        )
+                    }
+                }
+
+                // Top floating status pill
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 18.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    if (isLoadingLongPressFrame && readySprite == null) {
+                        CircularProgressIndicator(
+                            color = accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    Text(
+                        text = "实时帧快览 · ${Formatters.formatDurationSeconds(longPressPreviewPosMs / 1000L)} / ${Formatters.formatDurationSeconds(durationMs / 1000L)} · 松手跳转",
+                        style = ObsidianType.TelemetrySmall,
+                        color = Color.White,
+                        fontSize = 11.5.sp
+                    )
+                }
+
+                // Bottom live preview progress track
+                val previewFraction = (longPressPreviewPosMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 22.dp)
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.White.copy(alpha = 0.22f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(previewFraction.coerceAtLeast(0.02f))
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(accent)
+                    )
+                }
+            }
+        }
+
         // 1.4 Remote Streaming Buffering & Error Indicator
         AnimatedVisibility(
-            visible = isRemoteStream && (isBuffering || playbackError != null),
+            visible = isRemoteStream && !isLongPressPreviewing && (isBuffering || playbackError != null),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center)
@@ -503,7 +741,7 @@ fun VideoPlayerDialog(
 
         // 2. Obsidian Dark Custom Controls HUD
         AnimatedVisibility(
-            visible = showControls || isScrubbing || showStoryboard,
+            visible = !isLongPressPreviewing && (showControls || isScrubbing || showStoryboard),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -719,6 +957,28 @@ fun VideoPlayerDialog(
                                                 contentScale = ContentScale.Crop,
                                                 modifier = Modifier.fillMaxSize()
                                             )
+                                            if (isLoadingRealtimeFrame) {
+                                                CircularProgressIndicator(
+                                                    color = accent,
+                                                    strokeWidth = 1.8.dp,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(6.dp)
+                                                        .size(14.dp)
+                                                )
+                                            }
+                                        }
+                                        realtimeFrameFailed -> {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.fillMaxSize()
+                                            ) {
+                                                Text(
+                                                    text = "暂无预览帧",
+                                                    color = ObsidianColors.TextMuted,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
                                         }
                                         else -> {
                                             Box(

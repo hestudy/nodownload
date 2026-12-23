@@ -3,6 +3,7 @@ package com.nodownload.app.vault
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.io.EOFException
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -31,6 +32,8 @@ object VaultCipher {
     private const val GCM_IV_SIZE = 12
     private const val GCM_TAG_BITS = 128
     private const val PBKDF2_ITERATIONS = 100_000
+    private const val STREAM_BUFFER_SIZE = 256 * 1024
+    private const val PROGRESS_INTERVAL_MS = 80L
     private val random = SecureRandom()
 
     data class EncryptedFileHeader(
@@ -91,7 +94,8 @@ object VaultCipher {
         input: InputStream,
         plaintextLength: Long,
         output: OutputStream,
-        keyBytes: ByteArray
+        keyBytes: ByteArray,
+        onProgress: ((bytesProcessed: Long, totalBytes: Long) -> Unit)? = null
     ) {
         val baseIv = ByteArray(16).also { random.nextBytes(it) }
         val header = ByteBuffer.allocate(HEADER_SIZE)
@@ -104,18 +108,36 @@ object VaultCipher {
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(baseIv))
 
-        val buf = ByteArray(64 * 1024)
+        val inBuf = ByteArray(STREAM_BUFFER_SIZE)
+        val outBuf = ByteArray(STREAM_BUFFER_SIZE + 32)
+        var processed = 0L
+        var lastReportMs = 0L
+        onProgress?.invoke(0L, plaintextLength)
         while (true) {
-            val read = input.read(buf)
+            val read = input.read(inBuf)
             if (read <= 0) break
-            val enc = cipher.update(buf, 0, read)
-            if (enc != null && enc.isNotEmpty()) {
-                output.write(enc)
+            val encLen = cipher.update(inBuf, 0, read, outBuf, 0)
+            if (encLen > 0) {
+                output.write(outBuf, 0, encLen)
+            }
+            processed += read
+            if (onProgress != null) {
+                val now = System.currentTimeMillis()
+                if (now - lastReportMs >= PROGRESS_INTERVAL_MS || (plaintextLength > 0L && processed >= plaintextLength)) {
+                    lastReportMs = now
+                    onProgress(processed, plaintextLength)
+                }
             }
         }
         val tail = cipher.doFinal()
         if (tail != null && tail.isNotEmpty()) {
             output.write(tail)
+        }
+        if (processed != plaintextLength) {
+            throw EOFException("Truncated plaintext stream: expected $plaintextLength bytes, got $processed")
+        }
+        if (onProgress != null && plaintextLength == 0L) {
+            onProgress(0L, 0L)
         }
     }
 
@@ -133,7 +155,8 @@ object VaultCipher {
     fun decryptFileToStream(
         input: InputStream,
         output: OutputStream,
-        keyBytes: ByteArray
+        keyBytes: ByteArray,
+        onProgress: ((bytesProcessed: Long, totalBytes: Long) -> Unit)? = null
     ) {
         val headerBuf = ByteArray(HEADER_SIZE)
         var filled = 0
@@ -143,19 +166,34 @@ object VaultCipher {
             filled += r
         }
         val header = parseHeader(headerBuf)
+        val total = header.plaintextLength
         val cipher = createCtrCipherAtOffset(keyBytes, header.baseIv, 0L)
 
-        val buf = ByteArray(64 * 1024)
-        var remaining = header.plaintextLength
+        val inBuf = ByteArray(STREAM_BUFFER_SIZE)
+        val outBuf = ByteArray(STREAM_BUFFER_SIZE + 32)
+        var remaining = total
+        var processed = 0L
+        var lastReportMs = 0L
+        onProgress?.invoke(0L, total)
         while (remaining > 0L) {
-            val toRead = minOf(buf.size.toLong(), remaining).toInt()
-            val read = input.read(buf, 0, toRead)
-            if (read <= 0) break
-            val dec = cipher.update(buf, 0, read)
-            if (dec != null && dec.isNotEmpty()) {
-                output.write(dec)
+            val toRead = minOf(inBuf.size.toLong(), remaining).toInt()
+            val read = input.read(inBuf, 0, toRead)
+            if (read <= 0) {
+                throw EOFException("Truncated encrypted vault stream: $remaining bytes missing")
+            }
+            val decLen = cipher.update(inBuf, 0, read, outBuf, 0)
+            if (decLen > 0) {
+                output.write(outBuf, 0, decLen)
             }
             remaining -= read
+            processed += read
+            if (onProgress != null) {
+                val now = System.currentTimeMillis()
+                if (now - lastReportMs >= PROGRESS_INTERVAL_MS || remaining == 0L) {
+                    lastReportMs = now
+                    onProgress(processed, total)
+                }
+            }
         }
     }
 

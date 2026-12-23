@@ -436,9 +436,18 @@ class DownloadManager(
     private suspend fun finalizeOutput(task: DownloadTask, tempMp4: File, workDir: File, runGen: Long) {
         if (task.isPrivate) {
             updateTaskByEvent(task.id, DownloadEvent.ENTER_REMUX, expectedGen = runGen) {
-                it.copy(statusDetail = "AES-256 加密写入私密空间...")
+                it.copy(progress = 0.90f, speedBytesPerSec = 0L, statusDetail = "AES-256 加密写入私密空间 (0%)...")
             }
-            vaultRepository.ingestMp4Directly(tempMp4, task.title, task.qualityLabel)
+            vaultRepository.ingestMp4Directly(tempMp4, task.title, task.qualityLabel) { done, total ->
+                val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
+                    it.copy(
+                        progress = 0.90f + frac * 0.09f,
+                        statusDetail = "AES-256 加密写入私密空间 ($pct%) · ${Formatters.formatBytes(done)} / ${Formatters.formatBytes(total)}"
+                    )
+                }
+            }
             workDir.deleteRecursively()
             _tasks.update { list -> list.filterNot { it.id == task.id } }
             taskGenerations.remove(task.id)

@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version              = "1.7.2"
+	Version              = "1.7.3"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -48,6 +48,7 @@ type Manager struct {
 
 	mu                sync.RWMutex
 	vaultMu           sync.Mutex
+	wg                sync.WaitGroup
 	tasks             []*RemoteTask
 	files             map[string]*RemoteFile
 	runningCancel     map[string]context.CancelFunc
@@ -56,6 +57,7 @@ type Manager struct {
 	autoRetryDelays   []time.Duration
 	vaultKeys         map[string][]byte // RAM-only per-task vault keys; never persisted to disk
 	vaultTitles       map[string]string // RAM-only real titles for active private tasks
+	importProgress    map[string]*VaultImportProgress
 	taskSem           chan struct{}
 
 	tasksStorePath string
@@ -121,6 +123,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		autoRetryDelays: retryDelays,
 		vaultKeys:       make(map[string][]byte),
 		vaultTitles:     make(map[string]string),
+		importProgress:  make(map[string]*VaultImportProgress),
 		taskSem:         make(chan struct{}, cfg.MaxConcurrentTasks),
 		tasksStorePath: filepath.Join(cfg.WorkDir, "tasks.json"),
 		filesStorePath: filepath.Join(cfg.WorkDir, "files.json"),
@@ -155,6 +158,7 @@ func (m *Manager) Close() {
 		delete(m.vaultTitles, id)
 	}
 	m.mu.Unlock()
+	m.wg.Wait()
 }
 
 func (m *Manager) Health(ctx context.Context) HealthResponse {
@@ -254,6 +258,7 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 			required = req.TotalBytes*mult + minDiskBufferBytes
 		}
 		if freeB < required {
+			vaultcrypto.Wipe(vaultKey)
 			return nil, fmt.Errorf("insufficient disk space on router (free %d MB, need ~%d MB)", freeB/(1024*1024), required/(1024*1024))
 		}
 	}
@@ -318,6 +323,17 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 	}
 
 	m.mu.Lock()
+	for _, existing := range m.tasks {
+		if existing.IsActive() && existing.IsPrivate == req.IsPrivate && CanonicalizeURL(existing.Type, existing.URL) == targetCanonical {
+			cp := cloneTask(existing)
+			m.mu.Unlock()
+			vaultcrypto.Wipe(vaultKey)
+			if task.HasRawM3u8 {
+				_ = os.RemoveAll(filepath.Join(m.cfg.WorkDir, taskID))
+			}
+			return &CreateTaskResponse{Task: cp, AlreadyActive: true}, nil
+		}
+	}
 	if req.IsPrivate {
 		m.vaultKeys[taskID] = vaultKey
 		m.vaultTitles[taskID] = title
@@ -512,9 +528,11 @@ func (m *Manager) startTask(id string) {
 	ctx, cancel := context.WithCancel(m.rootCtx)
 	m.runningCancel[id] = cancel
 	taskSnapshot := cloneTask(t)
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	go func() {
+		defer m.wg.Done()
 		defer func() {
 			m.mu.Lock()
 			delete(m.runningCancel, id)
@@ -621,10 +639,15 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 			t.StatusDetail = "正在 AES-256-CTR 加密入库..."
 		})
 		m.mu.Lock()
-		vKey := m.vaultKeys[task.ID]
+		var localKey []byte
+		if rawKey := m.vaultKeys[task.ID]; len(rawKey) == 32 {
+			localKey = make([]byte, 32)
+			copy(localKey, rawKey)
+		}
 		realTitle := m.vaultTitles[task.ID]
 		m.mu.Unlock()
-		if len(vKey) != 32 {
+		defer vaultcrypto.Wipe(localKey)
+		if len(localKey) != 32 {
 			_ = os.RemoveAll(taskWorkDir)
 			m.updateTask(task.ID, func(t *RemoteTask) {
 				t.Status = StatusFailed
@@ -637,7 +660,18 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 		if realTitle == "" {
 			realTitle = "私密视频"
 		}
-		vf, encErr := m.EncryptMp4ToVault(outputPath, realTitle, vKey)
+		vf, encErr := m.EncryptMp4ToVaultWithProgress(outputPath, realTitle, localKey, func(done, total int64) {
+			if total <= 0 {
+				return
+			}
+			frac := clampFloat(float64(done)/float64(total), 0, 1)
+			pct := int(frac * 100)
+			m.updateTask(task.ID, func(t *RemoteTask) {
+				t.Status = StatusRemuxing
+				t.Progress = 0.96 + frac*0.035
+				t.StatusDetail = fmt.Sprintf("正在 AES-256-CTR 加密入库 (%d%%)...", pct)
+			})
+		})
 		// Wipe RAM key immediately after encryption
 		m.mu.Lock()
 		if k, ok := m.vaultKeys[task.ID]; ok {
@@ -955,6 +989,10 @@ func (m *Manager) GetFile(id string) *RemoteFile {
 
 func (m *Manager) DeleteFile(id string) error {
 	m.mu.Lock()
+	if _, importing := m.importProgress[id]; importing {
+		m.mu.Unlock()
+		return ErrImportInProgress
+	}
 	f, ok := m.files[id]
 	if !ok {
 		m.mu.Unlock()
@@ -1183,9 +1221,11 @@ func (m *Manager) scheduleAutoRetryIfEligible(id string, isPrivate bool, lastErr
 	t.StatusDetail = fmt.Sprintf("网络异常，%d 秒后自动断点续传 (%d/%d)", waitSec, attempt+1, len(m.autoRetryDelays))
 	t.UpdatedAt = time.Now().UnixMilli()
 	m.persistTasksLocked()
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	go func() {
+		defer m.wg.Done()
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
