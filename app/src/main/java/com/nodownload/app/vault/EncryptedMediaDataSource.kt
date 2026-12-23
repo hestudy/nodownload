@@ -4,18 +4,25 @@ import android.media.MediaDataSource
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Android MediaDataSource adapter for MediaMetadataRetriever over AES-256-CTR encrypted vault files.
- * Decrypts arbitrary byte ranges directly in memory with zero plaintext temporary files on disk.
+ * Decrypts arbitrary byte ranges directly in memory with zero plaintext temporary files on disk,
+ * reusing a cached Cipher across sequential reads to avoid per-call provider/key re-initialization.
  */
 class EncryptedMediaDataSource(
     encryptedFile: File,
-    private val keyBytes: ByteArray
+    keyBytes: ByteArray
 ) : MediaDataSource() {
 
     private val raf: RandomAccessFile
     private val header: VaultCipher.EncryptedFileHeader
+    private val keySpec = SecretKeySpec(keyBytes, "AES")
+    private val cipher: Cipher = Cipher.getInstance("AES/CTR/NoPadding")
+    private var cipherPosition: Long = -1L
     private var scratch = ByteArray(64 * 1024)
 
     init {
@@ -38,12 +45,24 @@ class EncryptedMediaDataSource(
             scratch = ByteArray(toRead)
         }
 
-        raf.seek(VaultCipher.HEADER_SIZE.toLong() + position)
+        if (position != cipherPosition) {
+            raf.seek(VaultCipher.HEADER_SIZE.toLong() + position)
+            val blockIndex = position / 16L
+            val intraBlockOffset = (position % 16L).toInt()
+            val counterIv = VaultCipher.computeCtrIv(header.baseIv, blockIndex)
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(counterIv))
+            if (intraBlockOffset > 0) {
+                cipher.update(ByteArray(intraBlockOffset))
+            }
+            cipherPosition = position
+        }
+
         val read = raf.read(scratch, 0, toRead)
         if (read <= 0) return -1
 
-        val cipher = VaultCipher.createCtrCipherAtOffset(keyBytes, header.baseIv, position)
-        return cipher.update(scratch, 0, read, buffer, offset)
+        val decrypted = cipher.update(scratch, 0, read, buffer, offset)
+        cipherPosition += read
+        return decrypted
     }
 
     override fun getSize(): Long = header.plaintextLength

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -195,4 +196,88 @@ func TestPureGoFmp4Remux(t *testing.T) {
 		t.Fatalf("pure-Go fMP4 remux failed: %v", err)
 	}
 	verifyMP4WithFFprobeAndDecode(t, ff, fp, outMP4, true)
+}
+
+func TestPureGoFmp4NegativeCtsOffsetsRemux(t *testing.T) {
+	ff, fp := requireFFmpegTools(t)
+	tmpDir := t.TempDir()
+
+	fragMP4 := filepath.Join(tmpDir, "frag_neg_cts.mp4")
+	if out, err := exec.Command(ff, "-y",
+		"-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=30",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+		"-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", "-g", "30", "-bf", "3",
+		"-c:a", "aac", "-b:a", "64k",
+		"-movflags", "frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets",
+		fragMP4,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("generate negative-CTS fMP4 fixture: %v\n%s", err, string(out))
+	}
+
+	if minCts := scanFmp4MinSignedCtsMs(fragMP4); minCts >= 0 {
+		t.Fatalf("expected fixture to contain negative trun v1 CTS offsets, got minCts=%dms", minCts)
+	}
+
+	r := &Remuxer{FFmpegPath: ""}
+	outMP4 := filepath.Join(tmpDir, "out_fmp4_negcts.mp4")
+	workDir := filepath.Join(tmpDir, "work")
+	_ = os.MkdirAll(workDir, 0o755)
+
+	if err := r.RemuxSegments(context.Background(), []string{fragMP4}, nil, true, false, outMP4, workDir); err != nil {
+		t.Fatalf("pure-Go negative-CTS fMP4 remux failed: %v", err)
+	}
+	verifyMP4WithFFprobeAndDecode(t, ff, fp, outMP4, true)
+
+	// Verify ZERO packets have wrapped 2^32 PTS (> 6s) or discard ('D') flag
+	pktOut, err := exec.Command(fp, "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0", outMP4).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffprobe packets failed: %v\n%s", err, string(pktOut))
+	}
+	pktLines := strings.Split(strings.TrimSpace(string(pktOut)), "\n")
+	if len(pktLines) < 100 {
+		t.Fatalf("expected >= 100 video packets for 4s@30fps, got %d", len(pktLines))
+	}
+	for i, line := range pktLines {
+		parts := strings.Split(line, ",")
+		if len(parts) < 3 {
+			continue
+		}
+		pts, err := strconv.ParseFloat(parts[0], 64)
+		if err != nil {
+			t.Fatalf("packet %d invalid pts_time %q", i, parts[0])
+		}
+		if pts < 0 || pts > 6.0 {
+			t.Fatalf("packet %d has corrupted PTS=%.6f (line=%q)", i, pts, line)
+		}
+		// Allow at most the final GOP tail to be trimmed by elst; middle-of-stream packets must never be discarded
+		if i < len(pktLines)-6 && strings.Contains(parts[2], "D") {
+			t.Fatalf("packet %d unexpectedly flagged discarded: %q", i, line)
+		}
+	}
+
+	// Verify decoded frames emerge in strict monotonic PTS order with no stutter jumps
+	frameOut, err := exec.Command(fp, "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "frame=pts_time", "-of", "csv=p=0", outMP4).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffprobe frames failed: %v\n%s", err, string(frameOut))
+	}
+	frameLines := strings.Split(strings.TrimSpace(string(frameOut)), "\n")
+	if len(frameLines) < 110 {
+		t.Fatalf("expected >= 110 decoded frames for 4s@30fps, got %d", len(frameLines))
+	}
+	prev := -1.0
+	for i, line := range frameLines {
+		pts, err := strconv.ParseFloat(strings.TrimRight(strings.TrimSpace(line), ","), 64)
+		if err != nil {
+			t.Fatalf("frame %d invalid pts %q", i, line)
+		}
+		if prev >= 0 && pts <= prev {
+			t.Fatalf("frame %d non-monotonic PTS: prev=%.6f cur=%.6f", i, prev, pts)
+		}
+		if prev >= 0 && pts-prev > 0.10 {
+			t.Fatalf("frame %d stutter gap detected: prev=%.6f cur=%.6f (delta=%.3fs)", i, prev, pts, pts-prev)
+		}
+		prev = pts
+	}
 }

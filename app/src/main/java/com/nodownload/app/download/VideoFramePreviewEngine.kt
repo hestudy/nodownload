@@ -112,7 +112,11 @@ class VideoFramePreviewEngine(context: Context) {
             (value.bitmap.byteCount / 1024).coerceAtLeast(1)
     }
 
-    suspend fun getOrGenerateSprite(
+    /**
+     * Loads a previously cached SpriteSheet from memory or disk without spawning
+     * MediaMetadataRetriever hardware decoding (safe to call immediately on playback start).
+     */
+    suspend fun getCachedSprite(
         filePath: String,
         durationMs: Long,
         isEncryptedVault: Boolean,
@@ -130,7 +134,6 @@ class VideoFramePreviewEngine(context: Context) {
 
         memoryCache.get(cacheKey)?.let { return@withContext it }
 
-        // 1. Check disk cache (encrypted .senc for Vault, plaintext .jpg for normal Library)
         val diskBitmap = if (isEncryptedVault && vaultKeyBytes != null && !vaultVideoId.isNullOrBlank()) {
             val encSprite = File(vaultSpritesDir, "$vaultVideoId.senc")
             if (encSprite.exists() && encSprite.length() > 32L) {
@@ -159,6 +162,28 @@ class VideoFramePreviewEngine(context: Context) {
             )
             memoryCache.put(cacheKey, sheet)
             return@withContext sheet
+        }
+        null
+    }
+
+    suspend fun getOrGenerateSprite(
+        filePath: String,
+        durationMs: Long,
+        isEncryptedVault: Boolean,
+        vaultKeyBytes: ByteArray? = null,
+        vaultVideoId: String? = null
+    ): SpriteSheet? = withContext(Dispatchers.IO) {
+        val file = File(filePath)
+        if (!file.exists() || file.length() == 0L) return@withContext null
+
+        getCachedSprite(filePath, durationMs, isEncryptedVault, vaultKeyBytes, vaultVideoId)?.let {
+            return@withContext it
+        }
+
+        val cacheKey = if (isEncryptedVault && !vaultVideoId.isNullOrBlank()) {
+            "vault_$vaultVideoId"
+        } else {
+            "plain_${file.nameWithoutExtension}_${file.length()}"
         }
 
         // 2. Generate 4x6 sprite sheet in one MediaMetadataRetriever pass

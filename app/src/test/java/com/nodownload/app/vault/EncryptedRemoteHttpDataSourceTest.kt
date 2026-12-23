@@ -2,7 +2,9 @@ package com.nodownload.app.vault
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -16,6 +18,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 @RunWith(RobolectricTestRunner::class)
@@ -41,8 +45,10 @@ class EncryptedRemoteHttpDataSourceTest {
         assertEquals(VaultCipher.HEADER_SIZE + plaintext.size, encryptedBlob.size)
 
         val expectedAuth = "Bearer secret-token"
+        val httpRequestCount = AtomicInteger(0)
         val mockClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
+                httpRequestCount.incrementAndGet()
                 val req = chain.request()
                 assertEquals(expectedAuth, req.header("Authorization"))
                 val range = req.header("Range").orEmpty()
@@ -63,10 +69,21 @@ class EncryptedRemoteHttpDataSourceTest {
             }
             .build()
 
+        val transferredBytes = AtomicLong(0L)
+        val listener = object : TransferListener {
+            override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+            override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+            override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                transferredBytes.addAndGet(bytesTransferred.toLong())
+            }
+            override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        }
+
         val factory = EncryptedRemoteHttpDataSource.Factory(
             okHttpClient = mockClient,
             authHeaders = mapOf("Authorization" to expectedAuth),
-            keyBytes = key
+            keyBytes = key,
+            transferListener = listener
         )
         val uri = Uri.parse("http://100.127.244.12:9830/api/v1/vault/files/abcdef012345/stream")
 
@@ -78,6 +95,7 @@ class EncryptedRemoteHttpDataSourceTest {
             (plaintext.size - 53).toLong() to 53L
         )
 
+        var expectedTransferredTotal = 0L
         for ((pos, len) in testRanges) {
             val ds = factory.createDataSource()
             try {
@@ -93,9 +111,13 @@ class EncryptedRemoteHttpDataSourceTest {
                 }
                 val expected = plaintext.copyOfRange(pos.toInt(), (pos + len).toInt())
                 assertArrayEquals("Mismatch at pos=$pos len=$len", expected, out.toByteArray())
+                expectedTransferredTotal += len
             } finally {
                 ds.close()
             }
         }
+        // Single-RTT inline header fetch on initial pos=0 + 1 request per subsequent range (5 total, never 6)
+        assertEquals(testRanges.size, httpRequestCount.get())
+        assertEquals(expectedTransferredTotal, transferredBytes.get())
     }
 }

@@ -65,6 +65,27 @@ class MediaAlgorithmFuzzTest {
     }
 
     @Test
+    fun trackPtsNormalizerPreservesVideoBFrameReorderingAndHandlesDiscontinuity() {
+        val videoNorm = AndroidMediaMuxerRemuxer.TrackPtsNormalizer(
+            defaultStepUs = 40_000L,
+            allowBFrameReordering = true
+        )
+        // Two 25fps B-frame GOPs followed by an #EXT-X-DISCONTINUITY reset back to 0
+        val inputPts = listOf(
+            0L, 120_000L, 40_000L, 80_000L,
+            240_000L, 160_000L, 200_000L,
+            // Discontinuity jump back to 0 (> 0.5s after a 1s clip)
+            1_000_000L, 1_120_000L, 1_040_000L, 1_080_000L,
+            0L, 120_000L, 40_000L, 80_000L
+        )
+        val out = inputPts.map { videoNorm.normalize(it) }
+        // First GOP must keep exact B-frame presentation timestamps (not clamped to 120_001 / 120_002!)
+        assertEquals(listOf(0L, 120_000L, 40_000L, 80_000L, 240_000L, 160_000L, 200_000L), out.subList(0, 7))
+        // After discontinuity (maxOutPts was 1_120_000, step 40_000 -> shifted base 1_160_000)
+        assertEquals(listOf(1_160_000L, 1_280_000L, 1_200_000L, 1_240_000L), out.subList(11, 15))
+    }
+
+    @Test
     fun m3u8ParserAndAdFilterPreserveInvariantsAcross300FuzzedPlaylists() {
         val rng = Random(27182818L)
         val tokens = listOf(

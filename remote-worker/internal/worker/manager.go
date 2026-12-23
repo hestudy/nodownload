@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version              = "1.7.1"
+	Version              = "1.7.2"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -578,6 +578,10 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 				t.StatusDetail = ifPrivate(task.IsPrivate, "私密下载中", "正在下载 MP4")
 			})
 		})
+		// Ensure moov box precedes mdat so remote HTTP Range playback starts and seeks cleanly
+		if finalErr == nil {
+			_ = remux.MakeFaststart(outputPath, outputPath)
+		}
 	} else {
 		finalSize, finalErr = m.runM3u8Task(ctx, task, rawM3u8, taskWorkDir, outputPath)
 	}

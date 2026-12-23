@@ -112,7 +112,7 @@ fun SnifferBottomSheet(
     defaultPrivateDownload: Boolean,
     onDismiss: () -> Unit,
     onClearAll: () -> Unit,
-    onPreview: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit,
+    onPreview: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean, sendToRemote: Boolean) -> Unit,
     onStartDownload: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit,
     remoteConfigured: Boolean = false,
     defaultRemoteDownload: Boolean = false,
@@ -146,7 +146,7 @@ internal fun SnifferSheetContent(
     defaultPrivateDownload: Boolean,
     onDismiss: () -> Unit,
     onClearAll: () -> Unit,
-    onPreview: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit,
+    onPreview: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean, sendToRemote: Boolean) -> Unit,
     onStartDownload: (media: DetectedMedia, variant: Variant?, isPrivate: Boolean) -> Unit,
     remoteConfigured: Boolean = false,
     defaultRemoteDownload: Boolean = false,
@@ -157,6 +157,7 @@ internal fun SnifferSheetContent(
     var sendToRemote by remember(remoteConfigured, defaultRemoteDownload, defaultPrivateDownload) {
         mutableStateOf(remoteConfigured && defaultRemoteDownload && !defaultPrivateDownload)
     }
+    val effectiveSendToRemote = sendToRemote && remoteConfigured && onStartRemoteDownload != null
 
     val m3u8Count = remember(snifferState.items) { snifferState.items.count { it.type == MediaType.M3U8 } }
     val mp4Count = remember(snifferState.items) { snifferState.items.count { it.type == MediaType.MP4 } }
@@ -433,10 +434,10 @@ internal fun SnifferSheetContent(
                                 media = item,
                                 isPrivate = isPrivateDownload,
                                 onPreview = { variant ->
-                                    onPreview(item, variant, isPrivateDownload)
+                                    onPreview(item, variant, isPrivateDownload, effectiveSendToRemote)
                                 },
                                 onDownload = { variant ->
-                                    if (sendToRemote && onStartRemoteDownload != null) {
+                                    if (effectiveSendToRemote) {
                                         onStartRemoteDownload(item, variant, isPrivateDownload)
                                     } else {
                                         onStartDownload(item, variant, isPrivateDownload)
@@ -450,10 +451,10 @@ internal fun SnifferSheetContent(
                                 media = item,
                                 isPrivate = isPrivateDownload,
                                 onPreview = {
-                                    onPreview(item, null, isPrivateDownload)
+                                    onPreview(item, null, isPrivateDownload, effectiveSendToRemote)
                                 },
                                 onDownload = {
-                                    if (sendToRemote && onStartRemoteDownload != null) {
+                                    if (effectiveSendToRemote) {
                                         onStartRemoteDownload(item, null, isPrivateDownload)
                                     } else {
                                         onStartDownload(item, null, isPrivateDownload)

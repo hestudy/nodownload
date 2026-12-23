@@ -85,13 +85,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import okhttp3.OkHttpClient
+import java.util.concurrent.atomic.AtomicLong
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.TileRect
@@ -155,19 +161,56 @@ fun VideoPlayerDialog(
         else -> ObsidianColors.Cyan
     }
 
+    val transferredBytesCounter = remember(filePath, isEncryptedVault, remoteStreamUrl) { AtomicLong(0L) }
+
     val player = remember(filePath, isEncryptedVault, remoteStreamUrl) {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
+        val transferListener = if (isRemoteStream) {
+            object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onBytesTransferred(
+                    source: DataSource,
+                    dataSpec: DataSpec,
+                    isNetwork: Boolean,
+                    bytesTransferred: Int
+                ) {
+                    if (bytesTransferred > 0) {
+                        transferredBytesCounter.addAndGet(bytesTransferred.toLong())
+                    }
+                }
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+            }
+        } else null
+
         val builder = ExoPlayer.Builder(context)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
+        if (isRemoteStream) {
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ 20_000,
+                    /* maxBufferMs = */ 90_000,
+                    /* bufferForPlaybackMs = */ 1_500,
+                    /* bufferForPlaybackAfterRebufferMs = */ 3_000
+                )
+                .setBackBuffer(/* backBufferDurationMs = */ 15_000, /* retainBackBufferFromKeyframe = */ true)
+                .build()
+            builder.setLoadControl(loadControl)
+        }
         when {
             isEncryptedVault && isRemoteStream && vaultKeyBytes != null && okHttpClient != null -> {
                 builder.setMediaSourceFactory(
                     DefaultMediaSourceFactory(
-                        EncryptedRemoteHttpDataSource.Factory(okHttpClient, remoteHeaders, vaultKeyBytes)
+                        EncryptedRemoteHttpDataSource.Factory(
+                            okHttpClient = okHttpClient,
+                            authHeaders = remoteHeaders,
+                            keyBytes = vaultKeyBytes,
+                            transferListener = transferListener
+                        )
                     )
                 )
             }
@@ -176,6 +219,7 @@ fun VideoPlayerDialog(
                 if (remoteHeaders.isNotEmpty()) {
                     factory.setDefaultRequestProperties(remoteHeaders)
                 }
+                transferListener?.let { factory.setTransferListener(it) }
                 builder.setMediaSourceFactory(DefaultMediaSourceFactory(factory))
             }
             isEncryptedVault && vaultKeyBytes != null -> {
@@ -198,6 +242,10 @@ fun VideoPlayerDialog(
     }
 
     var isPlaying by remember { mutableStateOf(true) }
+    var isBuffering by remember { mutableStateOf(isRemoteStream) }
+    var playbackError by remember { mutableStateOf<String?>(null) }
+    var bufferedAheadMs by remember { mutableLongStateOf(0L) }
+    var remoteSpeedBytesPerSec by remember { mutableLongStateOf(0L) }
     var currentPosMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(durationHintMs.coerceAtLeast(1L)) }
     var speedIndex by remember { mutableIntStateOf(1) } // 1.0x
@@ -230,9 +278,22 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Plan B: silently generate / load 24-frame Sprite Sheet in background (local files only)
+    // Plan B: load already-cached Sprite Sheet immediately (zero hardware decoder contention),
+    // and only generate a fresh 24-frame Sprite Sheet on demand when the user opens Storyboard or scrubs.
     LaunchedEffect(filePath, isEncryptedVault, vaultVideoId, isRemoteStream) {
         if (!isRemoteStream) {
+            spriteSheet = previewEngine.getCachedSprite(
+                filePath = filePath,
+                durationMs = durationHintMs,
+                isEncryptedVault = isEncryptedVault,
+                vaultKeyBytes = vaultKeyBytes,
+                vaultVideoId = vaultVideoId
+            )
+        }
+    }
+
+    LaunchedEffect(filePath, isEncryptedVault, vaultVideoId, isRemoteStream, showStoryboard, isScrubbing) {
+        if (!isRemoteStream && spriteSheet == null && (showStoryboard || isScrubbing)) {
             spriteSheet = previewEngine.getOrGenerateSprite(
                 filePath = filePath,
                 durationMs = durationHintMs,
@@ -251,14 +312,28 @@ fun VideoPlayerDialog(
         }
     }
 
-    // Poll ExoPlayer playback position
-    LaunchedEffect(player) {
+    // Poll ExoPlayer playback position & remote streaming throughput
+    LaunchedEffect(player, isRemoteStream) {
+        var lastBytes = transferredBytesCounter.get()
+        var lastSampleMs = System.currentTimeMillis()
         while (true) {
             isPlaying = player.isPlaying
             val dur = player.duration
             if (dur > 0L) durationMs = dur
             if (!isScrubbing) {
                 currentPosMs = player.currentPosition.coerceAtLeast(0L)
+            }
+            if (isRemoteStream) {
+                bufferedAheadMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+                val now = System.currentTimeMillis()
+                val elapsedMs = now - lastSampleMs
+                if (elapsedMs >= 500L) {
+                    val curBytes = transferredBytesCounter.get()
+                    val delta = (curBytes - lastBytes).coerceAtLeast(0L)
+                    remoteSpeedBytesPerSec = (delta * 1000L) / elapsedMs
+                    lastBytes = curBytes
+                    lastSampleMs = now
+                }
             }
             delay(250L)
         }
@@ -268,6 +343,18 @@ fun VideoPlayerDialog(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    playbackError = null
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                playbackError = "播放中断：${error.errorCodeName}"
             }
         }
         player.addListener(listener)
@@ -336,6 +423,49 @@ fun VideoPlayerDialog(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // 1.4 Remote Streaming Buffering & Error Indicator
+        AnimatedVisibility(
+            visible = isRemoteStream && (isBuffering || playbackError != null),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .border(
+                        1.dp,
+                        if (playbackError != null) ObsidianColors.Danger.copy(alpha = 0.6f) else accent.copy(alpha = 0.5f),
+                        RoundedCornerShape(999.dp)
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                if (playbackError == null) {
+                    CircularProgressIndicator(
+                        color = accent,
+                        strokeWidth = 2.2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                val statusText = playbackError ?: buildList {
+                    add("缓冲中")
+                    if (remoteSpeedBytesPerSec > 0L) {
+                        add(Formatters.formatSpeed(remoteSpeedBytesPerSec))
+                    }
+                    add("已缓冲 ${bufferedAheadMs / 1000L}s")
+                }.joinToString(" · ")
+                Text(
+                    text = statusText,
+                    style = ObsidianType.TelemetrySmall,
+                    color = if (playbackError != null) ObsidianColors.Danger else Color.White,
+                    fontSize = 12.sp
+                )
+            }
+        }
 
         // 1.5 Double-tap ±10s Seek Feedback Overlay
         AnimatedVisibility(
@@ -426,6 +556,14 @@ fun VideoPlayerDialog(
 
                         if (isEncryptedVault) {
                             ObsidianBadge("AES-256", ObsidianColors.Amber, filled = true)
+                        }
+                        if (isRemoteStream) {
+                            val telemetryLabel = if (remoteSpeedBytesPerSec > 0L) {
+                                "${Formatters.formatSpeed(remoteSpeedBytesPerSec)} · ${bufferedAheadMs / 1000L}s"
+                            } else {
+                                "缓冲 ${bufferedAheadMs / 1000L}s"
+                            }
+                            ObsidianBadge(telemetryLabel, accent)
                         }
 
                         Text(

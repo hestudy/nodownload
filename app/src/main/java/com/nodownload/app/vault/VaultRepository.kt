@@ -249,8 +249,13 @@ class VaultRepository(
         val encVideoFile = File(mediaDir, "$id.enc")
         val key = keyManager.getOrCreateDataKey()
 
-        encVideoFile.outputStream().buffered().use { output ->
-            VaultCipher.encryptStreamToFile(plaintextStream, plaintextLength, output, key)
+        try {
+            encVideoFile.outputStream().buffered().use { output ->
+                VaultCipher.encryptStreamToFile(plaintextStream, plaintextLength, output, key)
+            }
+        } catch (t: Throwable) {
+            encVideoFile.delete()
+            throw t
         }
 
         val entry = VaultVideo(

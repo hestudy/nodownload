@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EnhancedEncryption
@@ -76,6 +77,7 @@ import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.remote.RemoteTask
+import com.nodownload.app.remote.RemoteVaultPullProgress
 import com.nodownload.app.remote.RemoteVaultVideo
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
@@ -108,20 +110,26 @@ fun VaultScreen(
     remoteVaultTasks: List<RemoteTask> = emptyList(),
     remoteVaultError: String? = null,
     remoteVaultFreeBytes: Long? = null,
+    remoteVaultPullTasks: List<RemoteVaultPullProgress> = emptyList(),
     onRefreshRemoteVault: (() -> Unit)? = null,
     onPlayRemoteVault: ((RemoteVaultVideo) -> Unit)? = null,
     onPullRemoteVaultToLocal: ((RemoteVaultVideo) -> Unit)? = null,
+    onCancelRemoteVaultPull: ((String) -> Unit)? = null,
     onDeleteRemoteVault: ((RemoteVaultVideo) -> Unit)? = null,
     onPauseRemoteVaultTask: ((String) -> Unit)? = null,
     onResumeRemoteVaultTask: ((String) -> Unit)? = null,
     onDeleteRemoteVaultTask: ((String) -> Unit)? = null,
     onFallbackRemoteVaultTaskToLocal: ((RemoteTask) -> Unit)? = null,
-    onReauthenticatePin: (() -> Unit)? = null
+    onReauthenticatePin: (() -> Unit)? = null,
+    isVideoPlaying: Boolean = false
 ) {
     val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
     val remoteTotalBytes = remember(remoteVaultVideos) { remoteVaultVideos.sumOf { it.sizeBytes } }
     val activeRemoteVaultTasks = remember(remoteVaultTasks) {
         remoteVaultTasks.filter { it.status != DownloadStatus.COMPLETED }
+    }
+    val pullProgressByVideoId = remember(remoteVaultPullTasks) {
+        remoteVaultPullTasks.associateBy { it.videoId }
     }
     var vaultTab by remember { mutableIntStateOf(0) }
     var previewingId by remember { mutableStateOf<String?>(null) }
@@ -133,9 +141,21 @@ fun VaultScreen(
     }
     LaunchedEffect(vaultTab, remoteConfigured, isDecoyMode) {
         if (remoteConfigured && vaultTab == 1 && !isDecoyMode && onRefreshRemoteVault != null) {
+            onRefreshRemoteVault()
+        }
+    }
+    LaunchedEffect(vaultTab, remoteConfigured, isDecoyMode, isVideoPlaying, activeRemoteVaultTasks.isNotEmpty()) {
+        if (
+            remoteConfigured &&
+            vaultTab == 1 &&
+            !isDecoyMode &&
+            !isVideoPlaying &&
+            activeRemoteVaultTasks.isNotEmpty() &&
+            onRefreshRemoteVault != null
+        ) {
             while (true) {
-                onRefreshRemoteVault()
                 delay(2500L)
+                onRefreshRemoteVault()
             }
         }
     }
@@ -312,6 +332,15 @@ fun VaultScreen(
                     }
                 }
 
+                // Active remote-to-local encrypted copy tasks
+                if (!isDecoyMode && remoteVaultPullTasks.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    VaultPullProgressList(
+                        tasks = remoteVaultPullTasks,
+                        onCancel = onCancelRemoteVaultPull
+                    )
+                }
+
                 // Active encrypted remote download tasks
                 if (shownRemoteTasks.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
@@ -453,6 +482,7 @@ fun VaultScreen(
                         items(shownRemoteVideos, key = { it.id }) { rv ->
                             RemoteVaultVideoCard(
                                 video = rv,
+                                pullProgress = pullProgressByVideoId[rv.id],
                                 onPlay = { onPlayRemoteVault?.invoke(rv) },
                                 onPullToLocalVault = { onPullRemoteVaultToLocal?.invoke(rv) },
                                 onRequestDelete = { pendingDeleteRemoteVideo = rv },
@@ -499,6 +529,14 @@ fun VaultScreen(
                         ObsidianBadge("退后台自动落锁", ObsidianColors.TextSecondary)
                     }
                 }
+            }
+
+            if (!isDecoyMode && remoteVaultPullTasks.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                VaultPullProgressList(
+                    tasks = remoteVaultPullTasks,
+                    onCancel = onCancelRemoteVaultPull
+                )
             }
 
             Spacer(Modifier.height(14.dp))
@@ -565,14 +603,99 @@ fun VaultScreen(
 }
 
 @Composable
+internal fun VaultPullProgressList(
+    tasks: List<RemoteVaultPullProgress>,
+    onCancel: ((String) -> Unit)?
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        tasks.forEach { task ->
+            val pct = (task.progress * 100f).toInt().coerceIn(0, 100)
+            ObsidianCard(
+                shape = RoundedCornerShape(14.dp),
+                accentBorder = ObsidianColors.Cyan,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = task.title,
+                            color = ObsidianColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "$pct%",
+                                style = ObsidianType.TelemetrySmall,
+                                color = ObsidianColors.Cyan,
+                                fontSize = 11.sp
+                            )
+                            if (onCancel != null) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "取消拉回",
+                                    tint = ObsidianColors.TextMuted,
+                                    modifier = Modifier
+                                        .size(17.dp)
+                                        .clickable { onCancel(task.videoId) }
+                                )
+                            }
+                        }
+                    }
+                    ObsidianProgressTrack(
+                        progress = task.progress,
+                        brush = ObsidianColors.PrimaryGradient,
+                        height = 4.dp
+                    )
+                    val detail = buildList {
+                        add("加密复制至本机 · 保留远端副本")
+                        if (task.totalBytes > 0L) {
+                            add("${Formatters.formatBytes(task.bytesCopied)} / ${Formatters.formatBytes(task.totalBytes)}")
+                        } else if (task.bytesCopied > 0L) {
+                            add(Formatters.formatBytes(task.bytesCopied))
+                        }
+                        if (task.speedBytesPerSec > 0L) {
+                            add(Formatters.formatSpeed(task.speedBytesPerSec))
+                        }
+                    }.joinToString(" · ")
+                    Text(
+                        text = detail,
+                        style = ObsidianType.TelemetrySmall,
+                        color = ObsidianColors.TextSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RemoteVaultVideoCard(
     video: RemoteVaultVideo,
+    pullProgress: RemoteVaultPullProgress? = null,
     onPlay: () -> Unit,
     onPullToLocalVault: () -> Unit,
     onRequestDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember(video.id) { mutableStateOf(false) }
+    val pullPct = pullProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
 
     ObsidianCard(
         shape = RoundedCornerShape(16.dp),
@@ -609,8 +732,12 @@ private fun RemoteVaultVideoCard(
             }
 
             DarkPillTag(
-                text = if (video.resolutionLabel.isNotBlank()) "密文 · ${video.resolutionLabel}" else "软路由密文",
-                accent = ObsidianColors.Amber,
+                text = when {
+                    pullPct != null -> "拉回中 $pullPct%"
+                    video.resolutionLabel.isNotBlank() -> "密文 · ${video.resolutionLabel}"
+                    else -> "软路由密文"
+                },
+                accent = if (pullPct != null) ObsidianColors.Cyan else ObsidianColors.Amber,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(7.dp)
@@ -623,6 +750,23 @@ private fun RemoteVaultVideoCard(
                         .align(Alignment.BottomEnd)
                         .padding(7.dp)
                 )
+            }
+
+            if (pullProgress != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(pullProgress.progress.coerceIn(0.02f, 1f))
+                            .height(3.dp)
+                            .background(ObsidianColors.Cyan)
+                    )
+                }
             }
         }
 
@@ -687,8 +831,23 @@ private fun RemoteVaultVideoCard(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("加密拉回本机保险箱", color = ObsidianColors.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
-                        leadingIcon = { Icon(Icons.Rounded.Download, null, tint = ObsidianColors.Cyan, modifier = Modifier.size(16.dp)) },
+                        text = {
+                            Text(
+                                text = if (pullPct != null) "正在加密拉回 ($pullPct%)…" else "加密拉回本机保险箱",
+                                color = if (pullPct != null) ObsidianColors.TextMuted else ObsidianColors.Cyan,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        },
+                        enabled = pullPct == null,
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Download,
+                                null,
+                                tint = if (pullPct != null) ObsidianColors.TextMuted else ObsidianColors.Cyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onPullToLocalVault()

@@ -412,7 +412,7 @@ class UiCraftCaptureTest {
                                 defaultPrivateDownload = false,
                                 onDismiss = {},
                                 onClearAll = {},
-                                onPreview = { _, _, _ -> },
+                                onPreview = { _, _, _, _ -> },
                                 onStartDownload = { _, _, _ -> }
                             )
                         }
@@ -719,7 +719,7 @@ class UiCraftCaptureTest {
                                 defaultPrivateDownload = true,
                                 onDismiss = {},
                                 onClearAll = {},
-                                onPreview = { _, _, _ -> },
+                                onPreview = { _, _, _, _ -> },
                                 onStartDownload = { _, _, _ -> }
                             )
                         }

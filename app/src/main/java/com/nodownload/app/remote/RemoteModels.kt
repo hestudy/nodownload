@@ -145,6 +145,17 @@ data class RemoteVaultVideo(
     val addedAt: Long = 0L
 )
 
+data class RemoteVaultPullProgress(
+    val videoId: String,
+    val title: String,
+    val bytesCopied: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long = 0L
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (bytesCopied.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
 object RemoteDownloadPolicy {
     /**
      * Private / incognito browsing tabs never default to remote router storage to preserve

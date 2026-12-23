@@ -39,13 +39,34 @@ interface VideoRemuxer {
  */
 class AndroidMediaMuxerRemuxer : VideoRemuxer {
 
-    internal class TrackPtsNormalizer(private val defaultStepUs: Long) {
+    internal class TrackPtsNormalizer(
+        private val defaultStepUs: Long,
+        private val allowBFrameReordering: Boolean = false
+    ) {
         private var lastRawPts: Long = -1L
+        private var maxRawPts: Long = -1L
         private var lastOutPts: Long = -1L
+        private var maxOutPts: Long = -1L
         private var offsetUs: Long = 0L
 
         fun normalize(rawPtsUs: Long): Long {
             val safeRaw = rawPtsUs.coerceAtLeast(0L)
+            if (allowBFrameReordering) {
+                // Only treat a large backward jump (> 0.5s from max raw PTS) as an #EXT-X-DISCONTINUITY.
+                // Small backward deltas within a GOP (e.g. 33–200ms) are legitimate B-frame presentation
+                // timestamps in decode order and MUST be preserved so MediaMuxer writes accurate ctts.
+                if (maxRawPts >= 0L && safeRaw < maxRawPts && (maxRawPts - safeRaw) > 500_000L) {
+                    offsetUs = (maxOutPts + defaultStepUs) - safeRaw
+                    maxRawPts = safeRaw
+                }
+                val outPts = (safeRaw + offsetUs).coerceAtLeast(0L)
+                if (safeRaw > maxRawPts) maxRawPts = safeRaw
+                if (outPts > maxOutPts) maxOutPts = outPts
+                lastRawPts = safeRaw
+                lastOutPts = outPts
+                return outPts
+            }
+
             if (lastRawPts >= 0L && lastRawPts > safeRaw && (lastRawPts - safeRaw) > 500_000L) {
                 // Backward jump across #EXT-X-DISCONTINUITY: shift offset smoothly forward
                 offsetUs = (lastOutPts + defaultStepUs) - safeRaw
@@ -56,6 +77,8 @@ class AndroidMediaMuxerRemuxer : VideoRemuxer {
             }
             lastRawPts = safeRaw
             lastOutPts = outPts
+            if (safeRaw > maxRawPts) maxRawPts = safeRaw
+            if (outPts > maxOutPts) maxOutPts = outPts
             return outPts
         }
     }
@@ -182,7 +205,11 @@ class AndroidMediaMuxerRemuxer : VideoRemuxer {
                     extractor.selectTrack(i)
                     val dst = muxer.addTrack(format)
                     trackMap[i] = dst
-                    normalizers[dst] = TrackPtsNormalizer(if (mime.startsWith("video/")) 33_333L else 23_220L)
+                    val isVideo = mime.startsWith("video/")
+                    normalizers[dst] = TrackPtsNormalizer(
+                        defaultStepUs = if (isVideo) 33_333L else 23_220L,
+                        allowBFrameReordering = isVideo
+                    )
                     if (format.containsKey(MediaFormat.KEY_DURATION)) {
                         maxDurationUs = maxOf(maxDurationUs, format.getLong(MediaFormat.KEY_DURATION))
                     }
@@ -302,8 +329,8 @@ class AndroidMediaMuxerRemuxer : VideoRemuxer {
 
             val buffer = ByteBuffer.allocate(maxInputSize.coerceAtLeast(1024 * 1024))
             val info = MediaCodec.BufferInfo()
-            val videoNorm = TrackPtsNormalizer(33_333L)
-            val audioNorm = TrackPtsNormalizer(23_220L)
+            val videoNorm = TrackPtsNormalizer(33_333L, allowBFrameReordering = true)
+            val audioNorm = TrackPtsNormalizer(23_220L, allowBFrameReordering = false)
 
             fun seekToTrack(ex: MediaExtractor, targetTrack: Int): Boolean {
                 while (true) {

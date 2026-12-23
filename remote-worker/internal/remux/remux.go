@@ -3,6 +3,7 @@ package remux
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -271,76 +272,30 @@ func remuxTSPureGo(ctx context.Context, videoFiles []string, audioFiles []string
 	videoClock := newTSClockNormalizer(40)
 	audioClock := newTSClockNormalizer(23)
 
-	// Only take audio from the primary TS stream if no separate audioFiles were provided
-	takeAudioFromPrimary := len(audioFiles) == 0
-
-	primaryDemuxer := mpeg2.NewTSDemuxer()
-	primaryDemuxer.OnFrame = func(cid mpeg2.TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {
-		if writeErr != nil || len(frame) == 0 {
-			return
-		}
-		switch cid {
-		case mpeg2.TS_STREAM_H264:
-			if !hasVideo {
-				vtid = muxer.AddVideoTrack(mp4.MP4_CODEC_H264)
-				hasVideo = true
-			}
-			nPTS, nDTS := videoClock.normalize(pts, dts)
-			writeErr = muxer.Write(vtid, frame, nPTS, nDTS)
-			frameCount++
-		case mpeg2.TS_STREAM_H265:
-			if !hasVideo {
-				vtid = muxer.AddVideoTrack(mp4.MP4_CODEC_H265)
-				hasVideo = true
-			}
-			nPTS, nDTS := videoClock.normalize(pts, dts)
-			writeErr = muxer.Write(vtid, frame, nPTS, nDTS)
-			frameCount++
-		case mpeg2.TS_STREAM_AAC:
-			if !takeAudioFromPrimary {
-				return
-			}
-			if !hasAudio {
-				atid = muxer.AddAudioTrack(mp4.MP4_CODEC_AAC)
-				hasAudio = true
-			}
-			n, err := writeSplitAAC(muxer, atid, audioClock, frame, pts, dts)
-			writeErr = err
-			frameCount += n
-		case mpeg2.TS_STREAM_AUDIO_MPEG1, mpeg2.TS_STREAM_AUDIO_MPEG2:
-			if !takeAudioFromPrimary {
-				return
-			}
-			if !hasAudio {
-				atid = muxer.AddAudioTrack(mp4.MP4_CODEC_MP3)
-				hasAudio = true
-			}
-			nPTS, nDTS := audioClock.normalize(pts, dts)
-			writeErr = muxer.Write(atid, frame, nPTS, nDTS)
-			frameCount++
-		}
-	}
-
-	// Stream primary TS segments lazily (constant low RAM footprint)
-	primaryReader := newSequentialFileReader(ctx, videoFiles)
-	defer primaryReader.Close()
-	if err := primaryDemuxer.Input(bufio.NewReaderSize(primaryReader, 64*1024)); err != nil && !errors.Is(err, io.EOF) {
-		_ = os.Remove(outPath)
-		return fmt.Errorf("demux primary TS: %w", err)
-	}
-	if writeErr != nil {
-		_ = os.Remove(outPath)
-		return fmt.Errorf("mux primary frames: %w", writeErr)
-	}
-
-	// Separate audio TS segments (dual-track HLS)
-	if len(audioFiles) > 0 {
-		audioDemuxer := mpeg2.NewTSDemuxer()
-		audioDemuxer.OnFrame = func(cid mpeg2.TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {
+	// Single-track TS (video + optional muxed audio in the same TS stream): stream lazily with constant RAM
+	if len(audioFiles) == 0 {
+		primaryDemuxer := mpeg2.NewTSDemuxer()
+		primaryDemuxer.OnFrame = func(cid mpeg2.TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {
 			if writeErr != nil || len(frame) == 0 {
 				return
 			}
 			switch cid {
+			case mpeg2.TS_STREAM_H264:
+				if !hasVideo {
+					vtid = muxer.AddVideoTrack(mp4.MP4_CODEC_H264)
+					hasVideo = true
+				}
+				nPTS, nDTS := videoClock.normalize(pts, dts)
+				writeErr = muxer.Write(vtid, frame, nPTS, nDTS)
+				frameCount++
+			case mpeg2.TS_STREAM_H265:
+				if !hasVideo {
+					vtid = muxer.AddVideoTrack(mp4.MP4_CODEC_H265)
+					hasVideo = true
+				}
+				nPTS, nDTS := videoClock.normalize(pts, dts)
+				writeErr = muxer.Write(vtid, frame, nPTS, nDTS)
+				frameCount++
 			case mpeg2.TS_STREAM_AAC:
 				if !hasAudio {
 					atid = muxer.AddAudioTrack(mp4.MP4_CODEC_AAC)
@@ -359,15 +314,166 @@ func remuxTSPureGo(ctx context.Context, videoFiles []string, audioFiles []string
 				frameCount++
 			}
 		}
-		audioReader := newSequentialFileReader(ctx, audioFiles)
-		defer audioReader.Close()
-		if err := audioDemuxer.Input(bufio.NewReaderSize(audioReader, 64*1024)); err != nil && !errors.Is(err, io.EOF) {
+
+		primaryReader := newSequentialFileReader(ctx, videoFiles)
+		defer primaryReader.Close()
+		if err := primaryDemuxer.Input(bufio.NewReaderSize(primaryReader, 64*1024)); err != nil && !errors.Is(err, io.EOF) {
 			_ = os.Remove(outPath)
-			return fmt.Errorf("demux audio TS: %w", err)
+			return fmt.Errorf("demux primary TS: %w", err)
 		}
 		if writeErr != nil {
 			_ = os.Remove(outPath)
-			return fmt.Errorf("mux audio frames: %w", writeErr)
+			return fmt.Errorf("mux primary frames: %w", writeErr)
+		}
+	} else {
+		// Dual-track TS: demux video and audio concurrently via small bounded channels and
+		// interleave by ascending DTS so playback never seeks across the whole file.
+		type tsFrame struct {
+			cid  mpeg2.TS_STREAM_TYPE
+			data []byte
+			pts  uint64
+			dts  uint64
+		}
+		interleaveCtx, cancelInterleave := context.WithCancel(ctx)
+		defer cancelInterleave()
+
+		videoCh := make(chan tsFrame, 32)
+		audioCh := make(chan tsFrame, 64)
+		videoErrCh := make(chan error, 1)
+		audioErrCh := make(chan error, 1)
+
+		go func() {
+			defer close(videoCh)
+			demux := mpeg2.NewTSDemuxer()
+			demux.OnFrame = func(cid mpeg2.TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {
+				if len(frame) == 0 || (cid != mpeg2.TS_STREAM_H264 && cid != mpeg2.TS_STREAM_H265) {
+					return
+				}
+				cp := make([]byte, len(frame))
+				copy(cp, frame)
+				nPTS, nDTS := videoClock.normalize(pts, dts)
+				select {
+				case videoCh <- tsFrame{cid: cid, data: cp, pts: nPTS, dts: nDTS}:
+				case <-interleaveCtx.Done():
+				}
+			}
+			r := newSequentialFileReader(interleaveCtx, videoFiles)
+			defer r.Close()
+			err := demux.Input(bufio.NewReaderSize(r, 64*1024))
+			if err != nil && !errors.Is(err, io.EOF) {
+				videoErrCh <- err
+			} else {
+				videoErrCh <- nil
+			}
+		}()
+
+		go func() {
+			defer close(audioCh)
+			demux := mpeg2.NewTSDemuxer()
+			demux.OnFrame = func(cid mpeg2.TS_STREAM_TYPE, frame []byte, pts uint64, dts uint64) {
+				if len(frame) == 0 {
+					return
+				}
+				switch cid {
+				case mpeg2.TS_STREAM_AAC, mpeg2.TS_STREAM_AUDIO_MPEG1, mpeg2.TS_STREAM_AUDIO_MPEG2:
+					cp := make([]byte, len(frame))
+					copy(cp, frame)
+					select {
+					case audioCh <- tsFrame{cid: cid, data: cp, pts: pts, dts: dts}:
+					case <-interleaveCtx.Done():
+					}
+				}
+			}
+			r := newSequentialFileReader(interleaveCtx, audioFiles)
+			defer r.Close()
+			err := demux.Input(bufio.NewReaderSize(r, 64*1024))
+			if err != nil && !errors.Is(err, io.EOF) {
+				audioErrCh <- err
+			} else {
+				audioErrCh <- nil
+			}
+		}()
+
+		nextV, okV := <-videoCh
+		nextA, okA := <-audioCh
+		var audioPeekDTS uint64
+		if okA {
+			// Preview normalized DTS on demand only when writing; compare using monotonic audioClock estimate
+			audioPeekDTS = 0
+		}
+		var audioBaseDTS int64 = -1
+		calcAudioOrderDTS := func(raw uint64) uint64 {
+			if audioBaseDTS < 0 {
+				audioBaseDTS = int64(raw)
+				return 0
+			}
+			d := int64(raw) - audioBaseDTS
+			if d < 0 {
+				return audioPeekDTS
+			}
+			return uint64(d)
+		}
+
+		for (okV || okA) && writeErr == nil {
+			pickVideo := false
+			if okV && okA {
+				audioPeekDTS = calcAudioOrderDTS(nextA.dts)
+				pickVideo = nextV.dts <= audioPeekDTS
+			} else if okV {
+				pickVideo = true
+			}
+
+			if pickVideo {
+				if !hasVideo {
+					if nextV.cid == mpeg2.TS_STREAM_H265 {
+						vtid = muxer.AddVideoTrack(mp4.MP4_CODEC_H265)
+					} else {
+						vtid = muxer.AddVideoTrack(mp4.MP4_CODEC_H264)
+					}
+					hasVideo = true
+				}
+				writeErr = muxer.Write(vtid, nextV.data, nextV.pts, nextV.dts)
+				frameCount++
+				nextV, okV = <-videoCh
+			} else {
+				switch nextA.cid {
+				case mpeg2.TS_STREAM_AAC:
+					if !hasAudio {
+						atid = muxer.AddAudioTrack(mp4.MP4_CODEC_AAC)
+						hasAudio = true
+					}
+					n, err := writeSplitAAC(muxer, atid, audioClock, nextA.data, nextA.pts, nextA.dts)
+					writeErr = err
+					frameCount += n
+				case mpeg2.TS_STREAM_AUDIO_MPEG1, mpeg2.TS_STREAM_AUDIO_MPEG2:
+					if !hasAudio {
+						atid = muxer.AddAudioTrack(mp4.MP4_CODEC_MP3)
+						hasAudio = true
+					}
+					nPTS, nDTS := audioClock.normalize(nextA.pts, nextA.dts)
+					writeErr = muxer.Write(atid, nextA.data, nPTS, nDTS)
+					frameCount++
+				}
+				nextA, okA = <-audioCh
+			}
+		}
+
+		if writeErr != nil {
+			cancelInterleave()
+		}
+		vErr := <-videoErrCh
+		aErr := <-audioErrCh
+		if writeErr != nil {
+			_ = os.Remove(outPath)
+			return fmt.Errorf("mux dual-track TS frames: %w", writeErr)
+		}
+		if vErr != nil {
+			_ = os.Remove(outPath)
+			return fmt.Errorf("demux primary TS: %w", vErr)
+		}
+		if aErr != nil {
+			_ = os.Remove(outPath)
+			return fmt.Errorf("demux audio TS: %w", aErr)
 		}
 	}
 
@@ -381,6 +487,180 @@ func remuxTSPureGo(ctx context.Context, videoFiles []string, audioFiles []string
 		return fmt.Errorf("write MP4 trailer: %w", err)
 	}
 	return mp4File.Close()
+}
+
+// scanFmp4MinSignedCtsMs walks moov/moof boxes in an fMP4 file (seeking past mdat)
+// to find the most-negative signed trun v1 sample_composition_time_offset in milliseconds.
+// gomedia's MovDemuxer decodes trun v1 signed int32 offsets as unsigned uint32, which
+// wraps negative B-frame CTS offsets into ~+2^32 ticks (hours in the future).
+func scanFmp4MinSignedCtsMs(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0
+	}
+	fileSize := fi.Size()
+
+	timescales := make(map[uint32]uint32)
+	var minCtsMs int64 = 0
+
+	var walk func(start, end int64, curTrackID uint32)
+	walk = func(start, end int64, curTrackID uint32) {
+		pos := start
+		var hdr [16]byte
+		for pos+8 <= end {
+			if _, err := f.ReadAt(hdr[:8], pos); err != nil {
+				return
+			}
+			size := int64(binary.BigEndian.Uint32(hdr[0:4]))
+			typ := string(hdr[4:8])
+			hdrLen := int64(8)
+			if size == 1 {
+				if pos+16 > end {
+					return
+				}
+				if _, err := f.ReadAt(hdr[8:16], pos+8); err != nil {
+					return
+				}
+				size = int64(binary.BigEndian.Uint64(hdr[8:16]))
+				hdrLen = 16
+			} else if size == 0 {
+				size = end - pos
+			}
+			if size < hdrLen || pos+size > end {
+				return
+			}
+			bodyStart := pos + hdrLen
+			bodyEnd := pos + size
+
+			switch typ {
+			case "moov", "trak", "mdia", "moof", "traf":
+				walk(bodyStart, bodyEnd, curTrackID)
+			case "tkhd":
+				if bodyEnd-bodyStart >= 20 {
+					var b [24]byte
+					n := bodyEnd - bodyStart
+					if n > 24 {
+						n = 24
+					}
+					if _, err := f.ReadAt(b[:n], bodyStart); err == nil {
+						ver := b[0]
+						if ver == 1 && n >= 24 {
+							curTrackID = binary.BigEndian.Uint32(b[20:24])
+						} else if ver == 0 && n >= 16 {
+							curTrackID = binary.BigEndian.Uint32(b[12:16])
+						}
+					}
+				}
+			case "mdhd":
+				if curTrackID > 0 && bodyEnd-bodyStart >= 20 {
+					var b [24]byte
+					n := bodyEnd - bodyStart
+					if n > 24 {
+						n = 24
+					}
+					if _, err := f.ReadAt(b[:n], bodyStart); err == nil {
+						ver := b[0]
+						if ver == 1 && n >= 24 {
+							timescales[curTrackID] = binary.BigEndian.Uint32(b[20:24])
+						} else if ver == 0 && n >= 16 {
+							timescales[curTrackID] = binary.BigEndian.Uint32(b[12:16])
+						}
+					}
+				}
+			case "tfhd":
+				if bodyEnd-bodyStart >= 8 {
+					var b [8]byte
+					if _, err := f.ReadAt(b[:], bodyStart); err == nil {
+						curTrackID = binary.BigEndian.Uint32(b[4:8])
+					}
+				}
+			case "trun":
+				if bodyEnd-bodyStart >= 8 && bodyEnd-bodyStart <= 4*1024*1024 {
+					buf := make([]byte, bodyEnd-bodyStart)
+					if _, err := f.ReadAt(buf, bodyStart); err == nil {
+						ver := buf[0]
+						flags := uint32(buf[1])<<16 | uint32(buf[2])<<8 | uint32(buf[3])
+						if ver == 1 && (flags&0x000800) != 0 {
+							sampleCount := int(binary.BigEndian.Uint32(buf[4:8]))
+							off := 8
+							if flags&0x000001 != 0 {
+								off += 4
+							}
+							if flags&0x000004 != 0 {
+								off += 4
+							}
+							ts := timescales[curTrackID]
+							if ts == 0 {
+								ts = 90000
+							}
+							for i := 0; i < sampleCount; i++ {
+								if flags&0x000100 != 0 {
+									off += 4
+								}
+								if flags&0x000200 != 0 {
+									off += 4
+								}
+								if flags&0x000400 != 0 {
+									off += 4
+								}
+								if off+4 > len(buf) {
+									break
+								}
+								ctsSigned := int32(binary.BigEndian.Uint32(buf[off : off+4]))
+								off += 4
+								if ctsSigned < 0 {
+									ctsMs := (int64(ctsSigned) * 1000) / int64(ts)
+									if ctsMs < minCtsMs {
+										minCtsMs = ctsMs
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			pos += size
+		}
+	}
+
+	walk(0, fileSize, 0)
+	return minCtsMs
+}
+
+// fixFmp4PacketTimestamps restores negative trun v1 composition time offsets that gomedia
+// decoded as unsigned uint32, and applies a constant positive ptsShiftMs so all output samples
+// satisfy pts >= dts (required by unsigned ctts v0) while keeping exact A/V sync.
+func fixFmp4PacketTimestamps(
+	pkt *mp4.AVPacket,
+	timescale uint32,
+	isVideoPkt bool,
+	ptsShiftMs uint64,
+) (uint64, uint64) {
+	dts := pkt.Dts
+	if !isVideoPkt {
+		return dts + ptsShiftMs, dts + ptsShiftMs
+	}
+	rawCtsMs := int64(pkt.Pts) - int64(pkt.Dts)
+	if timescale > 0 {
+		wrapMs := ((int64(1) << 32) * 1000 + int64(timescale)/2) / int64(timescale)
+		if wrapMs > 0 && rawCtsMs > wrapMs/2 {
+			rawCtsMs -= wrapMs
+		}
+	}
+	// Guard against extreme corrupt outliers while preserving normal B-frame reordering
+	if rawCtsMs < -10000 || rawCtsMs > 10000 {
+		rawCtsMs = 0
+	}
+	shiftedPts := int64(dts) + rawCtsMs + int64(ptsShiftMs)
+	if shiftedPts < int64(dts) {
+		shiftedPts = int64(dts)
+	}
+	return uint64(shiftedPts), dts
 }
 
 func remuxFmp4PureGo(
@@ -405,6 +685,14 @@ func remuxFmp4PureGo(
 		defer os.Remove(audioBlob)
 	}
 
+	// Pre-scan trun v1 negative CTS offsets so we can shift video PTS & audio PTS/DTS equally
+	// and write valid unsigned ctts v0 with exact B-frame presentation order and zero A/V drift.
+	var ptsShiftMs uint64
+	if minCts := scanFmp4MinSignedCtsMs(videoBlob); minCts < 0 {
+		// +2ms padding absorbs millisecond rounding between (dts+cts)*1000/T and dts*1000/T
+		ptsShiftMs = uint64(-minCts) + 2
+	}
+
 	mp4File, err := os.OpenFile(outPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
@@ -425,97 +713,166 @@ func remuxFmp4PureGo(
 		frameCount int
 	)
 
-	feedFmp4 := func(blobPath string, allowVideo, allowAudio bool) error {
-		f, err := os.Open(blobPath)
-		if err != nil {
-			return err
+	writePacket := func(pkt *mp4.AVPacket, trackInfoByID map[int]mp4.TrackInfo, allowVideo, allowAudio bool) error {
+		if pkt == nil || len(pkt.Data) == 0 {
+			return nil
 		}
-		defer f.Close()
-
-		demuxer := mp4.CreateMp4Demuxer(f)
-		tracks, err := demuxer.ReadHead()
-		if err != nil {
-			return err
-		}
-		trackInfoByID := make(map[int]mp4.TrackInfo, len(tracks))
-		for _, t := range tracks {
-			trackInfoByID[t.TrackId] = t
-		}
-
-		for {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		ti := trackInfoByID[pkt.TrackId]
+		switch pkt.Cid {
+		case mp4.MP4_CODEC_H264, mp4.MP4_CODEC_H265:
+			if !allowVideo {
+				return nil
 			}
-			pkt, err := demuxer.ReadPacket()
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
+			if !hasVideo {
+				var opts []mp4.TrackOption
+				if ti.Width > 0 && ti.Height > 0 {
+					opts = append(opts, mp4.WithVideoWidth(ti.Width), mp4.WithVideoHeight(ti.Height))
 				}
+				vtid = muxer.AddVideoTrack(pkt.Cid, opts...)
+				hasVideo = true
+			}
+			outPts, outDts := fixFmp4PacketTimestamps(pkt, ti.Timescale, true, ptsShiftMs)
+			if err := muxer.Write(vtid, pkt.Data, outPts, outDts); err != nil {
 				return err
 			}
-			if pkt == nil || len(pkt.Data) == 0 {
-				continue
+			frameCount++
+		case mp4.MP4_CODEC_AAC, mp4.MP4_CODEC_MP3, mp4.MP4_CODEC_OPUS:
+			if !allowAudio {
+				return nil
 			}
-			switch pkt.Cid {
-			case mp4.MP4_CODEC_H264, mp4.MP4_CODEC_H265:
-				if !allowVideo {
-					continue
+			if !hasAudio {
+				var opts []mp4.TrackOption
+				if ti.SampleRate > 0 {
+					opts = append(opts, mp4.WithAudioSampleRate(ti.SampleRate))
 				}
-				if !hasVideo {
-					var opts []mp4.TrackOption
-					if ti, ok := trackInfoByID[pkt.TrackId]; ok && ti.Width > 0 && ti.Height > 0 {
-						opts = append(opts, mp4.WithVideoWidth(ti.Width), mp4.WithVideoHeight(ti.Height))
-					}
-					vtid = muxer.AddVideoTrack(pkt.Cid, opts...)
-					hasVideo = true
+				if ti.ChannelCount > 0 {
+					opts = append(opts, mp4.WithAudioChannelCount(ti.ChannelCount))
 				}
-				if err := muxer.Write(vtid, pkt.Data, pkt.Pts, pkt.Dts); err != nil {
-					return err
-				}
-				frameCount++
-			case mp4.MP4_CODEC_AAC, mp4.MP4_CODEC_MP3, mp4.MP4_CODEC_OPUS:
-				if !allowAudio {
-					continue
-				}
-				if !hasAudio {
-					var opts []mp4.TrackOption
-					if ti, ok := trackInfoByID[pkt.TrackId]; ok {
-						if ti.SampleRate > 0 {
-							opts = append(opts, mp4.WithAudioSampleRate(ti.SampleRate))
-						}
-						if ti.ChannelCount > 0 {
-							opts = append(opts, mp4.WithAudioChannelCount(ti.ChannelCount))
-						}
-					}
-					atid = muxer.AddAudioTrack(pkt.Cid, opts...)
-					hasAudio = true
-				}
-				if err := muxer.Write(atid, pkt.Data, pkt.Pts, pkt.Dts); err != nil {
-					return err
-				}
-				frameCount++
+				atid = muxer.AddAudioTrack(pkt.Cid, opts...)
+				hasAudio = true
 			}
+			outPts, outDts := fixFmp4PacketTimestamps(pkt, ti.Timescale, false, ptsShiftMs)
+			if err := muxer.Write(atid, pkt.Data, outPts, outDts); err != nil {
+				return err
+			}
+			frameCount++
 		}
 		return nil
 	}
 
-	if err := feedFmp4(videoBlob, true, len(audioFiles) == 0); err != nil {
+	openDemuxer := func(blobPath string) (*os.File, *mp4.MovDemuxer, map[int]mp4.TrackInfo, error) {
+		f, err := os.Open(blobPath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		demuxer := mp4.CreateMp4Demuxer(f)
+		tracks, err := demuxer.ReadHead()
+		if err != nil {
+			f.Close()
+			return nil, nil, nil, err
+		}
+		infoMap := make(map[int]mp4.TrackInfo, len(tracks))
+		for _, t := range tracks {
+			infoMap[t.TrackId] = t
+		}
+		return f, demuxer, infoMap, nil
+	}
+
+	vf, vDemux, vInfo, err := openDemuxer(videoBlob)
+	if err != nil {
 		_ = os.Remove(outPath)
 		return err
 	}
-	if audioBlob != "" {
-		if err := feedFmp4(audioBlob, false, true); err != nil {
+	defer vf.Close()
+
+	if audioBlob == "" {
+		for {
+			if ctx.Err() != nil {
+				_ = os.Remove(outPath)
+				return ctx.Err()
+			}
+			pkt, err := vDemux.ReadPacket()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				_ = os.Remove(outPath)
+				return err
+			}
+			if err := writePacket(pkt, vInfo, true, true); err != nil {
+				_ = os.Remove(outPath)
+				return err
+			}
+		}
+	} else {
+		af, aDemux, aInfo, err := openDemuxer(audioBlob)
+		if err != nil {
 			_ = os.Remove(outPath)
 			return err
 		}
+		defer af.Close()
+
+		readNext := func(d *mp4.MovDemuxer) (*mp4.AVPacket, error) {
+			pkt, err := d.ReadPacket()
+			if errors.Is(err, io.EOF) {
+				return nil, nil
+			}
+			return pkt, err
+		}
+
+		vPkt, err := readNext(vDemux)
+		if err != nil {
+			_ = os.Remove(outPath)
+			return err
+		}
+		aPkt, err := readNext(aDemux)
+		if err != nil {
+			_ = os.Remove(outPath)
+			return err
+		}
+
+		for vPkt != nil || aPkt != nil {
+			if ctx.Err() != nil {
+				_ = os.Remove(outPath)
+				return ctx.Err()
+			}
+			pickVideo := false
+			if vPkt != nil && aPkt != nil {
+				pickVideo = vPkt.Dts <= aPkt.Dts
+			} else if vPkt != nil {
+				pickVideo = true
+			}
+			if pickVideo {
+				if err := writePacket(vPkt, vInfo, true, false); err != nil {
+					_ = os.Remove(outPath)
+					return err
+				}
+				vPkt, err = readNext(vDemux)
+				if err != nil {
+					_ = os.Remove(outPath)
+					return err
+				}
+			} else {
+				if err := writePacket(aPkt, aInfo, false, true); err != nil {
+					_ = os.Remove(outPath)
+					return err
+				}
+				aPkt, err = readNext(aDemux)
+				if err != nil {
+					_ = os.Remove(outPath)
+					return err
+				}
+			}
+		}
 	}
+
 	if frameCount == 0 || (!hasVideo && !hasAudio) {
 		_ = os.Remove(outPath)
 		return errors.New("no frames extracted from fMP4")
 	}
 	if err := muxer.WriteTrailer(); err != nil {
 		_ = os.Remove(outPath)
-		return err
+		return fmt.Errorf("write MP4 trailer: %w", err)
 	}
 	return mp4File.Close()
 }

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -133,7 +134,8 @@ object StreamPreviewHeaders {
 data class StreamPreviewRequest(
     val media: DetectedMedia,
     val variant: Variant?,
-    val isPrivateDownload: Boolean
+    val isPrivateDownload: Boolean,
+    val sendToRemote: Boolean = false
 ) {
     val streamUrl: String
         get() = when {
@@ -328,7 +330,11 @@ internal fun StreamPreviewCardChrome(
     ObsidianCard(
         shape = RoundedCornerShape(24.dp),
         containerColor = ObsidianColors.SheetSurface,
-        accentBorder = if (request.isPrivateDownload) ObsidianColors.Amber else ObsidianColors.Cyan,
+        accentBorder = when {
+            request.isPrivateDownload -> ObsidianColors.Amber
+            request.sendToRemote -> ObsidianColors.Emerald
+            else -> ObsidianColors.Cyan
+        },
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
@@ -369,6 +375,12 @@ internal fun StreamPreviewCardChrome(
                         )
                         if (media.isLiveStream) {
                             ObsidianBadge("直播流", ObsidianColors.Amber)
+                        }
+                        if (request.sendToRemote) {
+                            ObsidianBadge(
+                                text = if (request.isPrivateDownload) "软路由私密" else "推给软路由",
+                                color = if (request.isPrivateDownload) ObsidianColors.Amber else ObsidianColors.Emerald
+                            )
                         }
                     }
                 }
@@ -570,9 +582,22 @@ internal fun StreamPreviewCardChrome(
 
             // Full-width Primary CTA (top-right × handles dismissal cleanly without duplicate button)
             ObsidianPrimaryButton(
-                text = if (request.isPrivateDownload) "确认私密下载" else "确认下载此视频",
-                icon = if (request.isPrivateDownload) Icons.Rounded.Lock else Icons.Rounded.Download,
-                brush = if (request.isPrivateDownload) ObsidianColors.AmberGradient else ObsidianColors.PrimaryGradient,
+                text = when {
+                    request.sendToRemote && request.isPrivateDownload -> "确认推给软路由私密下载"
+                    request.sendToRemote -> "确认推给软路由下载"
+                    request.isPrivateDownload -> "确认私密下载"
+                    else -> "确认下载此视频"
+                },
+                icon = when {
+                    request.isPrivateDownload -> Icons.Rounded.Lock
+                    request.sendToRemote -> Icons.Rounded.Router
+                    else -> Icons.Rounded.Download
+                },
+                brush = when {
+                    request.isPrivateDownload -> ObsidianColors.AmberGradient
+                    request.sendToRemote -> ObsidianColors.EmeraldGradient
+                    else -> ObsidianColors.PrimaryGradient
+                },
                 modifier = Modifier.fillMaxWidth(),
                 onClick = onConfirmDownload
             )

@@ -72,13 +72,14 @@ import kotlin.math.roundToInt
 fun VaultUnlockDialog(
     vaultRepository: VaultRepository,
     onUnlocked: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    requirePinOnly: Boolean = false
 ) {
     val context = LocalContext.current
     val isSetup = remember { !vaultRepository.isConfigured }
 
-    val canUseBiometric = remember(context) {
-        if (isSetup || !vaultRepository.isBiometricEnabled) return@remember false
+    val canUseBiometric = remember(context, isSetup, requirePinOnly) {
+        if (isSetup || requirePinOnly || !vaultRepository.isBiometricEnabled) return@remember false
         val bm = BiometricManager.from(context)
         bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) == BiometricManager.BIOMETRIC_SUCCESS
     }
@@ -108,6 +109,7 @@ fun VaultUnlockDialog(
         VaultPinPadContent(
             isSetup = isSetup,
             canUseBiometric = canUseBiometric,
+            autoTriggerBiometric = !requirePinOnly,
             onVerifyPin = { code -> vaultRepository.verifyPinAndUnlock(code) },
             onSetupComplete = { realPin, decoyPin ->
                 vaultRepository.setupPins(realPin = realPin, decoyPin = decoyPin, enableBiometric = true)
@@ -127,7 +129,8 @@ internal fun VaultPinPadContent(
     onSetupComplete: (realPin: String, decoyPin: String?) -> Unit,
     onBiometricClick: () -> Unit,
     onUnlocked: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    autoTriggerBiometric: Boolean = false
 ) {
     val haptic = LocalHapticFeedback.current
     var setupStep by remember { mutableIntStateOf(0) }
@@ -135,6 +138,12 @@ internal fun VaultPinPadContent(
     var pinInput by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var shakeTrigger by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(isSetup, canUseBiometric, autoTriggerBiometric) {
+        if (!isSetup && canUseBiometric && autoTriggerBiometric) {
+            onBiometricClick()
+        }
+    }
 
     val shakeOffset = remember { Animatable(0f) }
     LaunchedEffect(shakeTrigger) {

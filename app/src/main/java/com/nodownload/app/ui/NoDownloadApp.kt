@@ -76,8 +76,10 @@ import com.nodownload.app.download.DownloadSettingsStore
 import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
+import com.nodownload.app.download.m3u8.Variant
 import com.nodownload.app.remote.RemoteDownloadPolicy
 import com.nodownload.app.remote.RemoteWorkerRepository
+import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaRepository
 import com.nodownload.app.ui.components.AnimatedCounterText
 import com.nodownload.app.ui.components.ObsidianMotion
@@ -89,6 +91,7 @@ import com.nodownload.app.update.AppUpdateManager
 import com.nodownload.app.update.UpdateUiState
 import com.nodownload.app.vault.VaultMode
 import com.nodownload.app.vault.VaultRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
@@ -155,6 +158,8 @@ fun NoDownloadApp(
     val remoteVaultTasks by remoteWorkerRepository.vaultTasks.collectAsState()
     val remoteVaultError by remoteWorkerRepository.vaultError.collectAsState()
     val remoteVaultFreeBytes by remoteWorkerRepository.vaultFreeBytes.collectAsState()
+    val remoteVaultPullTasksMap by remoteWorkerRepository.vaultPullTasks.collectAsState()
+    val remoteVaultPullTasks = remember(remoteVaultPullTasksMap) { remoteVaultPullTasksMap.values.toList() }
 
     var destination by remember { mutableStateOf(AppDestination.BROWSER) }
     var showSnifferSheet by remember { mutableStateOf(false) }
@@ -162,6 +167,7 @@ fun NoDownloadApp(
     var showConcurrencySheet by remember { mutableStateOf(false) }
     var showRemoteSettingsSheet by remember { mutableStateOf(false) }
     var showVaultUnlockDialog by remember { mutableStateOf(false) }
+    var vaultUnlockRequirePinOnly by remember { mutableStateOf(false) }
     var streamPreviewRequest by remember { mutableStateOf<StreamPreviewRequest?>(null) }
     var playingMedia by remember { mutableStateOf<PlayingMedia?>(null) }
     var playerLandscape by remember { mutableStateOf(false) }
@@ -435,7 +441,10 @@ fun NoDownloadApp(
                                 previewEngine.invalidatePlain(it.filePath)
                                 downloadManager.deleteLibraryVideo(it)
                             },
-                            onOpenVaultStealth = { showVaultUnlockDialog = true },
+                            onOpenVaultStealth = {
+                                vaultUnlockRequirePinOnly = false
+                                showVaultUnlockDialog = true
+                            },
                             onNavigateToBrowser = { destination = AppDestination.BROWSER },
                             remoteConfigured = remoteSettings.isConfigured,
                             remoteFiles = remoteFiles,
@@ -474,6 +483,7 @@ fun NoDownloadApp(
                             onHideRemoteToRemoteVault = { rf ->
                                 if (!vaultRepository.isConfigured || !vaultRepository.hasRemoteVaultPinBinding) {
                                     Toast.makeText(context, "请先设置或输入一次 6 位 PIN 以绑定远端私密密钥", Toast.LENGTH_SHORT).show()
+                                    vaultUnlockRequirePinOnly = true
                                     showVaultUnlockDialog = true
                                 } else {
                                     Toast.makeText(context, "正在软路由端 AES-256 加密入库...", Toast.LENGTH_SHORT).show()
@@ -562,6 +572,7 @@ fun NoDownloadApp(
                 remoteVaultTasks = remoteVaultTasks,
                 remoteVaultError = remoteVaultError,
                 remoteVaultFreeBytes = remoteVaultFreeBytes,
+                remoteVaultPullTasks = remoteVaultPullTasks,
                 onRefreshRemoteVault = {
                     scope.launch { remoteWorkerRepository.refreshRemoteVault(vaultRepository) }
                 },
@@ -569,6 +580,7 @@ fun NoDownloadApp(
                     val rKey = remoteWorkerRepository.currentRemoteVaultKey()
                     if (rKey == null) {
                         Toast.makeText(context, "请先用 6 位 PIN 解锁一次以派生远端密钥", Toast.LENGTH_SHORT).show()
+                        vaultUnlockRequirePinOnly = true
                         showVaultUnlockDialog = true
                     } else {
                         playingMedia = PlayingMedia(
@@ -583,12 +595,23 @@ fun NoDownloadApp(
                     }
                 },
                 onPullRemoteVaultToLocal = { rv ->
-                    Toast.makeText(context, "正在零明文拉回本机保险箱：${rv.title}", Toast.LENGTH_SHORT).show()
-                    scope.launch {
-                        val res = remoteWorkerRepository.pullRemoteVaultVideoToLocalVault(rv, vaultRepository)
-                        val msg = if (res.isSuccess) "已加密拉回本机私密空间：${rv.title}" else "拉回失败：${res.exceptionOrNull()?.message}"
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    if (remoteWorkerRepository.isPullingVaultVideo(rv.id)) {
+                        Toast.makeText(context, "该视频正在加密拉回本机保险箱", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "正在加密复制一份至本机保险箱（保留远端副本）：${rv.title}", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            try {
+                                val res = remoteWorkerRepository.pullRemoteVaultVideoToLocalVault(rv, vaultRepository)
+                                val msg = if (res.isSuccess) "已加密复制到本机私密空间：${rv.title}" else "拉回失败：${res.exceptionOrNull()?.message}"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            } catch (_: CancellationException) {
+                                Toast.makeText(context, "已取消拉回：${rv.title}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
+                },
+                onCancelRemoteVaultPull = { videoId ->
+                    remoteWorkerRepository.cancelVaultPull(videoId)
                 },
                 onDeleteRemoteVault = { rv ->
                     scope.launch {
@@ -636,8 +659,55 @@ fun NoDownloadApp(
                         }
                     }
                 },
-                onReauthenticatePin = { showVaultUnlockDialog = true }
+                onReauthenticatePin = {
+                    vaultUnlockRequirePinOnly = true
+                    showVaultUnlockDialog = true
+                },
+                isVideoPlaying = playingMedia != null
             )
+        }
+    }
+
+    fun startLocalDownload(media: DetectedMedia, variant: Variant?, isPrivate: Boolean) {
+        val enqueueResult = downloadManager.enqueue(
+            media = media,
+            overrideUrl = variant?.url,
+            audioUrl = variant?.audioUrl,
+            qualityLabel = variant?.displayQuality,
+            isPrivate = isPrivate
+        )
+        val msg = when {
+            enqueueResult.alreadyActive -> "该视频已在下载队列中"
+            enqueueResult.errorMessage != null -> enqueueResult.errorMessage
+            isPrivate -> "已开启私密加密下载（不入相册）"
+            else -> "已开始下载：${media.displayTitle}"
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    fun startRemoteDownload(media: DetectedMedia, variant: Variant?, isPrivate: Boolean) {
+        if (isPrivate && (!vaultRepository.isConfigured || !vaultRepository.hasRemoteVaultPinBinding)) {
+            Toast.makeText(context, "请先设置或输入一次 6 位 PIN 以绑定远端私密密钥", Toast.LENGTH_SHORT).show()
+            vaultUnlockRequirePinOnly = true
+            showVaultUnlockDialog = true
+        } else {
+            scope.launch {
+                val res = remoteWorkerRepository.submitTask(
+                    media = media,
+                    overrideUrl = variant?.url,
+                    audioUrl = variant?.audioUrl,
+                    qualityLabel = variant?.displayQuality,
+                    isPrivate = isPrivate,
+                    vaultRepository = vaultRepository
+                )
+                val msg = when {
+                    res.errorMessage != null -> "推送软路由失败：${res.errorMessage}"
+                    res.alreadyActive -> "软路由已在下载该视频"
+                    isPrivate -> "已推送至软路由私密加密下载（零明文落盘）"
+                    else -> "已推送至软路由下载：${media.displayTitle}"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -650,28 +720,16 @@ fun NoDownloadApp(
                 mediaRepository.clearForNewPage(browserState.activeTabId)
                 Toast.makeText(context, "已清空当前标签页嗅探记录", Toast.LENGTH_SHORT).show()
             },
-            onPreview = { media, variant, isPrivate ->
+            onPreview = { media, variant, isPrivate, sendToRemote ->
                 streamPreviewRequest = StreamPreviewRequest(
                     media = media,
                     variant = variant,
-                    isPrivateDownload = isPrivate
+                    isPrivateDownload = isPrivate,
+                    sendToRemote = sendToRemote
                 )
             },
             onStartDownload = { media, variant, isPrivate ->
-                val enqueueResult = downloadManager.enqueue(
-                    media = media,
-                    overrideUrl = variant?.url,
-                    audioUrl = variant?.audioUrl,
-                    qualityLabel = variant?.displayQuality,
-                    isPrivate = isPrivate
-                )
-                val msg = when {
-                    enqueueResult.alreadyActive -> "该视频已在下载队列中"
-                    enqueueResult.errorMessage != null -> enqueueResult.errorMessage
-                    isPrivate -> "已开启私密加密下载（不入相册）"
-                    else -> "已开始下载：${media.displayTitle}"
-                }
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                startLocalDownload(media, variant, isPrivate)
             },
             remoteConfigured = remoteSettings.isConfigured,
             defaultRemoteDownload = RemoteDownloadPolicy.shouldDefaultToRemote(
@@ -679,28 +737,7 @@ fun NoDownloadApp(
                 isPrivateTab = browserState.isPrivateMode
             ),
             onStartRemoteDownload = { media, variant, isPrivate ->
-                if (isPrivate && (!vaultRepository.isConfigured || !vaultRepository.hasRemoteVaultPinBinding)) {
-                    Toast.makeText(context, "请先设置或输入一次 6 位 PIN 以绑定远端私密密钥", Toast.LENGTH_SHORT).show()
-                    showVaultUnlockDialog = true
-                } else {
-                    scope.launch {
-                        val res = remoteWorkerRepository.submitTask(
-                            media = media,
-                            overrideUrl = variant?.url,
-                            audioUrl = variant?.audioUrl,
-                            qualityLabel = variant?.displayQuality,
-                            isPrivate = isPrivate,
-                            vaultRepository = vaultRepository
-                        )
-                        val msg = when {
-                            res.errorMessage != null -> "推送软路由失败：${res.errorMessage}"
-                            res.alreadyActive -> "软路由已在下载该视频"
-                            isPrivate -> "已推送至软路由私密加密下载（零明文落盘）"
-                            else -> "已推送至软路由下载：${media.displayTitle}"
-                        }
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    }
-                }
+                startRemoteDownload(media, variant, isPrivate)
             }
         )
     }
@@ -710,20 +747,11 @@ fun NoDownloadApp(
             request = req,
             okHttpClient = okHttpClient,
             onConfirmDownload = {
-                val enqueueResult = downloadManager.enqueue(
-                    media = req.media,
-                    overrideUrl = req.variant?.url,
-                    audioUrl = req.variant?.audioUrl,
-                    qualityLabel = req.variant?.displayQuality,
-                    isPrivate = req.isPrivateDownload
-                )
-                val msg = when {
-                    enqueueResult.alreadyActive -> "该视频已在下载队列中"
-                    enqueueResult.errorMessage != null -> enqueueResult.errorMessage
-                    req.isPrivateDownload -> "已开启私密加密下载（不入相册）"
-                    else -> "已开始下载：${req.media.displayTitle}"
+                if (req.sendToRemote) {
+                    startRemoteDownload(req.media, req.variant, req.isPrivateDownload)
+                } else {
+                    startLocalDownload(req.media, req.variant, req.isPrivateDownload)
                 }
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 showSnifferSheet = false
             },
             onDismiss = { streamPreviewRequest = null }
@@ -776,8 +804,15 @@ fun NoDownloadApp(
     if (showVaultUnlockDialog) {
         VaultUnlockDialog(
             vaultRepository = vaultRepository,
-            onUnlocked = { showVaultUnlockDialog = false },
-            onDismiss = { showVaultUnlockDialog = false }
+            requirePinOnly = vaultUnlockRequirePinOnly,
+            onUnlocked = {
+                showVaultUnlockDialog = false
+                vaultUnlockRequirePinOnly = false
+            },
+            onDismiss = {
+                showVaultUnlockDialog = false
+                vaultUnlockRequirePinOnly = false
+            }
         )
     }
 
