@@ -76,6 +76,9 @@ import com.nodownload.app.download.m3u8.Variant
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaType
 import com.nodownload.app.sniffer.SnifferUiState
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassSheetSurface
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianDragHandle
@@ -84,6 +87,7 @@ import com.nodownload.app.ui.components.ObsidianIconButton
 import com.nodownload.app.ui.components.ObsidianPrimaryButton
 import com.nodownload.app.ui.components.ObsidianSecondaryButton
 import com.nodownload.app.ui.components.ObsidianSheetHeader
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -122,21 +126,33 @@ fun SnifferBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = ObsidianColors.SheetSurface,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-        dragHandle = { ObsidianDragHandle() }
+        containerColor = Color.Transparent,
+        scrimColor = ObsidianColors.GlassScrim,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = null
     ) {
-        SnifferSheetContent(
-            snifferState = snifferState,
-            defaultPrivateDownload = defaultPrivateDownload,
-            onDismiss = onDismiss,
-            onClearAll = onClearAll,
-            onPreview = onPreview,
-            onStartDownload = onStartDownload,
-            remoteConfigured = remoteConfigured,
-            defaultRemoteDownload = defaultRemoteDownload,
-            onStartRemoteDownload = onStartRemoteDownload
-        )
+        EnableLiquidWindowBlur()
+        LiquidGlassSheetSurface(
+            accent = if (defaultPrivateDownload) ObsidianColors.Amber else ObsidianColors.Cyan
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                ObsidianDragHandle()
+            }
+            SnifferSheetContent(
+                snifferState = snifferState,
+                defaultPrivateDownload = defaultPrivateDownload,
+                onDismiss = onDismiss,
+                onClearAll = onClearAll,
+                onPreview = onPreview,
+                onStartDownload = onStartDownload,
+                remoteConfigured = remoteConfigured,
+                defaultRemoteDownload = defaultRemoteDownload,
+                onStartRemoteDownload = onStartRemoteDownload
+            )
+        }
     }
 }
 
@@ -203,11 +219,16 @@ internal fun SnifferSheetContent(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .height(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(ObsidianColors.Danger.copy(alpha = 0.12f))
-                            .border(1.dp, ObsidianColors.Danger.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = ObsidianColors.Danger.copy(alpha = 0.16f),
+                                accent = ObsidianColors.Danger,
+                                borderWidth = 1.dp,
+                                cornerRadiusHint = 17.dp
+                            )
                             .tactileClickable(pressedScale = 0.94f, onClick = onClearAll)
-                            .padding(horizontal = 11.dp)
+                            .padding(horizontal = 13.dp)
                     ) {
                         Text(
                             text = "清空",
@@ -300,15 +321,20 @@ internal fun SnifferSheetContent(
             }
         }
 
-        // Private Vault direct-download toggle (works for both local Vault and remote encrypted router Vault)
+        // Private Vault direct-download toggle (recessed smoked well inside sheet)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(privateBg)
-                .border(1.dp, privateBorder, RoundedCornerShape(14.dp))
+                .liquidGlassSurface(
+                    shape = RoundedCornerShape(16.dp),
+                    tier = LiquidGlassTier.RECESSED,
+                    tint = if (isPrivateDownload) Color(0x662B1D08) else ObsidianColors.GlassRecessedBody,
+                    accent = if (isPrivateDownload) ObsidianColors.Amber else null,
+                    borderWidth = 0.75.dp,
+                    cornerRadiusHint = 16.dp
+                )
                 .clickable { isPrivateDownload = !isPrivateDownload }
                 .padding(horizontal = 12.dp, vertical = 7.dp)
         ) {
@@ -469,26 +495,23 @@ internal fun SnifferSheetContent(
             }
         }
 
-        // Header Snapshot Trust Strip
+        // Quiet borderless header-snapshot trust note (eliminates extra bordered box clutter)
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(ObsidianColors.Emerald.copy(alpha = 0.08f))
-                .border(1.dp, ObsidianColors.Emerald.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
-                .padding(horizontal = 12.dp, vertical = 9.dp)
+                .padding(horizontal = 4.dp, vertical = 2.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Check,
                 contentDescription = null,
                 tint = ObsidianColors.Emerald,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(14.dp)
             )
             Text(
                 text = "已快照 Referer · Cookie 与 M3U8 索引防失效",
-                color = Color(0xFFA7F3D0),
+                color = ObsidianColors.TextSecondary,
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -501,14 +524,9 @@ internal fun SnifferSheetContent(
 private fun FilterChipPill(label: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
     val shape = RoundedCornerShape(999.dp)
     val bgColor by animateColorAsState(
-        targetValue = if (selected) accent.copy(alpha = 0.16f) else ObsidianColors.ElevatedCard,
+        targetValue = if (selected) accent.copy(alpha = 0.22f) else ObsidianColors.GlassDropletBody,
         animationSpec = tween(200),
         label = "filterChipBg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (selected) accent.copy(alpha = 0.45f) else ObsidianColors.BorderHairline,
-        animationSpec = tween(200),
-        label = "filterChipBorder"
     )
     val textColor by animateColorAsState(
         targetValue = if (selected) accent else ObsidianColors.TextSecondary,
@@ -517,11 +535,16 @@ private fun FilterChipPill(label: String, selected: Boolean, accent: Color, onCl
     )
     Box(
         modifier = Modifier
-            .clip(shape)
-            .background(bgColor)
-            .border(width = 1.dp, color = borderColor, shape = shape)
+            .liquidGlassSurface(
+                shape = shape,
+                tier = LiquidGlassTier.DROPLET,
+                tint = bgColor,
+                accent = if (selected) accent else null,
+                borderWidth = 1.dp,
+                cornerRadiusHint = 16.dp
+            )
             .tactileClickable(pressedScale = 0.93f, haptic = true, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .padding(horizontal = 13.dp, vertical = 6.5.dp)
     ) {
         Text(
             text = label,
@@ -562,8 +585,10 @@ private fun MasterM3u8HeroCard(
 
     ObsidianCard(
         shape = RoundedCornerShape(18.dp),
-        containerColor = ObsidianColors.ElevatedCard,
+        containerColor = ObsidianColors.GlassRecessedBody,
         accentBorder = themeAccent,
+        borderWidth = 0.8.dp,
+        tier = LiquidGlassTier.RECESSED,
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
@@ -641,36 +666,23 @@ private fun MasterM3u8HeroCard(
                     }
                 }
             } else {
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(end = 24.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        variants.forEachIndexed { idx, variant ->
-                            VariantOptionTile(
-                                variant = variant,
-                                selected = idx == selectedIdx,
-                                accent = themeAccent,
-                                onClick = { selectedIdx = idx },
-                                modifier = Modifier.width(84.dp)
-                            )
-                        }
+                // Sized so 3 chips + ~75% of the 4th chip peek cleanly on 360dp viewports without mid-digit slicing
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(end = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    variants.forEachIndexed { idx, variant ->
+                        VariantOptionTile(
+                            variant = variant,
+                            selected = idx == selectedIdx,
+                            accent = themeAccent,
+                            onClick = { selectedIdx = idx },
+                            modifier = Modifier.width(74.dp)
+                        )
                     }
-                    // Smooth right-edge fade scrim prevents harsh mid-glyph hard clipping
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .width(28.dp)
-                            .height(54.dp)
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(Color.Transparent, ObsidianColors.ElevatedCard)
-                                )
-                            )
-                    )
                 }
             }
 
@@ -710,16 +722,11 @@ private fun VariantOptionTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(14.dp)
     val bgColor by animateColorAsState(
-        targetValue = if (selected) accent.copy(alpha = 0.16f) else ObsidianColors.InteractiveSurface.copy(alpha = 0.7f),
+        targetValue = if (selected) accent.copy(alpha = 0.22f) else ObsidianColors.GlassDropletBody,
         animationSpec = tween(180),
         label = "variantBg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (selected) accent else ObsidianColors.BorderHairline,
-        animationSpec = tween(180),
-        label = "variantBorder"
     )
     val titleColor by animateColorAsState(
         targetValue = if (selected) accent else ObsidianColors.TextPrimary,
@@ -729,12 +736,13 @@ private fun VariantOptionTile(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .clip(shape)
-            .background(bgColor)
-            .border(
-                width = if (selected) 1.25.dp else 1.dp,
-                color = borderColor,
-                shape = shape
+            .liquidGlassSurface(
+                shape = shape,
+                tier = LiquidGlassTier.DROPLET,
+                tint = bgColor,
+                accent = if (selected) accent else null,
+                borderWidth = if (selected) 1.25.dp else 1.dp,
+                cornerRadiusHint = 14.dp
             )
             .tactileClickable(pressedScale = 0.93f, haptic = true, onClick = onClick)
             .padding(vertical = 8.dp, horizontal = 4.dp)
@@ -802,7 +810,9 @@ private fun CompactMediaCard(
 
     ObsidianCard(
         shape = RoundedCornerShape(16.dp),
-        containerColor = ObsidianColors.ElevatedCard,
+        containerColor = ObsidianColors.GlassRecessedBody,
+        borderWidth = 0.7.dp,
+        tier = LiquidGlassTier.RECESSED,
         modifier = modifier.fillMaxWidth()
     ) {
         Row(

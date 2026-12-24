@@ -58,6 +58,8 @@ import androidx.compose.ui.unit.sp
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.remote.RemoteHealth
 import com.nodownload.app.remote.RemoteWorkerSettings
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassSheetSurface
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianDragHandle
@@ -93,10 +95,19 @@ fun RemoteSettingsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = ObsidianColors.SheetSurface,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-        dragHandle = { ObsidianDragHandle() }
+        containerColor = Color.Transparent,
+        scrimColor = ObsidianColors.GlassScrim,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = null
     ) {
+        EnableLiquidWindowBlur()
+        LiquidGlassSheetSurface(accent = ObsidianColors.Emerald) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                ObsidianDragHandle()
+            }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -445,6 +456,7 @@ fun RemoteSettingsSheet(
                     }
                 )
             }
+        }
         }
     }
 }

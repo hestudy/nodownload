@@ -112,9 +112,11 @@ import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.TileRect
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.ui.components.AnimatedMorphIcon
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianSlider
 import com.nodownload.app.ui.components.ObsidianStatusDot
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -859,9 +861,14 @@ fun VideoPlayerDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.80f))
-                    .border(1.dp, accent.copy(alpha = 0.72f), RoundedCornerShape(999.dp))
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(999.dp),
+                        tier = LiquidGlassTier.HUD_PILL,
+                        tint = ObsidianColors.GlassHudPillBody,
+                        accent = accent,
+                        borderWidth = 1.1.dp,
+                        cornerRadiusHint = 20.dp
+                    )
                     .padding(horizontal = 15.dp, vertical = 8.dp)
             ) {
                 ObsidianStatusDot(color = accent, pulsing = true, size = 7.dp)
@@ -896,12 +903,17 @@ fun VideoPlayerDialog(
             val targetFraction = (gestureSeekTargetPosMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
             val readySprite = spriteSheet
 
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = Color.Black.copy(alpha = 0.84f),
-                border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
-                shadowElevation = 18.dp,
-                modifier = Modifier.width(196.dp)
+            Box(
+                modifier = Modifier
+                    .width(200.dp)
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(22.dp),
+                        tier = LiquidGlassTier.HUD_PILL,
+                        tint = ObsidianColors.GlassHudPillBody,
+                        accent = accent,
+                        borderWidth = 1.15.dp,
+                        cornerRadiusHint = 22.dp
+                    )
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1006,12 +1018,13 @@ fun VideoPlayerDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.80f))
-                    .border(
-                        1.dp,
-                        if (playbackError != null) ObsidianColors.Danger.copy(alpha = 0.65f) else accent.copy(alpha = 0.52f),
-                        RoundedCornerShape(999.dp)
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(999.dp),
+                        tier = LiquidGlassTier.HUD_PILL,
+                        tint = ObsidianColors.GlassHudPillBody,
+                        accent = if (playbackError != null) ObsidianColors.Danger else accent,
+                        borderWidth = 1.1.dp,
+                        cornerRadiusHint = 20.dp
                     )
                     .then(
                         if (playbackError != null) {
@@ -1064,9 +1077,14 @@ fun VideoPlayerDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.76f))
-                    .border(1.dp, accent.copy(alpha = 0.58f), RoundedCornerShape(999.dp))
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(999.dp),
+                        tier = LiquidGlassTier.HUD_PILL,
+                        tint = ObsidianColors.GlassHudPillBody,
+                        accent = accent,
+                        borderWidth = 1.1.dp,
+                        cornerRadiusHint = 20.dp
+                    )
                     .padding(horizontal = 14.dp, vertical = 9.dp)
             ) {
                 Icon(
@@ -1098,9 +1116,14 @@ fun VideoPlayerDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.80f))
-                    .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(999.dp),
+                        tier = LiquidGlassTier.HUD_PILL,
+                        tint = ObsidianColors.GlassHudPillBody,
+                        accent = accent,
+                        borderWidth = 1.1.dp,
+                        cornerRadiusHint = 20.dp
+                    )
                     .tactileClickable(pressedScale = 0.93f, haptic = true) {
                         isScreenLocked = false
                         showLockPrompt = false
@@ -1656,13 +1679,19 @@ fun VideoPlayerDialog(
             exit = fadeOut() + slideOutVertically { it / 3 },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            Surface(
-                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                color = ObsidianColors.SheetSurface.copy(alpha = 0.97f),
-                border = BorderStroke(1.dp, ObsidianColors.TopLitBorderBrush),
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(420.dp)
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp, bottomStart = 0.dp, bottomEnd = 0.dp),
+                        tier = LiquidGlassTier.ELEVATED,
+                        tint = ObsidianColors.GlassSheetBody,
+                        accent = accent,
+                        borderWidth = 1.0.dp,
+                        cornerRadiusHint = 28.dp,
+                        openBottom = true
+                    )
             ) {
                 Column(
                     modifier = Modifier
@@ -1794,16 +1823,14 @@ private fun PlayerTopIconButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(36.dp)
-            .clip(CircleShape)
-            .background(
-                if (active) accent.copy(alpha = 0.25f)
-                else Color.Black.copy(alpha = 0.48f)
-            )
-            .border(
-                1.dp,
-                if (active) accent else Color.White.copy(alpha = 0.22f),
-                CircleShape
+            .size(38.dp)
+            .liquidGlassSurface(
+                shape = CircleShape,
+                tier = LiquidGlassTier.HUD_PILL,
+                tint = if (active) accent.copy(alpha = 0.28f) else ObsidianColors.GlassHudPillBody,
+                accent = if (active) accent else null,
+                borderWidth = 1.dp,
+                cornerRadiusHint = 19.dp
             )
             .tactileClickable(pressedScale = 0.90f, onClick = onClick)
     ) {

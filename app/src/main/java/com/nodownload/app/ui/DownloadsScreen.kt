@@ -36,6 +36,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatterySaver
@@ -82,6 +84,11 @@ import com.nodownload.app.download.Formatters
 import com.nodownload.app.remote.RemoteTask
 import com.nodownload.app.sniffer.MediaType
 import kotlinx.coroutines.delay
+import com.nodownload.app.ui.components.LiquidAtmosphereMode
+import com.nodownload.app.ui.components.LiquidGlassBackdrop
+import com.nodownload.app.ui.components.LiquidGlassTier
+import com.nodownload.app.ui.components.LocalLiquidBackdropState
+import com.nodownload.app.ui.components.ObserveBackdropListScroll
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianConfirmDialog
@@ -90,6 +97,7 @@ import com.nodownload.app.ui.components.ObsidianIconButton
 import com.nodownload.app.ui.components.ObsidianProgressTrack
 import com.nodownload.app.ui.components.ObsidianSegmentedControl
 import com.nodownload.app.ui.components.ObsidianStatusDot
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -159,10 +167,22 @@ fun DownloadsScreen(
     val hasLiveDownload = remember(activeTasks) { activeTasks.any { it.isActive } }
     val displayList = if (tabIndex == 0) activeTasks else completedTasks
 
+    val navBackdrop = LocalLiquidBackdropState.current
+    val localListState = rememberLazyListState()
+    val remoteListState = rememberLazyListState()
+    ObserveBackdropListScroll(localListState, navBackdrop)
+    ObserveBackdropListScroll(remoteListState, navBackdrop)
+    LaunchedEffect(tabIndex, activeTasks.size, completedTasks.size, remoteTasks.size) {
+        navBackdrop?.invalidate()
+    }
+
+    LiquidGlassBackdrop(
+        mode = LiquidAtmosphereMode.STANDARD,
+        modifier = Modifier.fillMaxSize()
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianColors.Canvas)
             .statusBarsPadding()
             .padding(horizontal = 16.dp)
     ) {
@@ -192,18 +212,15 @@ fun DownloadsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(
-                                if (totalSpeed > 0L) ObsidianColors.Cyan.copy(alpha = 0.14f)
-                                else ObsidianColors.ElevatedCard
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = if (totalSpeed > 0L) ObsidianColors.Cyan.copy(alpha = 0.18f) else ObsidianColors.GlassDropletBody,
+                                accent = if (totalSpeed > 0L) ObsidianColors.Cyan else null,
+                                borderWidth = 1.dp,
+                                cornerRadiusHint = 16.dp
                             )
-                            .border(
-                                1.dp,
-                                if (totalSpeed > 0L) ObsidianColors.Cyan.copy(alpha = 0.34f)
-                                else ObsidianColors.BorderHairline,
-                                RoundedCornerShape(999.dp)
-                            )
-                            .padding(horizontal = 11.dp, vertical = 6.dp)
+                            .padding(horizontal = 12.dp, vertical = 6.5.dp)
                     ) {
                         ObsidianStatusDot(
                             color = if (totalSpeed > 0L) ObsidianColors.Cyan else ObsidianColors.TextMuted,
@@ -270,9 +287,14 @@ fun DownloadsScreen(
                     horizontalArrangement = Arrangement.spacedBy(9.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(ObsidianColors.Amber.copy(alpha = 0.10f))
-                        .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.32f), RoundedCornerShape(14.dp))
+                        .liquidGlassSurface(
+                            shape = RoundedCornerShape(16.dp),
+                            tier = LiquidGlassTier.CARD,
+                            tint = ObsidianColors.Amber.copy(alpha = 0.12f),
+                            accent = ObsidianColors.Amber,
+                            borderWidth = 1.dp,
+                            cornerRadiusHint = 16.dp
+                        )
                         .padding(start = 12.dp, end = 8.dp, top = 9.dp, bottom = 9.dp)
                 ) {
                     Icon(
@@ -290,12 +312,18 @@ fun DownloadsScreen(
                     )
                     Text(
                         text = "去设置",
-                        color = ObsidianColors.Amber,
+                        color = Color(0xFFFEF3C7),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(ObsidianColors.Amber.copy(alpha = 0.18f))
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = Color(0xD43B2406),
+                                accent = ObsidianColors.Amber,
+                                borderWidth = 0.9.dp,
+                                cornerRadiusHint = 14.dp
+                            )
                             .tactileClickable(pressedScale = 0.94f) {
                                 runCatching {
                                     context.startActivity(
@@ -305,7 +333,7 @@ fun DownloadsScreen(
                                     )
                                 }
                             }
-                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                     Box(
                         contentAlignment = Alignment.Center,
@@ -389,8 +417,9 @@ fun DownloadsScreen(
                         )
                     } else {
                         LazyColumn(
+                            state = remoteListState,
                             verticalArrangement = Arrangement.spacedBy(12.dp),
-                            contentPadding = PaddingValues(bottom = 12.dp),
+                            contentPadding = PaddingValues(bottom = 112.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             items(remoteTasks, key = { it.id }) { rTask ->
@@ -411,29 +440,48 @@ fun DownloadsScreen(
                                     modifier = Modifier.animateItem()
                                 )
                             }
+                            item(key = "remote_footer") {
+                                DownloadsTelemetryFooter(
+                                    hasLiveDownload = hasLiveDownload,
+                                    concurrencyLabel = concurrencyLabel,
+                                    onOpenConcurrencySettings = onOpenConcurrencySettings,
+                                    modifier = Modifier.navigationBarsPadding()
+                                )
+                            }
                         }
                     }
                 }
             } else {
                 val tabList = if (activeTab == 0) activeTasks else completedTasks
                 if (tabList.isEmpty()) {
-                    ObsidianEmptyState(
-                        icon = if (activeTab == 0) Icons.Rounded.Downloading else Icons.Rounded.DownloadDone,
-                        title = if (activeTab == 0) "暂无进行中的下载任务" else "暂无已完成记录",
-                        subtitle = if (activeTab == 0) {
-                            "在浏览器播放视频后，点击底部高亮按钮即可并发下载 MP4 或 M3U8"
-                        } else {
-                            "下载并无损封装后的视频会显示在这里，并自动同步至系统相册"
-                        },
-                        accent = if (activeTab == 0) ObsidianColors.Cyan else ObsidianColors.Emerald,
-                        actionLabel = if (activeTab == 0 && onNavigateToBrowser != null) "返回浏览视频" else null,
-                        onAction = onNavigateToBrowser,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        ObsidianEmptyState(
+                            icon = if (activeTab == 0) Icons.Rounded.Downloading else Icons.Rounded.DownloadDone,
+                            title = if (activeTab == 0) "暂无进行中的下载任务" else "暂无已完成记录",
+                            subtitle = if (activeTab == 0) {
+                                "在浏览器播放视频后，点击底部高亮按钮即可并发下载 MP4 或 M3U8"
+                            } else {
+                                "下载并无损封装后的视频会显示在这里，并自动同步至系统相册"
+                            },
+                            accent = if (activeTab == 0) ObsidianColors.Cyan else ObsidianColors.Emerald,
+                            actionLabel = if (activeTab == 0 && onNavigateToBrowser != null) "返回浏览视频" else null,
+                            onAction = onNavigateToBrowser,
+                            modifier = Modifier.weight(1f)
+                        )
+                        DownloadsTelemetryFooter(
+                            hasLiveDownload = hasLiveDownload,
+                            concurrencyLabel = concurrencyLabel,
+                            onOpenConcurrencySettings = onOpenConcurrencySettings,
+                            modifier = Modifier
+                                .navigationBarsPadding()
+                                .padding(bottom = 86.dp)
+                        )
+                    }
                 } else {
                     LazyColumn(
+                        state = localListState,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
-                        contentPadding = PaddingValues(bottom = 12.dp),
+                        contentPadding = PaddingValues(bottom = 112.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(tabList, key = { it.id }) { task ->
@@ -446,59 +494,19 @@ fun DownloadsScreen(
                                 modifier = Modifier.animateItem()
                             )
                         }
+                        item(key = "local_footer") {
+                            DownloadsTelemetryFooter(
+                                hasLiveDownload = hasLiveDownload,
+                                concurrencyLabel = concurrencyLabel,
+                                onOpenConcurrencySettings = onOpenConcurrencySettings,
+                                modifier = Modifier.navigationBarsPadding()
+                            )
+                        }
                     }
                 }
             }
         }
-
-        // Quiet borderless service & concurrency telemetry footer (avoids heavy double floating pill stack)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(top = 6.dp, bottom = 82.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onOpenConcurrencySettings)
-                .padding(horizontal = 4.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                ObsidianStatusDot(
-                    color = if (hasLiveDownload) ObsidianColors.Emerald else ObsidianColors.TextMuted,
-                    pulsing = hasLiveDownload,
-                    size = 6.dp
-                )
-                Text(
-                    text = if (hasLiveDownload) "前台保活服务运行中" else "保活服务待命",
-                    color = ObsidianColors.TextSecondary,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Text(
-                    text = concurrencyLabel,
-                    style = ObsidianType.TelemetrySmall,
-                    color = ObsidianColors.Emerald,
-                    fontSize = 11.sp
-                )
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = null,
-                    tint = ObsidianColors.TextMuted,
-                    modifier = Modifier.size(15.dp)
-                )
-            }
-        }
+    }
     }
 
     pendingDeleteTask?.let { target ->
@@ -523,6 +531,61 @@ fun DownloadsScreen(
             onConfirm = { onDeleteRemote?.invoke(target.id) },
             onDismiss = { pendingDeleteRemoteTask = null }
         )
+    }
+}
+
+@Composable
+private fun DownloadsTelemetryFooter(
+    hasLiveDownload: Boolean,
+    concurrencyLabel: String,
+    onOpenConcurrencySettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onOpenConcurrencySettings)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            ObsidianStatusDot(
+                color = if (hasLiveDownload) ObsidianColors.Emerald else ObsidianColors.TextMuted,
+                pulsing = hasLiveDownload,
+                size = 6.dp
+            )
+            Text(
+                text = if (hasLiveDownload) "前台保活服务运行中" else "保活服务待命",
+                color = ObsidianColors.TextSecondary,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = concurrencyLabel,
+                style = ObsidianType.TelemetrySmall,
+                color = ObsidianColors.Emerald,
+                fontSize = 11.sp
+            )
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = ObsidianColors.TextMuted,
+                modifier = Modifier.size(15.dp)
+            )
+        }
     }
 }
 
@@ -644,11 +707,22 @@ private fun RemoteTaskCard(
                         DownloadStatus.REMUXING -> {
                             Box(
                                 contentAlignment = Alignment.Center,
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .liquidGlassSurface(
+                                        shape = CircleShape,
+                                        tier = LiquidGlassTier.DROPLET,
+                                        tint = ObsidianColors.Amber.copy(alpha = 0.14f),
+                                        accent = ObsidianColors.Amber,
+                                        borderWidth = 0.9.dp,
+                                        cornerRadiusHint = 17.dp
+                                    )
                             ) {
                                 CircularProgressIndicator(
-                                    strokeWidth = 2.dp,
+                                    progress = { task.progress.coerceIn(0.08f, 1f) },
+                                    strokeWidth = 2.2.dp,
                                     color = ObsidianColors.Amber,
+                                    trackColor = ObsidianColors.Amber.copy(alpha = 0.24f),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -932,11 +1006,22 @@ private fun DownloadTaskCard(
                             DownloadStatus.REMUXING -> {
                                 Box(
                                     contentAlignment = Alignment.Center,
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .liquidGlassSurface(
+                                            shape = CircleShape,
+                                            tier = LiquidGlassTier.DROPLET,
+                                            tint = ObsidianColors.Amber.copy(alpha = 0.14f),
+                                            accent = ObsidianColors.Amber,
+                                            borderWidth = 0.9.dp,
+                                            cornerRadiusHint = 18.dp
+                                        )
                                 ) {
                                     CircularProgressIndicator(
+                                        progress = { task.progress.coerceIn(0.08f, 1f) },
                                         color = ObsidianColors.Amber,
-                                        strokeWidth = 2.dp,
+                                        trackColor = ObsidianColors.Amber.copy(alpha = 0.24f),
+                                        strokeWidth = 2.2.dp,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }

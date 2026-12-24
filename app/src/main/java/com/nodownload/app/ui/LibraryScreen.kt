@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -88,12 +89,21 @@ import com.nodownload.app.download.SpriteTileMath
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.remote.RemoteFile
+import com.nodownload.app.ui.components.LiquidAtmosphereMode
+import com.nodownload.app.ui.components.LiquidGlassBackdrop
+import com.nodownload.app.ui.components.LiquidGlassTier
+import com.nodownload.app.ui.components.LocalLiquidBackdropState
+import com.nodownload.app.ui.components.ObserveBackdropGridScroll
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianConfirmDialog
 import com.nodownload.app.ui.components.ObsidianEmptyState
 import com.nodownload.app.ui.components.ObsidianIconButton
 import com.nodownload.app.ui.components.ObsidianSegmentedControl
+import com.nodownload.app.ui.components.liquidBackdropSource
+import com.nodownload.app.ui.components.liquidGlassSurface
+import com.nodownload.app.ui.components.liquidRefractiveGlass
+import com.nodownload.app.ui.components.rememberLiquidBackdropState
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.components.tactileCombinedClickable
 import com.nodownload.app.ui.theme.ObsidianColors
@@ -205,10 +215,31 @@ fun LibraryScreen(
         }
     }
 
+    val navBackdrop = LocalLiquidBackdropState.current
+    val miniPlayerBackdrop = rememberLiquidBackdropState()
+    val localGridState = rememberLazyGridState()
+    val remoteGridState = rememberLazyGridState()
+    ObserveBackdropGridScroll(localGridState, miniPlayerBackdrop)
+    ObserveBackdropGridScroll(localGridState, navBackdrop)
+    ObserveBackdropGridScroll(remoteGridState, miniPlayerBackdrop)
+    ObserveBackdropGridScroll(remoteGridState, navBackdrop)
+    LaunchedEffect(libraryTab, displayedVideos.size, displayedRemoteFiles.size, sortOption, searchQuery) {
+        miniPlayerBackdrop.invalidate()
+        navBackdrop?.invalidate()
+    }
+
+    val resumeItem = if (!(remoteConfigured && libraryTab == 1)) (lastPlayedVideo ?: videos.firstOrNull()) else null
+
+    Box(modifier = Modifier.fillMaxSize()) {
+    LiquidGlassBackdrop(
+        mode = LiquidAtmosphereMode.STANDARD,
+        modifier = Modifier
+            .fillMaxSize()
+            .liquidBackdropSource(miniPlayerBackdrop)
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianColors.Canvas)
             .statusBarsPadding()
             .padding(horizontal = 16.dp)
     ) {
@@ -265,18 +296,22 @@ fun LibraryScreen(
                     )
                 }
 
-                // Functional Sort Menu Pill
+                // Functional Liquid Glass Sort Menu Pill
                 Box {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(ObsidianColors.ElevatedCard)
-                            .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(11.dp))
+                            .height(35.dp)
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = ObsidianColors.GlassDropletBody,
+                                borderWidth = 1.dp,
+                                cornerRadiusHint = 18.dp
+                            )
                             .tactileClickable(pressedScale = 0.95f) { sortMenuExpanded = true }
-                            .padding(horizontal = 10.dp)
+                            .padding(horizontal = 12.dp)
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.Sort,
@@ -358,11 +393,16 @@ fun LibraryScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp)
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ObsidianColors.ElevatedCard)
-                    .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp)
+                    .height(42.dp)
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(999.dp),
+                        tier = LiquidGlassTier.ELEVATED,
+                        tint = ObsidianColors.GlassElevatedBody,
+                        accent = ObsidianColors.Cyan,
+                        borderWidth = 1.dp,
+                        cornerRadiusHint = 21.dp
+                    )
+                    .padding(horizontal = 14.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Search,
@@ -397,20 +437,18 @@ fun LibraryScreen(
         }
 
         if (remoteConfigured && libraryTab == 1) {
-            // Remote Router Library Summary Bar
+            // Remote Router Library Summary Bar (Liquid Glass)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(
-                                ObsidianColors.Emerald.copy(alpha = 0.14f),
-                                ObsidianColors.Cyan.copy(alpha = 0.08f)
-                            )
-                        )
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(20.dp),
+                        tier = LiquidGlassTier.CARD,
+                        tint = ObsidianColors.Emerald.copy(alpha = 0.14f),
+                        accent = ObsidianColors.Emerald,
+                        borderWidth = 1.1.dp,
+                        cornerRadiusHint = 20.dp
                     )
-                    .border(1.dp, ObsidianColors.accentBorderBrush(ObsidianColors.Emerald), RoundedCornerShape(16.dp))
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -503,10 +541,11 @@ fun LibraryScreen(
                 )
             } else {
                 LazyVerticalGrid(
+                    state = remoteGridState,
                     columns = GridCells.Fixed(2),
                     horizontalArrangement = Arrangement.spacedBy(11.dp),
                     verticalArrangement = Arrangement.spacedBy(11.dp),
-                    contentPadding = PaddingValues(bottom = 94.dp),
+                    contentPadding = PaddingValues(bottom = 112.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     itemsIndexed(displayedRemoteFiles, key = { _, f -> f.id }) { idx, file ->
@@ -536,20 +575,18 @@ fun LibraryScreen(
                 }
             }
         } else {
-        // Storage Summary Telemetry Card
+        // Storage Summary Telemetry Card (Liquid Glass)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(
-                    Brush.linearGradient(
-                        listOf(
-                            ObsidianColors.Cyan.copy(alpha = 0.12f),
-                            ObsidianColors.Emerald.copy(alpha = 0.08f)
-                        )
-                    )
+                .liquidGlassSurface(
+                    shape = RoundedCornerShape(20.dp),
+                    tier = LiquidGlassTier.CARD,
+                    tint = Color(0x88112438),
+                    accent = ObsidianColors.Cyan,
+                    borderWidth = 1.1.dp,
+                    cornerRadiusHint = 20.dp
                 )
-                .border(1.dp, ObsidianColors.accentBorderBrush(ObsidianColors.Cyan), RoundedCornerShape(16.dp))
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -622,10 +659,11 @@ fun LibraryScreen(
             )
         } else {
             LazyVerticalGrid(
+                state = localGridState,
                 columns = GridCells.Fixed(2),
                 horizontalArrangement = Arrangement.spacedBy(11.dp),
                 verticalArrangement = Arrangement.spacedBy(11.dp),
-                contentPadding = PaddingValues(bottom = 14.dp),
+                contentPadding = PaddingValues(bottom = if (resumeItem != null) 168.dp else 112.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 itemsIndexed(displayedVideos, key = { _, v -> v.id }) { idx, video ->
@@ -651,85 +689,99 @@ fun LibraryScreen(
                 }
             }
         }
+        }
+    }
+    }
 
-        // Mini-Player Resume Bar (with real extracted cover thumbnail)
-        val resumeItem = lastPlayedVideo ?: videos.firstOrNull()
-        if (resumeItem != null) {
-            val miniThumb by produceState<Bitmap?>(initialValue = null, resumeItem.filePath) {
-                value = thumbnailCache.getOrExtract(resumeItem.filePath, resumeItem.durationMs)
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(11.dp),
+    // Floating Liquid-Glass Mini-Player Resume Bar (refracts live video thumbnails scrolling beneath it)
+    if (resumeItem != null) {
+        val miniThumb by produceState<Bitmap?>(initialValue = null, resumeItem.filePath) {
+            value = thumbnailCache.getOrExtract(resumeItem.filePath, resumeItem.durationMs)
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 86.dp)
+                .liquidRefractiveGlass(
+                    backdropState = miniPlayerBackdrop,
+                    shape = RoundedCornerShape(22.dp),
+                    tint = Color(0x62081224),
+                    blurRadius = 8.dp,
+                    refraction = 14.dp,
+                    chromaticDispersion = 2.0.dp,
+                    borderWidth = 0.85.dp,
+                    cornerRadiusHint = 22.dp,
+                    highlightBoost = 0.74f
+                )
+                .tactileClickable(pressedScale = 0.985f) { onPlay(resumeItem) }
+                .padding(horizontal = 10.dp, vertical = 9.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 82.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(ObsidianColors.ElevatedCard)
-                    .border(1.dp, ObsidianColors.TopLitBorderBrush, RoundedCornerShape(16.dp))
-                    .tactileClickable(pressedScale = 0.985f) { onPlay(resumeItem) }
-                    .padding(horizontal = 10.dp, vertical = 9.dp)
+                    .size(width = 56.dp, height = 38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ObsidianColors.PrimaryGradient)
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(width = 56.dp, height = 38.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ObsidianColors.PrimaryGradient)
-                ) {
-                    if (miniThumb != null) {
-                        Image(
-                            bitmap = miniThumb!!.asImageBitmap(),
-                            contentDescription = resumeItem.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Movie,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.90f),
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = resumeItem.title,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = ObsidianColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                if (miniThumb != null) {
+                    Image(
+                        bitmap = miniThumb!!.asImageBitmap(),
+                        contentDescription = resumeItem.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
-                    Text(
-                        text = "继续播放 · ${Formatters.formatDurationSeconds(resumeItem.durationMs / 1000L)}",
-                        style = ObsidianType.TelemetrySmall,
-                        color = ObsidianColors.Cyan,
-                        fontSize = 11.sp
-                    )
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(ObsidianColors.Cyan.copy(alpha = 0.16f))
-                        .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.35f), RoundedCornerShape(11.dp))
-                ) {
+                } else {
                     Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "播放",
-                        tint = ObsidianColors.Cyan,
-                        modifier = Modifier.size(20.dp)
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.90f),
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
-        } else {
-            Spacer(Modifier.navigationBarsPadding().height(82.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = resumeItem.title,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ObsidianColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "继续播放 · ${Formatters.formatDurationSeconds(resumeItem.durationMs / 1000L)}",
+                    style = ObsidianType.TelemetrySmall,
+                    color = ObsidianColors.Cyan,
+                    fontSize = 11.sp
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(38.dp)
+                    .liquidGlassSurface(
+                        shape = CircleShape,
+                        tier = LiquidGlassTier.DROPLET,
+                        tint = ObsidianColors.Cyan.copy(alpha = 0.22f),
+                        accent = ObsidianColors.Cyan,
+                        borderWidth = 1.dp,
+                        cornerRadiusHint = 19.dp
+                    )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "播放",
+                    tint = ObsidianColors.Cyan,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
-        }
+    }
     }
 
     pendingDeleteVideo?.let { target ->
@@ -842,7 +894,8 @@ private fun RemoteLibraryCard(
             isPreviewing -> ObsidianColors.Emerald
             else -> null
         },
-        borderWidth = if (isPreviewing || cryptoProgress != null) 1.5.dp else 1.dp,
+        borderWidth = if (isPreviewing || cryptoProgress != null) 1.3.dp else 0.75.dp,
+        highlightBoost = if (isPreviewing || cryptoProgress != null) 0.9f else 0.38f,
         modifier = modifier
             .fillMaxWidth()
             .tactileCombinedClickable(
@@ -1186,7 +1239,8 @@ private fun LibraryVideoCard(
             isPreviewing -> ObsidianColors.Cyan
             else -> null
         },
-        borderWidth = if (isPreviewing || cryptoProgress != null) 1.5.dp else 1.dp,
+        borderWidth = if (isPreviewing || cryptoProgress != null) 1.3.dp else 0.75.dp,
+        highlightBoost = if (isPreviewing || cryptoProgress != null) 0.9f else 0.38f,
         modifier = modifier
             .fillMaxWidth()
             .tactileCombinedClickable(
@@ -1432,10 +1486,15 @@ internal fun DarkPillTag(
 ) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(Color.Black.copy(alpha = 0.68f))
-            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp)
+            .liquidGlassSurface(
+                shape = RoundedCornerShape(999.dp),
+                tier = LiquidGlassTier.HUD_PILL,
+                tint = Color(0xB408101E),
+                accent = accent.takeIf { it != Color.White },
+                borderWidth = 0.85.dp,
+                cornerRadiusHint = 10.dp
+            )
+            .padding(horizontal = 7.dp, vertical = 2.5.dp)
     ) {
         Text(
             text = text,

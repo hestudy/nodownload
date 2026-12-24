@@ -73,12 +73,15 @@ import com.nodownload.app.download.m3u8.Variant
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaType
 import com.nodownload.app.ui.components.AnimatedMorphIcon
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianIconButton
 import com.nodownload.app.ui.components.ObsidianPrimaryButton
 import com.nodownload.app.ui.components.ObsidianSecondaryButton
 import com.nodownload.app.ui.components.ObsidianSlider
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -252,6 +255,7 @@ fun StreamPreviewDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        EnableLiquidWindowBlur()
         @Suppress("OPT_IN_USAGE")
         StreamPreviewCardChrome(
             request = request,
@@ -328,13 +332,15 @@ internal fun StreamPreviewCardChrome(
 ) {
     val media = request.media
     ObsidianCard(
-        shape = RoundedCornerShape(24.dp),
-        containerColor = ObsidianColors.SheetSurface,
+        shape = RoundedCornerShape(28.dp),
+        containerColor = ObsidianColors.GlassElevatedBody,
         accentBorder = when {
             request.isPrivateDownload -> ObsidianColors.Amber
             request.sendToRemote -> ObsidianColors.Emerald
             else -> ObsidianColors.Cyan
         },
+        borderWidth = 1.2.dp,
+        tier = LiquidGlassTier.ELEVATED,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
@@ -395,14 +401,14 @@ internal fun StreamPreviewCardChrome(
                 )
             }
 
-            // 16:9 Live Preview Viewport
+            // 16:9 Live Preview Viewport (concentric 14dp inner radius inside 28dp dialog - 16dp padding)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(14.dp))
                     .background(Color.Black)
-                    .border(1.dp, ObsidianColors.BorderBright, RoundedCornerShape(16.dp))
+                    .border(0.75.dp, ObsidianColors.BorderHairline, RoundedCornerShape(14.dp))
             ) {
                 playerViewport()
 
@@ -459,16 +465,20 @@ internal fun StreamPreviewCardChrome(
                     }
                 }
 
-                // Mute toggle overlay at top-right
+                // Mute toggle overlay at top-right (HUD Liquid Glass capsule)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                         .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.58f))
-                        .border(1.dp, ObsidianColors.BorderBright, CircleShape)
+                        .liquidGlassSurface(
+                            shape = CircleShape,
+                            tier = LiquidGlassTier.HUD_PILL,
+                            tint = ObsidianColors.GlassHudPillBody,
+                            borderWidth = 0.85.dp,
+                            cornerRadiusHint = 17.dp
+                        )
                         .tactileClickable(pressedScale = 0.90f, onClick = onToggleMute)
                 ) {
                     AnimatedMorphIcon(

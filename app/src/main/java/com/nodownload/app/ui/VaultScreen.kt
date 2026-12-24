@@ -82,6 +82,9 @@ import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.remote.RemoteTask
 import com.nodownload.app.remote.RemoteVaultPullProgress
 import com.nodownload.app.remote.RemoteVaultVideo
+import com.nodownload.app.ui.components.LiquidAtmosphereMode
+import com.nodownload.app.ui.components.LiquidGlassBackdrop
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianConfirmDialog
@@ -89,6 +92,7 @@ import com.nodownload.app.ui.components.ObsidianEmptyState
 import com.nodownload.app.ui.components.ObsidianIconButton
 import com.nodownload.app.ui.components.ObsidianProgressTrack
 import com.nodownload.app.ui.components.ObsidianSegmentedControl
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.components.tactileCombinedClickable
 import com.nodownload.app.ui.theme.ObsidianColors
@@ -180,26 +184,10 @@ fun VaultScreen(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianColors.Canvas)
+    LiquidGlassBackdrop(
+        mode = LiquidAtmosphereMode.VAULT,
+        modifier = Modifier.fillMaxSize()
     ) {
-        // Subtle top amber security atmosphere wash
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(200.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            ObsidianColors.Amber.copy(alpha = 0.10f),
-                            Color.Transparent
-                        )
-                    )
-                )
-        )
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -244,11 +232,16 @@ fun VaultScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ObsidianColors.Amber.copy(alpha = 0.16f))
-                        .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.40f), RoundedCornerShape(999.dp))
+                        .liquidGlassSurface(
+                            shape = RoundedCornerShape(999.dp),
+                            tier = LiquidGlassTier.DROPLET,
+                            tint = ObsidianColors.Amber.copy(alpha = 0.20f),
+                            accent = ObsidianColors.Amber,
+                            borderWidth = 1.1.dp,
+                            cornerRadiusHint = 18.dp
+                        )
                         .tactileClickable(pressedScale = 0.94f, haptic = true, onClick = onLock)
-                        .padding(horizontal = 13.dp, vertical = 7.dp)
+                        .padding(horizontal = 13.dp, vertical = 7.5.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Lock,

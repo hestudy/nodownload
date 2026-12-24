@@ -58,9 +58,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianIconButton
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -106,6 +109,7 @@ fun VaultUnlockDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
+        EnableLiquidWindowBlur()
         VaultPinPadContent(
             isSetup = isSetup,
             canUseBiometric = canUseBiometric,
@@ -195,9 +199,11 @@ internal fun VaultPinPadContent(
     }
 
     ObsidianCard(
-        shape = RoundedCornerShape(26.dp),
-        containerColor = ObsidianColors.SheetSurface,
+        shape = RoundedCornerShape(30.dp),
+        containerColor = ObsidianColors.GlassVaultElevated,
         accentBorder = if (errorMsg != null) ObsidianColors.Danger else ObsidianColors.Amber,
+        borderWidth = 1.dp,
+        tier = LiquidGlassTier.ELEVATED,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -267,6 +273,8 @@ internal fun VaultPinPadContent(
                     size = 34.dp,
                     iconSize = 17.dp,
                     tint = ObsidianColors.TextSecondary,
+                    containerColor = ObsidianColors.GlassVaultDroplet,
+                    borderColor = ObsidianColors.Amber.copy(alpha = 0.25f),
                     onClick = onDismiss,
                     modifier = Modifier.align(Alignment.TopEnd)
                 )
@@ -369,14 +377,18 @@ internal fun VaultPinPadContent(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(62.dp)
-                                .clip(CircleShape)
+                                .size(64.dp)
                                 .then(
                                     if (showLeftAction) {
-                                        Modifier
-                                            .background(ObsidianColors.ElevatedCard)
-                                            .border(1.dp, ObsidianColors.BorderHairline, CircleShape)
-                                    } else Modifier
+                                        Modifier.liquidGlassSurface(
+                                            shape = CircleShape,
+                                            tier = LiquidGlassTier.DROPLET,
+                                            tint = ObsidianColors.GlassVaultDroplet,
+                                            accent = if (canUseBiometric) ObsidianColors.Amber else ObsidianColors.Cyan,
+                                            borderWidth = 0.9.dp,
+                                            cornerRadiusHint = 32.dp
+                                        )
+                                    } else Modifier.clip(CircleShape)
                                 )
                                 .tactileClickable(
                                     enabled = showLeftAction,
@@ -412,10 +424,15 @@ internal fun VaultPinPadContent(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(62.dp)
-                                .clip(CircleShape)
-                                .background(ObsidianColors.ElevatedCard)
-                                .border(1.dp, ObsidianColors.BorderHairline, CircleShape)
+                                .size(64.dp)
+                                .liquidGlassSurface(
+                                    shape = CircleShape,
+                                    tier = LiquidGlassTier.DROPLET,
+                                    tint = ObsidianColors.GlassVaultDroplet,
+                                    accent = ObsidianColors.Amber.copy(alpha = 0.5f),
+                                    borderWidth = 0.9.dp,
+                                    cornerRadiusHint = 32.dp
+                                )
                                 .tactileClickable(
                                     enabled = pinInput.isNotEmpty(),
                                     pressedScale = 0.90f,
@@ -444,10 +461,16 @@ private fun PinDigitKey(digit: String, onClick: () -> Unit) {
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(62.dp)
-            .clip(CircleShape)
-            .background(ObsidianColors.InteractiveSurface)
-            .border(1.dp, ObsidianColors.BorderBright, CircleShape)
+            .size(64.dp)
+            .liquidGlassSurface(
+                shape = CircleShape,
+                tier = LiquidGlassTier.DROPLET,
+                tint = ObsidianColors.GlassVaultDroplet,
+                accent = ObsidianColors.Amber.copy(alpha = 0.45f),
+                borderWidth = 0.9.dp,
+                cornerRadiusHint = 32.dp,
+                highlightBoost = 0.95f
+            )
             .tactileClickable(pressedScale = 0.90f, haptic = true, onClick = onClick)
     ) {
         Text(

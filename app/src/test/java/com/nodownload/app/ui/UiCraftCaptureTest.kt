@@ -43,6 +43,9 @@ import com.nodownload.app.download.m3u8.Variant
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaType
 import com.nodownload.app.sniffer.SnifferUiState
+import com.nodownload.app.ui.components.LiquidAtmosphereMode
+import com.nodownload.app.ui.components.LiquidGlassBackdrop
+import com.nodownload.app.ui.components.LiquidGlassSheetSurface
 import com.nodownload.app.ui.components.ObsidianConfirmDialogCard
 import com.nodownload.app.ui.components.ObsidianDragHandle
 import com.nodownload.app.ui.theme.NoDownloadTheme
@@ -394,19 +397,18 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas),
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    Surface(
-                        color = ObsidianColors.SheetSurface,
-                        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-                        modifier = Modifier.fillMaxWidth()
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.STANDARD) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.BottomCenter
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            ObsidianDragHandle()
+                        LiquidGlassSheetSurface(accent = ObsidianColors.Cyan) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                ObsidianDragHandle()
+                            }
                             SnifferSheetContent(
                                 snifferState = snifferState,
                                 defaultPrivateDownload = false,
@@ -442,19 +444,18 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas),
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    Surface(
-                        color = ObsidianColors.SheetSurface,
-                        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-                        modifier = Modifier.fillMaxWidth()
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.STANDARD) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.BottomCenter
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            ObsidianDragHandle()
+                        LiquidGlassSheetSurface {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                ObsidianDragHandle()
+                            }
                             TabSwitcherSheetContent(
                                 tabs = tabs,
                                 tabSniffedCounts = mapOf("t1" to 3, "t2" to 1),
@@ -496,19 +497,18 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas),
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    Surface(
-                        color = ObsidianColors.SheetSurface,
-                        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-                        modifier = Modifier.fillMaxWidth()
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.STANDARD) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.BottomCenter
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            ObsidianDragHandle()
+                        LiquidGlassSheetSurface(accent = ObsidianColors.Cyan) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                ObsidianDragHandle()
+                            }
                             ConcurrencySettingsContent(
                                 settings = DownloadSettings(autoRecommend = true, customM3u8Concurrency = 8, customMp4Threads = 6),
                                 recommendation = rec,
@@ -536,22 +536,23 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas)
-                        .padding(20.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    VaultPinPadContent(
-                        isSetup = false,
-                        canUseBiometric = true,
-                        onVerifyPin = { if (it == "123456") PinVerifyResult.REAL else PinVerifyResult.INVALID },
-                        onSetupComplete = { _, _ -> },
-                        onBiometricClick = {},
-                        onUnlocked = { unlocked = true },
-                        onDismiss = {}
-                    )
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.VAULT) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        VaultPinPadContent(
+                            isSetup = false,
+                            canUseBiometric = true,
+                            onVerifyPin = { if (it == "123456") PinVerifyResult.REAL else PinVerifyResult.INVALID },
+                            onSetupComplete = { _, _ -> },
+                            onBiometricClick = {},
+                            onUnlocked = { unlocked = true },
+                            onDismiss = {}
+                        )
+                    }
                 }
             }
         }
@@ -590,25 +591,26 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas)
-                        .padding(20.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    UpdateDialogContent(
-                        state = UpdateUiState.UpdateAvailable(release = release, currentVersion = "1.4.0"),
-                        currentVersion = "1.4.0",
-                        canInstallNow = true,
-                        onStartDownload = {},
-                        onCancelDownload = {},
-                        onSkipVersion = {},
-                        onRetryCheck = {},
-                        onTriggerInstall = {},
-                        onOpenExternalUrl = {},
-                        onDismiss = {}
-                    )
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.STANDARD) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        UpdateDialogContent(
+                            state = UpdateUiState.UpdateAvailable(release = release, currentVersion = "1.4.0"),
+                            currentVersion = "1.4.0",
+                            canInstallNow = true,
+                            onStartDownload = {},
+                            onCancelDownload = {},
+                            onSkipVersion = {},
+                            onRetryCheck = {},
+                            onTriggerInstall = {},
+                            onOpenExternalUrl = {},
+                            onDismiss = {}
+                        )
+                    }
                 }
             }
         }
@@ -632,13 +634,12 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas),
-                    contentAlignment = Alignment.Center
-                ) {
-                    StreamPreviewCardChrome(
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.STANDARD) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        StreamPreviewCardChrome(
                         request = StreamPreviewRequest(media = media, variant = variant, isPrivateDownload = false),
                         isPlaying = true,
                         isBuffering = false,
@@ -667,6 +668,7 @@ class UiCraftCaptureTest {
                     )
                 }
             }
+        }
         }
         composeRule.onNodeWithText("确认下载此视频").assertIsDisplayed()
         saveCapture("11_stream_preview", hostView)
@@ -701,19 +703,18 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas),
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    Surface(
-                        color = ObsidianColors.SheetSurface,
-                        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-                        modifier = Modifier.fillMaxWidth()
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.PRIVATE) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.BottomCenter
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            ObsidianDragHandle()
+                        LiquidGlassSheetSurface(accent = ObsidianColors.Amber) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                ObsidianDragHandle()
+                            }
                             SnifferSheetContent(
                                 snifferState = snifferState,
                                 defaultPrivateDownload = true,
@@ -737,20 +738,21 @@ class UiCraftCaptureTest {
         composeRule.setContent {
             hostView = LocalView.current
             NoDownloadTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianColors.Canvas)
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    ObsidianConfirmDialogCard(
-                        title = "删除离线视频？",
-                        message = "将彻底删除「东京雨夜霓虹延时摄影 4K」(${Formatters.formatBytes(312L * 1024 * 1024)}) 及其相册副本，此操作不可撤销。",
-                        confirmText = "确认删除",
-                        onConfirm = {},
-                        onDismiss = {}
-                    )
+                LiquidGlassBackdrop(mode = LiquidAtmosphereMode.STANDARD) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ObsidianConfirmDialogCard(
+                            title = "删除离线视频？",
+                            message = "将彻底删除「东京雨夜霓虹延时摄影 4K」(${Formatters.formatBytes(312L * 1024 * 1024)}) 及其相册副本，此操作不可撤销。",
+                            confirmText = "确认删除",
+                            onConfirm = {},
+                            onDismiss = {}
+                        )
+                    }
                 }
             }
         }

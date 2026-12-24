@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
@@ -50,6 +51,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -82,11 +84,20 @@ import com.nodownload.app.remote.RemoteWorkerRepository
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaRepository
 import com.nodownload.app.ui.components.AnimatedCounterText
+import com.nodownload.app.ui.components.LiquidBackdropState
+import com.nodownload.app.ui.components.LiquidGlassTier
+import com.nodownload.app.ui.components.LocalLiquidBackdropState
 import com.nodownload.app.ui.components.ObsidianMotion
 import com.nodownload.app.ui.components.ObsidianStatusDot
+import com.nodownload.app.ui.components.liquidBackdropSource
+import com.nodownload.app.ui.components.liquidGlassSurface
+import com.nodownload.app.ui.components.liquidRefractiveGlass
+import com.nodownload.app.ui.components.rememberLiquidBackdropState
+import com.nodownload.app.ui.components.rememberReducedMotion
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
+import kotlin.math.abs
 import com.nodownload.app.update.AppUpdateManager
 import com.nodownload.app.update.UpdateUiState
 import com.nodownload.app.vault.VaultMode
@@ -260,10 +271,25 @@ fun NoDownloadApp(
         }
     }
 
+    val navBackdropState = rememberLiquidBackdropState()
+    LaunchedEffect(destination, tasks.size, library.size, remoteTasks.size, remoteFiles.size) {
+        navBackdropState.invalidate()
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         // Keep BrowserScreen mounted at all times so switching Browser <-> Downloads <-> Library
         // never destroys/recreates GeckoView or drops page paint state.
         if (!isVaultUnlocked) {
+            CompositionLocalProvider(LocalLiquidBackdropState provides navBackdropState) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (destination != AppDestination.BROWSER) {
+                            Modifier.liquidBackdropSource(navBackdropState)
+                        } else Modifier
+                    )
+            ) {
             BrowserScreen(
                 controller = browserController,
                 browserState = browserState,
@@ -518,6 +544,8 @@ fun NoDownloadApp(
                     }
                 }
             }
+            }
+            }
 
             AnimatedVisibility(
                 visible = destination != AppDestination.BROWSER,
@@ -533,6 +561,7 @@ fun NoDownloadApp(
                 FloatingBottomNavBar(
                     current = destination,
                     activeDownloadCount = activeDownloadCount,
+                    backdropState = navBackdropState,
                     onSelect = { target ->
                         if (target == AppDestination.LIBRARY) downloadManager.refreshLibrary()
                         destination = target
@@ -887,44 +916,76 @@ internal fun FloatingBottomNavBar(
     current: AppDestination,
     activeDownloadCount: Int,
     onSelect: (AppDestination) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    backdropState: LiquidBackdropState? = null
 ) {
+    val reducedMotion = rememberReducedMotion()
     val selectedIndex = current.ordinal.coerceIn(0, 2)
-    val pillShape = RoundedCornerShape(16.dp)
+    val outerShape = RoundedCornerShape(999.dp)
+    val pillShape = RoundedCornerShape(999.dp)
 
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = ObsidianColors.SheetSurface.copy(alpha = 0.96f),
-        border = BorderStroke(1.dp, ObsidianColors.TopLitBorderBrush),
-        shadowElevation = 18.dp,
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(58.dp)
+            .height(62.dp)
+            .graphicsLayer {
+                shadowElevation = 22.dp.toPx()
+                shape = outerShape
+                clip = false
+                ambientShadowColor = ObsidianColors.Cyan.copy(alpha = 0.22f)
+                spotShadowColor = Color.Black.copy(alpha = 0.85f)
+            }
+            .liquidRefractiveGlass(
+                backdropState = backdropState,
+                shape = outerShape,
+                tint = Color(0x52081224),
+                blurRadius = 8.dp,
+                refraction = 18.dp,
+                chromaticDispersion = 2.6.dp,
+                borderWidth = 0.95.dp,
+                cornerRadiusHint = 31.dp,
+                highlightBoost = 0.86f
+            )
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 6.dp, vertical = 5.dp)
+                .padding(horizontal = 6.dp, vertical = 5.5.dp)
         ) {
             val slotWidth = maxWidth / 3
+            val targetX = slotWidth * selectedIndex
             val indicatorX by animateDpAsState(
-                targetValue = slotWidth * selectedIndex,
-                animationSpec = spring(
-                    dampingRatio = 0.80f,
-                    stiffness = 480f
-                ),
+                targetValue = targetX,
+                animationSpec = if (reducedMotion) {
+                    tween(durationMillis = 120)
+                } else {
+                    spring(dampingRatio = 0.76f, stiffness = 440f)
+                },
                 label = "bottomNavPill"
             )
+            val travelFraction = if (reducedMotion) 0f else {
+                (abs((indicatorX - targetX).value) / slotWidth.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            }
 
-            // Sliding active pill indicator
+            // Sliding convex liquid-glass lens droplet
             Box(
                 modifier = Modifier
                     .offset(x = indicatorX)
                     .width(slotWidth)
                     .fillMaxHeight()
-                    .clip(pillShape)
-                    .background(ObsidianColors.Cyan.copy(alpha = 0.14f))
-                    .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.30f), pillShape)
+                    .graphicsLayer {
+                        scaleX = 1f + travelFraction * 0.07f
+                        scaleY = 1f - travelFraction * 0.04f
+                    }
+                    .liquidGlassSurface(
+                        shape = pillShape,
+                        tier = LiquidGlassTier.DROPLET,
+                        tint = Color(0xC20B4572),
+                        accent = ObsidianColors.Cyan,
+                        borderWidth = 1.dp,
+                        cornerRadiusHint = 26.dp,
+                        highlightBoost = 1.02f
+                    )
             )
 
             Row(
@@ -970,7 +1031,7 @@ private fun NavTabItem(
     modifier: Modifier = Modifier
 ) {
     val contentColor by animateColorAsState(
-        targetValue = if (selected) ObsidianColors.Cyan else ObsidianColors.TextSecondary,
+        targetValue = if (selected) Color(0xFFF8FCFF) else ObsidianColors.TextSecondary,
         animationSpec = tween(200),
         label = "navContent"
     )
@@ -1018,14 +1079,14 @@ private fun NavTabItem(
                 modifier = Modifier
                     .padding(start = 5.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(ObsidianColors.Cyan.copy(alpha = 0.22f))
-                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                    .background(if (selected) Color(0x4A03192C) else ObsidianColors.Cyan.copy(alpha = 0.18f))
+                    .padding(horizontal = 5.5.dp, vertical = 1.dp)
             ) {
-                ObsidianStatusDot(color = ObsidianColors.Cyan, pulsing = true, size = 5.dp)
+                ObsidianStatusDot(color = if (selected) Color(0xFF7DD3FC) else ObsidianColors.Cyan, pulsing = true, size = 5.dp)
                 AnimatedCounterText(
                     count = badgeCount,
                     style = ObsidianType.TelemetrySmall,
-                    color = ObsidianColors.Cyan,
+                    color = if (selected) Color.White else ObsidianColors.Cyan,
                     fontSize = 10.sp
                 )
             }

@@ -58,12 +58,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nodownload.app.download.Formatters
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianIconButton
 import com.nodownload.app.ui.components.ObsidianPrimaryButton
 import com.nodownload.app.ui.components.ObsidianProgressTrack
 import com.nodownload.app.ui.components.ObsidianSecondaryButton
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
 import com.nodownload.app.update.AppUpdateManager
@@ -144,6 +147,7 @@ fun UpdateDialog(
             dismissOnClickOutside = state !is UpdateUiState.Downloading && state !is UpdateUiState.Verifying
         )
     ) {
+        EnableLiquidWindowBlur()
         UpdateDialogContent(
             state = state,
             currentVersion = currentVersion,
@@ -179,9 +183,11 @@ internal fun UpdateDialogContent(
     }
 
     ObsidianCard(
-        shape = RoundedCornerShape(24.dp),
-        containerColor = ObsidianColors.SheetSurface,
+        shape = RoundedCornerShape(28.dp),
+        containerColor = ObsidianColors.GlassElevatedBody,
         accentBorder = accent,
+        borderWidth = 1.2.dp,
+        tier = LiquidGlassTier.ELEVATED,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -594,9 +600,13 @@ private fun ReleaseMetadataCard(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(ObsidianColors.ElevatedCard)
-            .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(14.dp))
+            .liquidGlassSurface(
+                shape = RoundedCornerShape(14.dp),
+                tier = LiquidGlassTier.RECESSED,
+                tint = ObsidianColors.GlassRecessedBody,
+                borderWidth = 0.65.dp,
+                cornerRadiusHint = 14.dp
+            )
             .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         Row(
@@ -659,9 +669,13 @@ private fun ReleaseNotesBox(notes: String) {
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(max = 200.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(ObsidianColors.Canvas.copy(alpha = 0.72f))
-            .border(1.dp, ObsidianColors.BorderHairline, RoundedCornerShape(14.dp))
+            .liquidGlassSurface(
+                shape = RoundedCornerShape(14.dp),
+                tier = LiquidGlassTier.RECESSED,
+                tint = androidx.compose.ui.graphics.Color(0x6B060B16),
+                borderWidth = 0.65.dp,
+                cornerRadiusHint = 14.dp
+            )
             .verticalScroll(rememberScrollState())
             .padding(13.dp)
     ) {

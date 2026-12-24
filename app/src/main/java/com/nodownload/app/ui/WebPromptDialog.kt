@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.nodownload.app.browser.WebContextMenuRequest
 import com.nodownload.app.browser.WebPromptRequest
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianPrimaryButton
 import com.nodownload.app.ui.components.ObsidianSecondaryButton
@@ -62,9 +64,12 @@ fun WebPromptDialog(
             onResolved()
         }
     ) {
+        EnableLiquidWindowBlur()
         ObsidianCard(
-            shape = RoundedCornerShape(22.dp),
-            containerColor = ObsidianColors.SheetSurface,
+            shape = RoundedCornerShape(26.dp),
+            containerColor = ObsidianColors.GlassElevatedBody,
+            borderWidth = 1.15.dp,
+            tier = LiquidGlassTier.ELEVATED,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -314,9 +319,12 @@ fun WebContextMenuDialog(
 ) {
     val targetUrl = request.targetUrl
     Dialog(onDismissRequest = onDismiss) {
+        EnableLiquidWindowBlur()
         ObsidianCard(
-            shape = RoundedCornerShape(22.dp),
-            containerColor = ObsidianColors.SheetSurface,
+            shape = RoundedCornerShape(26.dp),
+            containerColor = ObsidianColors.GlassElevatedBody,
+            borderWidth = 1.15.dp,
+            tier = LiquidGlassTier.ELEVATED,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(

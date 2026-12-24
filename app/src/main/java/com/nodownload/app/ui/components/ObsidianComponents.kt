@@ -19,7 +19,6 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,7 +50,6 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
@@ -61,6 +59,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -79,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
+import kotlin.math.abs
 
 object ObsidianMotion {
     const val ScreenEnterMs = 240
@@ -87,46 +90,44 @@ object ObsidianMotion {
     const val MediumMs = 240
 
     val SnappySpring = spring<Float>(
-        dampingRatio = 0.72f,
-        stiffness = 680f
+        dampingRatio = 0.68f,
+        stiffness = 620f
     )
 
     val FluidSpring = spring<Float>(
-        dampingRatio = 0.86f,
-        stiffness = 440f
+        dampingRatio = 0.78f,
+        stiffness = 420f
     )
 }
 
 /**
- * Tactile spring scale-down + subtle press recess + bounded specular ripple on tap.
+ * Tactile spring scale-down + subtle liquid press sheen + bounded specular ripple on tap.
+ * Clickable is registered BEFORE graphicsLayer scaling so the touch hit box never shrinks mid-press.
+ * Honors Android reduced-motion settings cleanly.
  */
 fun Modifier.tactileClickable(
     enabled: Boolean = true,
     pressedScale: Float = 0.96f,
-    pressedAlpha: Float = 0.88f,
-    rippleColor: Color = Color.White,
+    pressedAlpha: Float = 0.90f,
+    rippleColor: Color = Color(0xFFE0F2FE),
     haptic: Boolean = false,
     onClick: () -> Unit
 ): Modifier = composed {
+    val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val hapticFeedback = LocalHapticFeedback.current
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) pressedScale else 1f,
+        targetValue = if (pressed && enabled && !reducedMotion) pressedScale else 1f,
         animationSpec = ObsidianMotion.SnappySpring,
         label = "tactileScale"
     )
     val pressAlpha by animateFloatAsState(
         targetValue = if (pressed && enabled) pressedAlpha else 1f,
-        animationSpec = tween(durationMillis = 90),
+        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 90),
         label = "tactileAlpha"
     )
     this
-        .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-            alpha = pressAlpha
-        }
         .clickable(
             interactionSource = interactionSource,
             indication = ripple(bounded = true, color = rippleColor),
@@ -137,33 +138,36 @@ fun Modifier.tactileClickable(
             }
             onClick()
         }
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            alpha = pressAlpha
+        }
 }
 
 /**
- * Tactile press scale + bounded ripple supporting both click and long-click (e.g., Library / Vault video cards).
+ * Tactile press scale + bounded ripple supporting both click and long-click.
+ * Hit target stays stable by registering combinedClickable before graphicsLayer scale.
  */
 @OptIn(ExperimentalFoundationApi::class)
 fun Modifier.tactileCombinedClickable(
     enabled: Boolean = true,
     pressedScale: Float = 0.965f,
-    rippleColor: Color = Color.White,
+    rippleColor: Color = Color(0xFFE0F2FE),
     hapticOnLongClick: Boolean = true,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ): Modifier = composed {
+    val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val hapticFeedback = LocalHapticFeedback.current
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) pressedScale else 1f,
+        targetValue = if (pressed && enabled && !reducedMotion) pressedScale else 1f,
         animationSpec = ObsidianMotion.SnappySpring,
         label = "tactileCombinedScale"
     )
     this
-        .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        }
         .combinedClickable(
             interactionSource = interactionSource,
             indication = ripple(bounded = true, color = rippleColor),
@@ -176,6 +180,10 @@ fun Modifier.tactileCombinedClickable(
                 onLongClick()
             }
         )
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
 }
 
 /**
@@ -244,25 +252,26 @@ fun AnimatedMorphIcon(
 @Composable
 fun ObsidianCard(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(18.dp),
-    containerColor: Color = ObsidianColors.ElevatedCard,
+    shape: Shape = RoundedCornerShape(20.dp),
+    containerColor: Color = ObsidianColors.GlassCardBody,
     accentBorder: Color? = null,
     borderWidth: Dp = 1.dp,
+    tier: LiquidGlassTier = LiquidGlassTier.CARD,
+    highlightBoost: Float = 1f,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val borderBrush = if (accentBorder != null) {
-        ObsidianColors.accentBorderBrush(accentBorder)
-    } else {
-        ObsidianColors.TopLitBorderBrush
-    }
-    Surface(
-        shape = shape,
-        color = containerColor,
-        border = BorderStroke(borderWidth, borderBrush),
-        modifier = modifier
-    ) {
-        Column(content = content)
-    }
+    Column(
+        modifier = modifier.liquidGlassSurface(
+            shape = shape,
+            tier = tier,
+            tint = containerColor,
+            accent = accentBorder,
+            borderWidth = borderWidth,
+            cornerRadiusHint = 20.dp,
+            highlightBoost = highlightBoost
+        ),
+        content = content
+    )
 }
 
 @Composable
@@ -274,19 +283,25 @@ fun ObsidianIconButton(
     size: Dp = 38.dp,
     iconSize: Dp = 18.dp,
     tint: Color = ObsidianColors.TextPrimary,
-    containerColor: Color = ObsidianColors.InteractiveSurface,
+    containerColor: Color = ObsidianColors.GlassDropletBody,
     borderColor: Color = ObsidianColors.BorderHairline,
     enabled: Boolean = true
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = CircleShape
+    val accentHint = borderColor.takeIf { it != ObsidianColors.BorderHairline && it != ObsidianColors.BorderBright }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(size)
-            .clip(shape)
-            .background(if (enabled) containerColor else containerColor.copy(alpha = 0.45f))
-            .border(1.dp, borderColor, shape)
-            .tactileClickable(enabled = enabled, pressedScale = 0.92f, onClick = onClick)
+            .liquidGlassSurface(
+                shape = shape,
+                tier = LiquidGlassTier.DROPLET,
+                tint = if (enabled) containerColor else containerColor.copy(alpha = 0.36f),
+                accent = accentHint,
+                borderWidth = 1.dp,
+                cornerRadiusHint = size / 2
+            )
+            .tactileClickable(enabled = enabled, pressedScale = 0.91f, onClick = onClick)
     ) {
         Icon(
             imageVector = icon,
@@ -306,21 +321,50 @@ fun ObsidianPrimaryButton(
     brush: Brush = ObsidianColors.PrimaryGradient,
     enabled: Boolean = true
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(999.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
-            .height(44.dp)
+            .height(45.dp)
             .clip(shape)
-            .background(if (enabled) brush else Brush.linearGradient(listOf(ObsidianColors.InteractiveSurface, ObsidianColors.InteractiveSurface)))
+            .background(
+                if (enabled) brush
+                else Brush.linearGradient(listOf(ObsidianColors.InteractiveSurface, ObsidianColors.InteractiveSurface))
+            )
+            .drawWithContent {
+                drawContent()
+                if (enabled) {
+                    // Subtle modern crystal meniscus highlight (avoids heavy Aqua gel wash)
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.White.copy(alpha = 0.14f),
+                                0.34f to Color.White.copy(alpha = 0.03f),
+                                0.50f to Color.Transparent
+                            )
+                        ),
+                        cornerRadius = CornerRadius(size.height * 0.5f, size.height * 0.5f)
+                    )
+                }
+            }
             .border(
                 width = 1.dp,
-                color = if (enabled) Color.White.copy(alpha = 0.22f) else ObsidianColors.BorderHairline,
+                brush = if (enabled) {
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.36f),
+                            Color.White.copy(alpha = 0.12f),
+                            Color.White.copy(alpha = 0.22f)
+                        )
+                    )
+                } else {
+                    Brush.verticalGradient(listOf(ObsidianColors.BorderHairline, ObsidianColors.BorderHairline))
+                },
                 shape = shape
             )
-            .tactileClickable(enabled = enabled, pressedScale = 0.97f, haptic = true, onClick = onClick)
-            .padding(horizontal = 16.dp)
+            .tactileClickable(enabled = enabled, pressedScale = 0.965f, haptic = true, onClick = onClick)
+            .padding(horizontal = 18.dp)
     ) {
         if (icon != null) {
             Icon(
@@ -350,17 +394,23 @@ fun ObsidianSecondaryButton(
     icon: ImageVector? = null,
     accent: Color = ObsidianColors.TextPrimary
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(999.dp)
+    val accentTint = accent.takeIf { it != ObsidianColors.TextPrimary }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
-            .height(44.dp)
-            .clip(shape)
-            .background(ObsidianColors.InteractiveSurface)
-            .border(1.dp, ObsidianColors.BorderBright, shape)
-            .tactileClickable(pressedScale = 0.97f, onClick = onClick)
-            .padding(horizontal = 14.dp)
+            .height(45.dp)
+            .liquidGlassSurface(
+                shape = shape,
+                tier = LiquidGlassTier.DROPLET,
+                tint = accentTint?.copy(alpha = 0.16f) ?: ObsidianColors.GlassDropletBody,
+                accent = accentTint,
+                borderWidth = 1.dp,
+                cornerRadiusHint = 22.dp
+            )
+            .tactileClickable(pressedScale = 0.965f, onClick = onClick)
+            .padding(horizontal = 16.dp)
     ) {
         if (icon != null) {
             Icon(
@@ -390,15 +440,31 @@ fun ObsidianBadge(
     icon: ImageVector? = null,
     filled: Boolean = false
 ) {
-    val shape = RoundedCornerShape(7.dp)
+    val shape = RoundedCornerShape(999.dp)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         modifier = modifier
             .clip(shape)
-            .background(if (filled) color.copy(alpha = 0.24f) else color.copy(alpha = 0.13f))
-            .border(1.dp, color.copy(alpha = if (filled) 0.45f else 0.24f), shape)
-            .padding(horizontal = 7.dp, vertical = 2.5.dp)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        color.copy(alpha = if (filled) 0.30f else 0.19f),
+                        color.copy(alpha = if (filled) 0.16f else 0.09f)
+                    )
+                )
+            )
+            .border(
+                width = 0.9.dp,
+                brush = Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (filled) 0.36f else 0.22f),
+                        color.copy(alpha = if (filled) 0.48f else 0.28f)
+                    )
+                ),
+                shape = shape
+            )
+            .padding(horizontal = 8.dp, vertical = 2.5.dp)
     ) {
         if (icon != null) {
             Icon(
@@ -427,7 +493,8 @@ fun ObsidianStatusDot(
     size: Dp = 7.dp,
     modifier: Modifier = Modifier
 ) {
-    if (!pulsing) {
+    val reducedMotion = rememberReducedMotion()
+    if (!pulsing || reducedMotion) {
         Box(
             modifier = modifier
                 .size(size)
@@ -451,7 +518,7 @@ fun ObsidianStatusDot(
             modifier = Modifier
                 .size(size + 5.dp)
                 .clip(CircleShape)
-                .background(color.copy(alpha = alpha * 0.28f))
+                .background(color.copy(alpha = alpha * 0.32f))
         )
         Box(
             modifier = Modifier
@@ -479,7 +546,8 @@ fun ObsidianProgressTrack(
             .fillMaxWidth()
             .height(height)
             .clip(RoundedCornerShape(999.dp))
-            .background(Color.White.copy(alpha = 0.08f))
+            .background(Color.White.copy(alpha = 0.09f))
+            .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
     ) {
         if (animatedProgress > 0.005f) {
             Box(
@@ -488,6 +556,15 @@ fun ObsidianProgressTrack(
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(999.dp))
                     .background(brush)
+                    .drawWithContent {
+                        drawContent()
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                listOf(Color.White.copy(alpha = 0.38f), Color.Transparent)
+                            ),
+                            size = Size(size.width, size.height * 0.55f)
+                        )
+                    }
             )
         }
     }
@@ -501,42 +578,63 @@ fun ObsidianSegmentedControl(
     modifier: Modifier = Modifier
 ) {
     if (items.isEmpty()) return
-    val outerShape = RoundedCornerShape(14.dp)
-    val thumbShape = RoundedCornerShape(11.dp)
+    val reducedMotion = rememberReducedMotion()
+    val outerShape = RoundedCornerShape(999.dp)
+    val thumbShape = RoundedCornerShape(999.dp)
+    val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(42.dp)
-            .clip(outerShape)
-            .background(ObsidianColors.ElevatedCard)
-            .border(1.dp, ObsidianColors.BorderHairline, outerShape)
-            .padding(3.dp)
+            .height(44.dp)
+            .liquidGlassSurface(
+                shape = outerShape,
+                tier = LiquidGlassTier.RECESSED,
+                tint = Color(0x8A0A1222),
+                borderWidth = 0.75.dp,
+                cornerRadiusHint = 22.dp,
+                highlightBoost = 0.85f
+            )
+            .padding(3.5.dp)
     ) {
         val segmentWidth = maxWidth / items.size
+        val targetOffset = segmentWidth * safeIndex
         val indicatorOffset by animateDpAsState(
-            targetValue = segmentWidth * selectedIndex.coerceIn(0, items.lastIndex),
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow
-            ),
+            targetValue = targetOffset,
+            animationSpec = if (reducedMotion) {
+                tween(durationMillis = 120)
+            } else {
+                spring(dampingRatio = 0.78f, stiffness = 460f)
+            },
             label = "segmentIndicator"
         )
+        val travelFraction = if (reducedMotion) 0f else {
+            (abs((indicatorOffset - targetOffset).value) / segmentWidth.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        }
 
-        // Sliding active thumb
+        // Sliding convex liquid-glass droplet thumb (sole specular focal point inside recessed track)
         Box(
             modifier = Modifier
                 .offset(x = indicatorOffset)
                 .width(segmentWidth)
                 .fillMaxHeight()
-                .clip(thumbShape)
-                .background(ObsidianColors.SurfacePressed)
-                .border(1.dp, ObsidianColors.BorderBright, thumbShape)
+                .graphicsLayer {
+                    scaleX = 1f + travelFraction * 0.055f
+                    scaleY = 1f - travelFraction * 0.035f
+                }
+                .liquidGlassSurface(
+                    shape = thumbShape,
+                    tier = LiquidGlassTier.DROPLET,
+                    tint = Color(0x9E213A5E),
+                    accent = ObsidianColors.Cyan,
+                    borderWidth = 1.dp,
+                    cornerRadiusHint = 19.dp
+                )
         )
 
         Row(modifier = Modifier.fillMaxSize()) {
             items.forEachIndexed { idx, label ->
-                val selected = idx == selectedIndex
+                val selected = idx == safeIndex
                 val textColor by animateColorAsState(
                     targetValue = if (selected) ObsidianColors.TextPrimary else ObsidianColors.TextSecondary,
                     animationSpec = tween(180),
@@ -569,11 +667,19 @@ fun ObsidianSegmentedControl(
 fun ObsidianDragHandle() {
     Box(
         modifier = Modifier
-            .padding(top = 12.dp, bottom = 6.dp)
-            .width(38.dp)
-            .height(4.dp)
+            .padding(top = 11.dp, bottom = 6.dp)
+            .width(40.dp)
+            .height(4.5.dp)
             .clip(RoundedCornerShape(999.dp))
-            .background(Color.White.copy(alpha = 0.24f))
+            .background(
+                Brush.horizontalGradient(
+                    listOf(
+                        Color.White.copy(alpha = 0.22f),
+                        Color.White.copy(alpha = 0.56f),
+                        Color.White.copy(alpha = 0.22f)
+                    )
+                )
+            )
     )
 }
 
@@ -651,17 +757,15 @@ fun ObsidianEmptyState(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(68.dp)
-                .clip(RoundedCornerShape(22.dp))
-                .background(
-                    Brush.radialGradient(
-                        listOf(
-                            accent.copy(alpha = 0.22f),
-                            ObsidianColors.ElevatedCard
-                        )
-                    )
+                .size(72.dp)
+                .liquidGlassSurface(
+                    shape = RoundedCornerShape(24.dp),
+                    tier = LiquidGlassTier.DROPLET,
+                    tint = accent.copy(alpha = 0.16f),
+                    accent = accent,
+                    borderWidth = 1.2.dp,
+                    cornerRadiusHint = 24.dp
                 )
-                .border(1.dp, accent.copy(alpha = 0.30f), RoundedCornerShape(22.dp))
         ) {
             Icon(
                 imageVector = icon,
@@ -728,22 +832,28 @@ fun ObsidianSlider(
         onValueChangeFinished = onValueChangeFinished,
         modifier = modifier.height(28.dp),
         thumb = {
+            // Convex crystal lens droplet thumb
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(22.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(20.dp)
+                        .size(22.dp)
                         .clip(CircleShape)
-                        .background(accent.copy(alpha = 0.24f))
+                        .background(accent.copy(alpha = 0.28f))
                 )
                 Box(
                     modifier = Modifier
-                        .size(13.dp)
+                        .size(15.dp)
                         .clip(CircleShape)
-                        .background(Color.White)
-                        .border(2.5.dp, accent, CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(Color.White, Color(0xFFD8F3FF)),
+                                center = Offset(4f, 4f)
+                            )
+                        )
+                        .border(2.2.dp, accent, CircleShape)
                 )
             }
         },
@@ -758,9 +868,10 @@ fun ObsidianSlider(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(5.dp)
+                        .height(5.5.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color.White.copy(alpha = 0.14f))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
                 ) {
                     val safeBuffered = bufferedFraction?.coerceIn(0f, 1f) ?: 0f
                     if (safeBuffered > 0.003f) {
@@ -769,7 +880,7 @@ fun ObsidianSlider(
                                 .fillMaxWidth(safeBuffered)
                                 .fillMaxHeight()
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(Color.White.copy(alpha = 0.28f))
+                                .background(Color.White.copy(alpha = 0.30f))
                         )
                     }
                     if (fraction > 0.003f) {
@@ -786,7 +897,6 @@ fun ObsidianSlider(
                         )
                     }
                 }
-                // Subtle tick notch pinned accurately to recommended value on track
                 if (recommendedFraction != null) {
                     val recX = (trackW * recommendedFraction.coerceIn(0f, 1f) - 1.dp).coerceIn(0.dp, trackW - 2.dp)
                     Box(
@@ -795,7 +905,7 @@ fun ObsidianSlider(
                             .width(2.dp)
                             .height(11.dp)
                             .clip(RoundedCornerShape(1.dp))
-                            .background(Color.White.copy(alpha = 0.70f))
+                            .background(Color.White.copy(alpha = 0.78f))
                     )
                 }
             }
@@ -814,6 +924,7 @@ fun ObsidianConfirmDialog(
     onDismiss: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
+        EnableLiquidWindowBlur()
         ObsidianConfirmDialogCard(
             title = title,
             message = message,
@@ -841,8 +952,11 @@ internal fun ObsidianConfirmDialogCard(
 ) {
     val iconAccent = if (isDestructive) ObsidianColors.Danger else ObsidianColors.Cyan
     ObsidianCard(
-        shape = RoundedCornerShape(22.dp),
-        containerColor = ObsidianColors.SheetSurface,
+        shape = RoundedCornerShape(26.dp),
+        containerColor = ObsidianColors.GlassElevatedBody,
+        accentBorder = iconAccent,
+        borderWidth = 1.15.dp,
+        tier = LiquidGlassTier.ELEVATED,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -856,10 +970,14 @@ internal fun ObsidianConfirmDialogCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(iconAccent.copy(alpha = 0.14f))
-                        .border(1.dp, iconAccent.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
+                        .size(36.dp)
+                        .liquidGlassSurface(
+                            shape = RoundedCornerShape(12.dp),
+                            tier = LiquidGlassTier.DROPLET,
+                            tint = iconAccent.copy(alpha = 0.18f),
+                            accent = iconAccent,
+                            cornerRadiusHint = 12.dp
+                        )
                 ) {
                     Icon(
                         imageVector = if (isDestructive) Icons.Rounded.DeleteOutline else Icons.Rounded.WarningAmber,

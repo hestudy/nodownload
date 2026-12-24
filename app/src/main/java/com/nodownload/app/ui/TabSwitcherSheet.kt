@@ -45,12 +45,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodownload.app.browser.BrowserTabInfo
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassSheetSurface
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianConfirmDialog
 import com.nodownload.app.ui.components.ObsidianDragHandle
 import com.nodownload.app.ui.components.ObsidianPrimaryButton
 import com.nodownload.app.ui.components.ObsidianSheetHeader
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -71,20 +75,30 @@ fun TabSwitcherSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = ObsidianColors.SheetSurface,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-        dragHandle = { ObsidianDragHandle() }
+        containerColor = Color.Transparent,
+        scrimColor = ObsidianColors.GlassScrim,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = null
     ) {
-        TabSwitcherSheetContent(
-            tabs = tabs,
-            tabSniffedCounts = tabSniffedCounts,
-            onSelectTab = onSelectTab,
-            onCloseTab = onCloseTab,
-            onNewTab = onNewTab,
-            onNewPrivateTab = onNewPrivateTab,
-            onCloseAll = onCloseAll,
-            onDismiss = onDismiss
-        )
+        EnableLiquidWindowBlur()
+        LiquidGlassSheetSurface {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                ObsidianDragHandle()
+            }
+            TabSwitcherSheetContent(
+                tabs = tabs,
+                tabSniffedCounts = tabSniffedCounts,
+                onSelectTab = onSelectTab,
+                onCloseTab = onCloseTab,
+                onNewTab = onNewTab,
+                onNewPrivateTab = onNewPrivateTab,
+                onCloseAll = onCloseAll,
+                onDismiss = onDismiss
+            )
+        }
     }
 }
 
@@ -118,11 +132,16 @@ internal fun TabSwitcherSheetContent(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .height(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(ObsidianColors.Danger.copy(alpha = 0.12f))
-                            .border(1.dp, ObsidianColors.Danger.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = ObsidianColors.Danger.copy(alpha = 0.16f),
+                                accent = ObsidianColors.Danger,
+                                borderWidth = 1.dp,
+                                cornerRadiusHint = 17.dp
+                            )
                             .tactileClickable(pressedScale = 0.94f) { confirmCloseAll = true }
-                            .padding(horizontal = 10.dp)
+                            .padding(horizontal = 12.dp)
                     ) {
                         Text(
                             text = "全部关闭",
@@ -170,10 +189,15 @@ internal fun TabSwitcherSheetContent(
                 horizontalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(ObsidianColors.VioletDark.copy(alpha = 0.22f))
-                    .border(1.dp, ObsidianColors.VioletSoft.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .height(45.dp)
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(999.dp),
+                        tier = LiquidGlassTier.DROPLET,
+                        tint = ObsidianColors.VioletDark.copy(alpha = 0.28f),
+                        accent = ObsidianColors.VioletSoft,
+                        borderWidth = 1.dp,
+                        cornerRadiusHint = 22.dp
+                    )
                     .tactileClickable(pressedScale = 0.97f) {
                         onNewPrivateTab()
                         onDismiss()
@@ -234,9 +258,10 @@ private fun TabPreviewCard(
 
     ObsidianCard(
         shape = RoundedCornerShape(18.dp),
-        containerColor = if (tab.isPrivate) ObsidianColors.PrivateDock else ObsidianColors.ElevatedCard,
-        accentBorder = if (tab.isActive) activeAccent else if (tab.isPrivate) ObsidianColors.Violet.copy(alpha = 0.5f) else null,
-        borderWidth = if (tab.isActive) 1.5.dp else 1.dp,
+        containerColor = if (tab.isPrivate) ObsidianColors.PrivateDock else ObsidianColors.GlassRecessedBody,
+        accentBorder = if (tab.isActive) activeAccent else if (tab.isPrivate) ObsidianColors.Violet.copy(alpha = 0.45f) else null,
+        borderWidth = if (tab.isActive) 1.25.dp else 0.7.dp,
+        tier = if (tab.isActive) LiquidGlassTier.CARD else LiquidGlassTier.RECESSED,
         modifier = modifier
             .fillMaxWidth()
             .tactileClickable(pressedScale = 0.965f, onClick = onSelect)

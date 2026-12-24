@@ -79,12 +79,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -111,9 +113,18 @@ import com.nodownload.app.browser.VisitedPage
 import com.nodownload.app.sniffer.SnifferUiState
 import com.nodownload.app.ui.components.AnimatedCounterText
 import com.nodownload.app.ui.components.AnimatedMorphIcon
+import com.nodownload.app.ui.components.LiquidAtmosphereMode
+import com.nodownload.app.ui.components.LiquidBackdropState
+import com.nodownload.app.ui.components.LiquidGlassBackdrop
+import com.nodownload.app.ui.components.LiquidGlassTier
+import com.nodownload.app.ui.components.ObserveBackdropScrollState
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianStatusDot
+import com.nodownload.app.ui.components.liquidBackdropSource
+import com.nodownload.app.ui.components.liquidGlassSurface
+import com.nodownload.app.ui.components.liquidRefractiveGlass
+import com.nodownload.app.ui.components.rememberLiquidBackdropState
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -165,7 +176,7 @@ fun BrowserScreen(
     )
 
     val dockBackground by animateColorAsState(
-        targetValue = if (browserState.isPrivateMode) ObsidianColors.PrivateDock else ObsidianColors.SheetSurface,
+        targetValue = if (browserState.isPrivateMode) ObsidianColors.GlassPrivateDock else ObsidianColors.GlassElevatedBody,
         animationSpec = tween(220),
         label = "dockBg"
     )
@@ -180,31 +191,57 @@ fun BrowserScreen(
         label = "omniboxBorder"
     )
 
+    val startBackdropState = rememberLiquidBackdropState()
+    var dockHeightPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    LaunchedEffect(browserState.hasLoadedPage, browserState.isPrivateMode, history.size, libraryCount) {
+        startBackdropState.invalidate()
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(if (browserState.isPrivateMode) ObsidianColors.PrivateCanvas else ObsidianColors.Canvas)
-            .then(
-                if (browserState.isWebFullscreen) {
-                    Modifier
-                } else {
-                    Modifier
-                        .statusBarsPadding()
-                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                }
-            )
     ) {
-        // Vertical layout: Viewport strictly ABOVE the docked bottom bar (0px webpage obstruction)
-        Column(modifier = Modifier.fillMaxSize()) {
-            // 1. Top hairline Gecko loading indicator
-            if (!browserState.isWebFullscreen) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.5.dp)
-                        .background(Color.White.copy(alpha = 0.03f))
-                ) {
-                    if (animatedProgress > 0.01f) {
+        // Layer 1: Full-bleed live backdrop source (Start Hub scrolls directly behind floating bottom dock)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (!browserState.hasLoadedPage) {
+                        Modifier.liquidBackdropSource(startBackdropState)
+                    } else Modifier
+                )
+        ) {
+            if (!browserState.hasLoadedPage) {
+                LiquidGlassBackdrop(
+                    mode = if (browserState.isPrivateMode) LiquidAtmosphereMode.PRIVATE else LiquidAtmosphereMode.STANDARD,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // GeckoView viewport (strictly ABOVE bottom dock when a webpage is loaded -> 0px webpage obstruction)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (browserState.isWebFullscreen) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .statusBarsPadding()
+                                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                        }
+                    )
+            ) {
+                // 1. Top hairline Gecko loading indicator (only visible while a page is actively loading)
+                if (!browserState.isWebFullscreen && browserState.hasLoadedPage && animatedProgress > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.5.dp)
+                            .background(Color.White.copy(alpha = 0.04f))
+                    ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(animatedProgress)
@@ -216,73 +253,103 @@ fun BrowserScreen(
                         )
                     }
                 }
-            }
 
-            // 2. Viewport: GeckoView when a page is loaded, or Obsidian Start Hub when idle
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                // Keep GeckoView mounted so active playback & WebExtension sessions persist
-                AndroidView(
-                    factory = { ctx ->
-                        GeckoView(ctx).apply {
-                            coverUntilFirstPaint(0xFF080A0F.toInt())
-                            setSession(controller.activeSession)
-                        }
-                    },
-                    update = { view ->
-                        val wasGone = view.visibility == android.view.View.GONE
-                        val targetVis = when {
-                            !browserState.hasLoadedPage -> android.view.View.GONE
-                            !isForeground -> android.view.View.INVISIBLE
-                            else -> android.view.View.VISIBLE
-                        }
-                        if (wasGone && targetVis == android.view.View.VISIBLE) {
-                            view.coverUntilFirstPaint(0xFF080A0F.toInt())
-                        }
-                        view.visibility = targetVis
-                        if (view.session != controller.activeSession) {
-                            view.coverUntilFirstPaint(0xFF080A0F.toInt())
-                            view.releaseSession()
-                            view.setSession(controller.activeSession)
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                // Smooth overlay crossfade when transitioning Start Hub <-> Loaded Webpage
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !browserState.hasLoadedPage,
-                    enter = fadeIn(tween(200)),
-                    exit = fadeOut(tween(160))
+                // 2. Keep GeckoView mounted so active playback & WebExtension sessions persist
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
                 ) {
-                    StartPageOverlay(
-                        useChromeUa = browserState.useChromeUa,
-                        isPrivateMode = browserState.isPrivateMode,
-                        libraryCount = libraryCount,
-                        currentVersion = currentVersion,
-                        updateVersionBadge = updateVersionBadge,
-                        updateDownloadPercent = updateDownloadPercent,
-                        history = history,
-                        onFocusUrlBar = {
-                            runCatching { urlFocusRequester.requestFocus() }
+                    AndroidView(
+                        factory = { ctx ->
+                            GeckoView(ctx).apply {
+                                coverUntilFirstPaint(0xFF050811.toInt())
+                                setSession(controller.activeSession)
+                            }
                         },
-                        onClearHistory = { controller.clearHistory() },
-                        onRemoveHistoryItem = { controller.removeHistoryItem(it) },
-                        onToggleUa = { controller.toggleChromeUa() },
-                        onTogglePrivate = { controller.togglePrivateMode() },
-                        onCheckUpdate = onCheckUpdate,
-                        onNavigate = { target ->
-                            urlInput = target
-                            controller.loadInput(target)
+                        update = { view ->
+                            val wasGone = view.visibility == android.view.View.GONE
+                            val targetVis = when {
+                                !browserState.hasLoadedPage -> android.view.View.GONE
+                                !isForeground -> android.view.View.INVISIBLE
+                                else -> android.view.View.VISIBLE
+                            }
+                            if (wasGone && targetVis == android.view.View.VISIBLE) {
+                                view.coverUntilFirstPaint(0xFF050811.toInt())
+                            }
+                            view.visibility = targetVis
+                            if (view.session != controller.activeSession) {
+                                view.coverUntilFirstPaint(0xFF050811.toInt())
+                                view.releaseSession()
+                                view.setSession(controller.activeSession)
+                            }
                         },
-                        onOpenLibrary = onOpenLibrary
+                        modifier = Modifier.fillMaxSize()
                     )
+                }
+
+                // Dynamic measured spacer below GeckoView when a webpage is loaded -> exact 0px webpage overlap
+                if (browserState.hasLoadedPage && showBottomDock && dockHeightPx > 0) {
+                    Spacer(Modifier.height(with(density) { dockHeightPx.toDp() }))
                 }
             }
 
+            // Full-bleed Start Hub overlay: scrolls directly behind the floating refractive bottom dock
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !browserState.hasLoadedPage,
+                enter = fadeIn(tween(200)),
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+            ) {
+                StartPageOverlay(
+                    useChromeUa = browserState.useChromeUa,
+                    isPrivateMode = browserState.isPrivateMode,
+                    libraryCount = libraryCount,
+                    currentVersion = currentVersion,
+                    updateVersionBadge = updateVersionBadge,
+                    updateDownloadPercent = updateDownloadPercent,
+                    history = history,
+                    drawBackdrop = false,
+                    backdropState = startBackdropState,
+                    bottomContentPaddingDp = 126,
+                    onFocusUrlBar = {
+                        runCatching { urlFocusRequester.requestFocus() }
+                    },
+                    onClearHistory = { controller.clearHistory() },
+                    onRemoveHistoryItem = { controller.removeHistoryItem(it) },
+                    onToggleUa = { controller.toggleChromeUa() },
+                    onTogglePrivate = { controller.togglePrivateMode() },
+                    onCheckUpdate = onCheckUpdate,
+                    onNavigate = { target ->
+                        urlInput = target
+                        controller.loadInput(target)
+                    },
+                    onOpenLibrary = onOpenLibrary
+                )
+            }
+        }
+
+        // Layer 2: Sibling floating bottom dock + autocomplete suggestions (never inside liquidBackdropSource)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (browserState.isWebFullscreen) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .statusBarsPadding()
+                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                    }
+                )
+        ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+        ) {
             // 2.5 History Autocomplete Suggestions while typing URL
             val suggestions = remember(urlInput, isUrlFocused, history) {
                 if (isUrlFocused && urlInput.isNotBlank()) controller.suggestHistory(urlInput, limit = 4) else emptyList()
@@ -349,35 +416,37 @@ fun BrowserScreen(
                 }
             }
 
-            // 3. Docked Bottom Omnibox Bar (smooth slide/expand animation; never overlays page content)
+            // 3. Docked / Floating Refractive Liquid Glass Bottom Omnibox Bar
             AnimatedVisibility(
                 visible = showBottomDock,
                 enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
                 exit = slideOutVertically(tween(180, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(140))
             ) {
-                Surface(
-                    color = dockBackground,
-                    modifier = Modifier.fillMaxWidth()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { dockHeightPx = it.height }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .liquidRefractiveGlass(
+                            backdropState = if (!browserState.hasLoadedPage) startBackdropState else null,
+                            shape = RoundedCornerShape(26.dp),
+                            tint = if (browserState.isPrivateMode) Color(0x5C170F2C) else Color(0x54091325),
+                            accent = if (browserState.isPrivateMode) ObsidianColors.Violet else null,
+                            blurRadius = 8.dp,
+                            refraction = 18.dp,
+                            chromaticDispersion = 2.5.dp,
+                            borderWidth = 1.0.dp,
+                            cornerRadiusHint = 26.dp,
+                            highlightBoost = 0.90f
+                        )
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(1.dp)
-                                .background(
-                                    if (browserState.isPrivateMode) {
-                                        ObsidianColors.Violet.copy(alpha = 0.42f)
-                                    } else {
-                                        ObsidianColors.BorderBright
-                                    }
-                                )
-                        )
                         Column(
                             modifier = Modifier.padding(
                                 start = 10.dp,
                                 end = 10.dp,
                                 top = 8.dp,
-                                bottom = if (compactForUrlEditing) 8.dp else 4.dp
+                                bottom = if (compactForUrlEditing) 8.dp else 5.dp
                             ),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
@@ -391,14 +460,20 @@ fun BrowserScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(40.dp)
-                                        .clip(RoundedCornerShape(13.dp))
-                                        .background(
-                                            if (isUrlFocused) ObsidianColors.InteractiveSurface
-                                            else ObsidianColors.Canvas.copy(alpha = 0.65f)
+                                        .height(41.dp)
+                                        .liquidGlassSurface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            tier = LiquidGlassTier.RECESSED,
+                                            tint = if (isUrlFocused) ObsidianColors.GlassDropletBody else Color(0x78060C18),
+                                            accent = when {
+                                                isUrlFocused && browserState.isPrivateMode -> ObsidianColors.Violet
+                                                isUrlFocused -> ObsidianColors.Cyan
+                                                else -> null
+                                            },
+                                            borderWidth = if (isUrlFocused) 1.dp else 0.65.dp,
+                                            cornerRadiusHint = 21.dp
                                         )
-                                        .border(1.dp, omniboxBorderColor, RoundedCornerShape(13.dp))
-                                        .padding(start = 11.dp, end = 4.dp)
+                                        .padding(start = 12.dp, end = 4.dp)
                                 ) {
                                     Icon(
                                         imageVector = when {
@@ -497,7 +572,7 @@ fun BrowserScreen(
                                     }
                                 }
 
-                                // Integrated glowing download pill inside the bottom bar (spring bounce + rolling counter)
+                                // Integrated glowing liquid-glass download droplet pill inside the bottom bar
                                 AnimatedVisibility(
                                     visible = snifferState.items.isNotEmpty() && !compactForUrlEditing,
                                     enter = fadeIn(tween(180)) + scaleIn(
@@ -510,16 +585,21 @@ fun BrowserScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                                         modifier = Modifier
-                                            .height(40.dp)
-                                            .clip(RoundedCornerShape(13.dp))
+                                            .height(41.dp)
+                                            .clip(RoundedCornerShape(999.dp))
                                             .background(ObsidianColors.PrimaryGradient)
                                             .border(
-                                                width = 1.dp,
-                                                color = Color.White.copy(alpha = 0.28f),
-                                                shape = RoundedCornerShape(13.dp)
+                                                width = 1.1.dp,
+                                                brush = Brush.verticalGradient(
+                                                    listOf(
+                                                        Color.White.copy(alpha = 0.56f),
+                                                        Color.White.copy(alpha = 0.22f)
+                                                    )
+                                                ),
+                                                shape = RoundedCornerShape(999.dp)
                                             )
                                             .tactileClickable(pressedScale = 0.92f, haptic = true, onClick = onOpenSnifferSheet)
-                                            .padding(horizontal = 12.dp)
+                                            .padding(horizontal = 13.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Download,
@@ -859,54 +939,59 @@ fun BrowserScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (snifferState.items.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = ObsidianColors.Blue.copy(alpha = 0.90f),
-                        border = BorderStroke(1.dp, ObsidianColors.Cyan.copy(alpha = 0.6f)),
-                        shadowElevation = 10.dp,
-                        modifier = Modifier.tactileClickable(pressedScale = 0.94f, onClick = onOpenSnifferSheet)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = ObsidianColors.Blue.copy(alpha = 0.74f),
+                                accent = ObsidianColors.Cyan,
+                                borderWidth = 1.1.dp,
+                                cornerRadiusHint = 20.dp
+                            )
+                            .tactileClickable(pressedScale = 0.94f, onClick = onOpenSnifferSheet)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Download,
-                                contentDescription = "发现视频",
-                                tint = Color.White,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = "${snifferState.items.size}",
-                                style = ObsidianType.Telemetry,
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-                Surface(
-                    shape = CircleShape,
-                    color = ObsidianColors.SheetSurface.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, ObsidianColors.BorderBright),
-                    shadowElevation = 10.dp,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .tactileClickable(pressedScale = 0.92f) { controller.setBottomBarCollapsed(false) }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowUp,
-                            contentDescription = "展开地址栏",
-                            tint = ObsidianColors.TextPrimary,
-                            modifier = Modifier.size(20.dp)
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "发现视频",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "${snifferState.items.size}",
+                            style = ObsidianType.Telemetry,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .liquidGlassSurface(
+                            shape = CircleShape,
+                            tier = LiquidGlassTier.ELEVATED,
+                            tint = ObsidianColors.GlassElevatedBody,
+                            borderWidth = 1.15.dp,
+                            cornerRadiusHint = 20.dp
+                        )
+                        .tactileClickable(pressedScale = 0.92f) { controller.setBottomBarCollapsed(false) }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "展开地址栏",
+                        tint = ObsidianColors.TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
+        }
         }
     }
 }
@@ -947,6 +1032,9 @@ internal fun StartPageOverlay(
     updateVersionBadge: String?,
     updateDownloadPercent: Int?,
     history: List<VisitedPage>,
+    drawBackdrop: Boolean = true,
+    backdropState: LiquidBackdropState? = null,
+    bottomContentPaddingDp: Int = 20,
     onFocusUrlBar: () -> Unit,
     onClearHistory: () -> Unit,
     onRemoveHistoryItem: (String) -> Unit,
@@ -982,42 +1070,26 @@ internal fun StartPageOverlay(
         )
     }
 
-    val canvasBg by animateColorAsState(
-        targetValue = if (isPrivateMode) ObsidianColors.PrivateCanvas else ObsidianColors.Canvas,
-        animationSpec = tween(280, easing = FastOutSlowInEasing),
-        label = "startCanvasBg"
-    )
-    val ambientGlowColor by animateColorAsState(
-        targetValue = if (isPrivateMode) ObsidianColors.Violet else ObsidianColors.Cyan,
-        animationSpec = tween(280, easing = FastOutSlowInEasing),
-        label = "startAmbientGlow"
-    )
+    val scrollState = rememberScrollState()
+    ObserveBackdropScrollState(scrollState, backdropState)
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(canvasBg)
-    ) {
-        // Subtle top ambient darkroom wash
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(220.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            ambientGlowColor.copy(alpha = 0.10f),
-                            Color.Transparent
-                        )
-                    )
-                )
-        )
-
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (drawBackdrop) {
+            LiquidGlassBackdrop(
+                mode = if (isPrivateMode) LiquidAtmosphereMode.PRIVATE else LiquidAtmosphereMode.STANDARD,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 20.dp),
+                .verticalScroll(scrollState)
+                .padding(
+                    start = 18.dp,
+                    end = 18.dp,
+                    top = 20.dp,
+                    bottom = bottomContentPaddingDp.dp
+                ),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // Brand Header + Version Capsule
@@ -1032,17 +1104,27 @@ internal fun StartPageOverlay(
                         horizontalArrangement = Arrangement.spacedBy(11.dp),
                         modifier = Modifier.weight(1f, fill = false)
                     ) {
-                        // Brand Emblem
+                        // Liquid Crystal Brand Emblem
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(14.dp))
                                 .background(
                                     if (isPrivateMode) ObsidianColors.VioletGradient
                                     else ObsidianColors.PrimaryGradient
                                 )
-                                .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                                .border(
+                                    width = 1.15.dp,
+                                    brush = Brush.verticalGradient(
+                                        listOf(
+                                            Color.White.copy(alpha = 0.62f),
+                                            Color.White.copy(alpha = 0.18f),
+                                            Color.White.copy(alpha = 0.32f)
+                                        )
+                                    ),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
                         ) {
                             AnimatedMorphIcon(
                                 icon = if (isPrivateMode) Icons.Rounded.VisibilityOff else Icons.Rounded.Download,
@@ -1076,56 +1158,56 @@ internal fun StartPageOverlay(
                     Spacer(Modifier.width(10.dp))
 
                     val hasUpdate = updateVersionBadge != null || updateDownloadPercent != null
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (hasUpdate) ObsidianColors.Emerald.copy(alpha = 0.16f) else ObsidianColors.ElevatedCard,
-                        border = BorderStroke(
-                            1.dp,
-                            if (hasUpdate) ObsidianColors.Emerald.copy(alpha = 0.5f) else ObsidianColors.BorderBright
-                        ),
-                        modifier = Modifier.tactileClickable(pressedScale = 0.95f, onClick = onCheckUpdate)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            if (hasUpdate) {
-                                ObsidianStatusDot(color = ObsidianColors.Emerald, pulsing = true, size = 6.dp)
-                            }
-                            Text(
-                                text = when {
-                                    updateDownloadPercent != null -> "更新 $updateDownloadPercent%"
-                                    updateVersionBadge != null -> "v$updateVersionBadge"
-                                    else -> "v$currentVersion"
-                                },
-                                style = ObsidianType.TelemetrySmall,
-                                color = if (hasUpdate) ObsidianColors.Emerald else ObsidianColors.TextSecondary,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                softWrap = false
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = if (hasUpdate) ObsidianColors.Emerald.copy(alpha = 0.20f) else ObsidianColors.GlassDropletBody,
+                                accent = if (hasUpdate) ObsidianColors.Emerald else null,
+                                borderWidth = 1.dp,
+                                cornerRadiusHint = 16.dp
                             )
+                            .tactileClickable(pressedScale = 0.95f, onClick = onCheckUpdate)
+                            .padding(horizontal = 11.dp, vertical = 6.dp)
+                    ) {
+                        if (hasUpdate) {
+                            ObsidianStatusDot(color = ObsidianColors.Emerald, pulsing = true, size = 6.dp)
                         }
+                        Text(
+                            text = when {
+                                updateDownloadPercent != null -> "更新 $updateDownloadPercent%"
+                                updateVersionBadge != null -> "v$updateVersionBadge"
+                                else -> "v$currentVersion"
+                            },
+                            style = ObsidianType.TelemetrySmall,
+                            color = if (hasUpdate) ObsidianColors.Emerald else ObsidianColors.TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
 
-                // Direct Quick-Input Launch Card (focuses bottom omnibox cleanly)
+                // Direct Quick-Input Launch Capsule (Luminous Liquid Glass)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(15.dp))
-                        .background(ObsidianColors.ElevatedCard)
-                        .border(
-                            width = 1.dp,
-                            brush = if (isPrivateMode) ObsidianColors.accentBorderBrush(ObsidianColors.Violet)
-                            else ObsidianColors.TopLitBorderBrush,
-                            shape = RoundedCornerShape(15.dp)
+                        .height(50.dp)
+                        .liquidGlassSurface(
+                            shape = RoundedCornerShape(999.dp),
+                            tier = LiquidGlassTier.ELEVATED,
+                            tint = ObsidianColors.GlassElevatedBody,
+                            accent = if (isPrivateMode) ObsidianColors.Violet else ObsidianColors.Cyan,
+                            borderWidth = 1.15.dp,
+                            cornerRadiusHint = 25.dp
                         )
                         .tactileClickable(pressedScale = 0.985f, onClick = onFocusUrlBar)
-                        .padding(horizontal = 14.dp)
+                        .padding(horizontal = 16.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Search,
@@ -1411,14 +1493,9 @@ private fun ModeControlPill(
 ) {
     val shape = RoundedCornerShape(999.dp)
     val bgColor by animateColorAsState(
-        targetValue = if (active) activeBg else ObsidianColors.ElevatedCard,
+        targetValue = if (active) activeBg else ObsidianColors.GlassDropletBody,
         animationSpec = tween(200),
         label = "modePillBg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (active) activeColor.copy(alpha = 0.45f) else ObsidianColors.BorderHairline,
-        animationSpec = tween(200),
-        label = "modePillBorder"
     )
     val fgColor by animateColorAsState(
         targetValue = if (active) activeColor else ObsidianColors.TextSecondary,
@@ -1429,11 +1506,16 @@ private fun ModeControlPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = Modifier
-            .clip(shape)
-            .background(bgColor)
-            .border(width = 1.dp, color = borderColor, shape = shape)
+            .liquidGlassSurface(
+                shape = shape,
+                tier = LiquidGlassTier.DROPLET,
+                tint = bgColor,
+                accent = if (active) activeColor else null,
+                borderWidth = 1.dp,
+                cornerRadiusHint = 18.dp
+            )
             .tactileClickable(pressedScale = 0.93f, haptic = true, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.5.dp)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
         if (showStatusDot) {
             ObsidianStatusDot(color = activeColor, pulsing = false, size = 6.dp)
@@ -1459,14 +1541,20 @@ private fun ModeControlPill(
 @Composable
 internal fun SiteMonogramBadge(host: String, accent: Color, size: Int = 32) {
     val letter = host.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "W"
-    val shape = RoundedCornerShape((size * 0.30f).dp)
+    val corner = (size * 0.34f).dp
+    val shape = RoundedCornerShape(corner)
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .size(size.dp)
-            .clip(shape)
-            .background(accent.copy(alpha = 0.16f))
-            .border(1.dp, accent.copy(alpha = 0.34f), shape)
+            .liquidGlassSurface(
+                shape = shape,
+                tier = LiquidGlassTier.DROPLET,
+                tint = accent.copy(alpha = 0.18f),
+                accent = accent,
+                borderWidth = 1.dp,
+                cornerRadiusHint = corner
+            )
     ) {
         Text(
             text = letter,

@@ -26,7 +26,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Memory
@@ -58,6 +60,9 @@ import androidx.compose.ui.unit.sp
 import com.nodownload.app.download.ConcurrencyRecommendation
 import com.nodownload.app.download.DownloadSettings
 import com.nodownload.app.ui.components.AnimatedCounterText
+import com.nodownload.app.ui.components.EnableLiquidWindowBlur
+import com.nodownload.app.ui.components.LiquidGlassSheetSurface
+import com.nodownload.app.ui.components.LiquidGlassTier
 import com.nodownload.app.ui.components.ObsidianBadge
 import com.nodownload.app.ui.components.ObsidianCard
 import com.nodownload.app.ui.components.ObsidianDragHandle
@@ -65,6 +70,7 @@ import com.nodownload.app.ui.components.ObsidianPrimaryButton
 import com.nodownload.app.ui.components.ObsidianSecondaryButton
 import com.nodownload.app.ui.components.ObsidianSheetHeader
 import com.nodownload.app.ui.components.ObsidianSlider
+import com.nodownload.app.ui.components.liquidGlassSurface
 import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
@@ -87,20 +93,30 @@ fun ConcurrencySettingsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = ObsidianColors.SheetSurface,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-        dragHandle = { ObsidianDragHandle() }
+        containerColor = Color.Transparent,
+        scrimColor = ObsidianColors.GlassScrim,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = null
     ) {
-        ConcurrencySettingsContent(
-            settings = settings,
-            recommendation = recommendation,
-            onRefreshRecommendation = onRefreshRecommendation,
-            onToggleAuto = onToggleAuto,
-            onChangeM3u8 = onChangeM3u8,
-            onChangeMp4 = onChangeMp4,
-            onApplyRecommended = onApplyRecommended,
-            onDismiss = onDismiss
-        )
+        EnableLiquidWindowBlur()
+        LiquidGlassSheetSurface(accent = ObsidianColors.Cyan) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                ObsidianDragHandle()
+            }
+            ConcurrencySettingsContent(
+                settings = settings,
+                recommendation = recommendation,
+                onRefreshRecommendation = onRefreshRecommendation,
+                onToggleAuto = onToggleAuto,
+                onChangeM3u8 = onChangeM3u8,
+                onChangeMp4 = onChangeMp4,
+                onApplyRecommended = onApplyRecommended,
+                onDismiss = onDismiss
+            )
+        }
     }
 }
 
@@ -128,9 +144,10 @@ internal fun ConcurrencySettingsContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         ObsidianSheetHeader(
             title = "下载并发调优",
@@ -142,14 +159,19 @@ internal fun ConcurrencySettingsContent(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier
                         .height(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ObsidianColors.Cyan.copy(alpha = 0.12f))
-                        .border(1.dp, ObsidianColors.Cyan.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
+                        .liquidGlassSurface(
+                            shape = RoundedCornerShape(999.dp),
+                            tier = LiquidGlassTier.DROPLET,
+                            tint = ObsidianColors.Cyan.copy(alpha = 0.16f),
+                            accent = ObsidianColors.Cyan,
+                            borderWidth = 1.dp,
+                            cornerRadiusHint = 17.dp
+                        )
                         .tactileClickable(pressedScale = 0.93f, haptic = true) {
                             refreshSpinCount++
                             onRefreshRecommendation()
                         }
-                        .padding(horizontal = 10.dp)
+                        .padding(horizontal = 11.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -164,11 +186,13 @@ internal fun ConcurrencySettingsContent(
             }
         )
 
-        // Smart Hardware + Network Telemetry Card
+        // Smart Hardware + Network Telemetry Card (recessed smoked well inside sheet)
         ObsidianCard(
             shape = RoundedCornerShape(18.dp),
-            containerColor = ObsidianColors.Cyan.copy(alpha = 0.08f),
+            containerColor = Color(0x660A1E33),
             accentBorder = ObsidianColors.Cyan,
+            borderWidth = 0.75.dp,
+            tier = LiquidGlassTier.RECESSED,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -223,9 +247,12 @@ internal fun ConcurrencySettingsContent(
             }
         }
 
-        // Auto-Recommend Toggle
+        // Auto-Recommend Toggle (recessed inside sheet)
         ObsidianCard(
             shape = RoundedCornerShape(16.dp),
+            containerColor = ObsidianColors.GlassRecessedBody,
+            borderWidth = 0.7.dp,
+            tier = LiquidGlassTier.RECESSED,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -262,9 +289,12 @@ internal fun ConcurrencySettingsContent(
             }
         }
 
-        // Custom Sliders (dragging any slider smoothly switches to custom mode)
+        // Custom Sliders (recessed inside sheet)
         ObsidianCard(
             shape = RoundedCornerShape(16.dp),
+            containerColor = ObsidianColors.GlassRecessedBody,
+            borderWidth = 0.7.dp,
+            tier = LiquidGlassTier.RECESSED,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
