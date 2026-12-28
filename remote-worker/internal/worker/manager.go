@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nodownload/remote-worker/internal/comic"
 	"github.com/nodownload/remote-worker/internal/m3u8"
 	"github.com/nodownload/remote-worker/internal/mp4dl"
 	"github.com/nodownload/remote-worker/internal/remux"
@@ -25,7 +27,7 @@ import (
 )
 
 const (
-	Version              = "1.7.5"
+	Version              = "1.9.0"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -209,12 +211,26 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 	if req.URL == "" {
 		return nil, errors.New("url is required")
 	}
-	if req.Type != MediaTypeMP4 && req.Type != MediaTypeM3U8 {
-		if strings.Contains(strings.ToLower(req.URL), ".m3u8") || strings.HasPrefix(strings.TrimSpace(req.RawM3u8Text), "#EXTM3U") {
+	if req.Type != MediaTypeMP4 && req.Type != MediaTypeM3U8 && req.Type != MediaTypeComic {
+		if strings.TrimSpace(req.ComicSpecJSON) != "" {
+			req.Type = MediaTypeComic
+		} else if strings.Contains(strings.ToLower(req.URL), ".m3u8") || strings.HasPrefix(strings.TrimSpace(req.RawM3u8Text), "#EXTM3U") {
 			req.Type = MediaTypeM3U8
 		} else {
 			req.Type = MediaTypeMP4
 		}
+	}
+
+	var parsedComicSpec *comic.Spec
+	if req.Type == MediaTypeComic {
+		sp, err := comic.ParseSpec(req.ComicSpecJSON)
+		if err != nil {
+			return nil, err
+		}
+		if sp.Mode == comic.ModeCanvas {
+			return nil, errors.New("canvas comic capture runs on phone then uploads via /api/v1/comics/upload")
+		}
+		parsedComicSpec = sp
 	}
 
 	if err := verifyExternalMount(m.cfg.RequireMount); err != nil {
@@ -285,18 +301,34 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 	taskID := newID()
 	rawM3u8 := req.RawM3u8Text
 
-	// Persist rawM3u8Text directly to task's work dir so single-use tokens survive retries/restarts
+	// Persist rawM3u8Text / comicSpecJson directly to task's work dir so retries/restarts survive
 	if req.Type == MediaTypeM3U8 && strings.HasPrefix(strings.TrimSpace(rawM3u8), "#EXTM3U") {
 		taskDir := filepath.Join(m.cfg.WorkDir, taskID)
 		_ = os.MkdirAll(taskDir, 0o755)
 		_ = os.WriteFile(filepath.Join(taskDir, "raw_playlist.m3u8"), []byte(rawM3u8), 0o644)
 	}
+	if req.Type == MediaTypeComic && strings.TrimSpace(req.ComicSpecJSON) != "" {
+		taskDir := filepath.Join(m.cfg.WorkDir, taskID)
+		_ = os.MkdirAll(taskDir, 0o755)
+		_ = os.WriteFile(filepath.Join(taskDir, "comic_spec.json"), []byte(req.ComicSpecJSON), 0o644)
+	}
 
 	detail := "已加入远端队列"
 	if req.IsPrivate {
 		detail = "私密加密队列（完成后零明文落盘）"
+	} else if req.Type == MediaTypeComic {
+		detail = "已加入远端漫画队列（打包 CBZ）"
 	} else if req.AudioURL != "" {
 		detail = "已加入远端队列（音视频双轨合流）"
+	}
+
+	estimatedComicPages := 0
+	if parsedComicSpec != nil {
+		if len(parsedComicSpec.ImageURLs) > 0 {
+			estimatedComicPages = len(parsedComicSpec.ImageURLs)
+		} else if len(parsedComicSpec.ViewerURLs) > 0 {
+			estimatedComicPages = len(parsedComicSpec.ViewerURLs)
+		}
 	}
 
 	headersCopy := make(map[string]string, len(req.Headers))
@@ -305,19 +337,21 @@ func (m *Manager) Enqueue(req CreateTaskRequest) (*CreateTaskResponse, error) {
 	}
 
 	task := &RemoteTask{
-		ID:           taskID,
-		Title:        storedTitle,
-		TitleEncB64:  titleEncB64,
-		URL:          req.URL,
-		AudioURL:     strings.TrimSpace(req.AudioURL),
-		Type:         req.Type,
-		Headers:      headersCopy,
-		RawM3u8Text:  rawM3u8,
-		HasRawM3u8:   strings.HasPrefix(strings.TrimSpace(rawM3u8), "#EXTM3U"),
-		QualityLabel: strings.TrimSpace(req.QualityLabel),
-		Status:       StatusQueued,
-		TotalBytes:   req.TotalBytes,
-		IsPrivate:    req.IsPrivate,
+		ID:            taskID,
+		Title:         storedTitle,
+		TitleEncB64:   titleEncB64,
+		URL:           req.URL,
+		AudioURL:      strings.TrimSpace(req.AudioURL),
+		Type:          req.Type,
+		Headers:       headersCopy,
+		RawM3u8Text:   rawM3u8,
+		HasRawM3u8:    strings.HasPrefix(strings.TrimSpace(rawM3u8), "#EXTM3U"),
+		ComicSpecJSON: strings.TrimSpace(req.ComicSpecJSON),
+		QualityLabel:  strings.TrimSpace(req.QualityLabel),
+		Status:        StatusQueued,
+		TotalBytes:    req.TotalBytes,
+		TotalSegments: estimatedComicPages,
+		IsPrivate:     req.IsPrivate,
 		StatusDetail: detail,
 		CreatedAt:    now,
 		UpdatedAt:    now,
@@ -572,7 +606,14 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 	}
 
 	var outputPath string
-	if task.IsPrivate {
+	if task.Type == MediaTypeComic {
+		if task.IsPrivate {
+			outputPath = filepath.Join(taskWorkDir, "private_plain.cbz")
+		} else {
+			outputName := m.allocateOutputFileNameWithExt(task.Title, ".cbz")
+			outputPath = filepath.Join(m.cfg.OutputDir, outputName)
+		}
+	} else if task.IsPrivate {
 		// Private tasks never write plaintext into public OutputDir
 		outputPath = filepath.Join(taskWorkDir, "private_plain.mp4")
 	} else {
@@ -582,8 +623,57 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 
 	var finalErr error
 	var finalSize int64
+	var comicPageCount int
 
-	if task.Type == MediaTypeMP4 {
+	if task.Type == MediaTypeComic {
+		specRaw := task.ComicSpecJSON
+		if specRaw == "" {
+			if b, err := os.ReadFile(filepath.Join(taskWorkDir, "comic_spec.json")); err == nil {
+				specRaw = string(b)
+			}
+		}
+		spec, sErr := comic.ParseSpec(specRaw)
+		if sErr != nil {
+			finalErr = sErr
+		} else {
+			cdl := comic.NewDownloader(m.httpClient, m.cfg.Mp4Threads)
+			res, cErr := cdl.Download(
+				ctx,
+				task.Title,
+				spec,
+				task.Headers,
+				taskWorkDir,
+				outputPath,
+				func(p comic.DownloadProgress) {
+					m.updateTask(task.ID, func(t *RemoteTask) {
+						t.Status = StatusDownloading
+						t.CompletedSegments = p.CompletedPages
+						t.TotalSegments = p.TotalPages
+						t.DownloadedBytes = p.DownloadedBytes
+						t.SpeedBytesPerSec = p.SpeedBytesPerSec
+						if p.TotalPages > 0 {
+							t.Progress = clampFloat(float64(p.CompletedPages)/float64(p.TotalPages)*0.92, 0, 0.92)
+						}
+						t.StatusDetail = ifPrivate(task.IsPrivate, fmt.Sprintf("私密漫画抓取 %d/%d 页", p.CompletedPages, p.TotalPages), p.StageDetail)
+					})
+				},
+				func() {
+					m.updateTask(task.ID, func(t *RemoteTask) {
+						t.Status = StatusRemuxing
+						t.Progress = 0.92
+						t.SpeedBytesPerSec = 0
+						t.StatusDetail = "正在封装 CBZ 漫画包..."
+					})
+				},
+			)
+			if cErr != nil {
+				finalErr = cErr
+			} else {
+				finalSize = res.SizeBytes
+				comicPageCount = res.PageCount
+			}
+		}
+	} else if task.Type == MediaTypeMP4 {
 		dl := mp4dl.NewDownloader(m.httpClient, m.cfg.Mp4Threads)
 		finalSize, finalErr = dl.Download(ctx, task.URL, task.Headers, outputPath, taskWorkDir, func(p mp4dl.Progress) {
 			m.updateTask(task.ID, func(t *RemoteTask) {
@@ -661,9 +751,13 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 			return
 		}
 		if realTitle == "" {
-			realTitle = "私密视频"
+			if task.Type == MediaTypeComic {
+				realTitle = "私密漫画"
+			} else {
+				realTitle = "私密视频"
+			}
 		}
-		vf, encErr := m.EncryptMp4ToVaultWithProgress(outputPath, realTitle, localKey, func(done, total int64) {
+		encProgress := func(done, total int64) {
 			if total <= 0 {
 				return
 			}
@@ -674,7 +768,16 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 				t.Progress = 0.96 + frac*0.035
 				t.StatusDetail = fmt.Sprintf("正在 AES-256-CTR 加密入库 (%d%%)...", pct)
 			})
-		})
+		}
+		var (
+			vf     *VaultEncryptedFile
+			encErr error
+		)
+		if task.Type == MediaTypeComic {
+			vf, encErr = m.EncryptCbzToVaultWithProgress(outputPath, realTitle, comicPageCount, localKey, encProgress)
+		} else {
+			vf, encErr = m.EncryptMp4ToVaultWithProgress(outputPath, realTitle, localKey, encProgress)
+		}
 		// Wipe RAM key immediately after encryption
 		m.mu.Lock()
 		if k, ok := m.vaultKeys[task.ID]; ok {
@@ -711,7 +814,12 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 	}
 
 	// Register public output file in library
-	rf := m.registerCompletedFile(task.Title, outputPath, finalSize)
+	var rf *RemoteFile
+	if task.Type == MediaTypeComic {
+		rf = m.registerCompletedComicFile(task.Title, outputPath, comicPageCount, finalSize)
+	} else {
+		rf = m.registerCompletedFile(task.Title, outputPath, finalSize)
+	}
 	_ = os.RemoveAll(taskWorkDir)
 
 	m.updateTask(task.ID, func(t *RemoteTask) {
@@ -719,12 +827,20 @@ func (m *Manager) runTask(ctx context.Context, task *RemoteTask) {
 		t.Progress = 1.0
 		t.DownloadedBytes = rf.SizeBytes
 		t.TotalBytes = rf.SizeBytes
+		if task.Type == MediaTypeComic && comicPageCount > 0 {
+			t.CompletedSegments = comicPageCount
+			t.TotalSegments = comicPageCount
+		}
 		t.SpeedBytesPerSec = 0
 		t.ErrorKind = ErrorNone
 		t.ErrorMessage = ""
 		t.OutputFileID = rf.ID
 		t.OutputFileName = rf.FileName
-		t.StatusDetail = "已完成（已存至软路由）"
+		if task.Type == MediaTypeComic {
+			t.StatusDetail = fmt.Sprintf("已完成 · %dP CBZ（已存至软路由）", comicPageCount)
+		} else {
+			t.StatusDetail = "已完成（已存至软路由）"
+		}
 	})
 }
 
@@ -901,6 +1017,169 @@ func (m *Manager) registerCompletedFile(title, outputPath string, fallbackSize i
 	return &cp
 }
 
+func (m *Manager) registerCompletedComicFile(title, outputPath string, pageCount int, fallbackSize int64) *RemoteFile {
+	fi, err := os.Stat(outputPath)
+	size := fallbackSize
+	addedAt := time.Now().UnixMilli()
+	if err == nil {
+		size = fi.Size()
+		addedAt = fi.ModTime().UnixMilli()
+	}
+	fileName := filepath.Base(outputPath)
+	fileID := fileIDForName(fileName)
+
+	hasThumb := false
+	if summary, sErr := comic.InspectCbz(outputPath, true); sErr == nil {
+		if summary.PageCount > 0 {
+			pageCount = summary.PageCount
+		}
+		if len(summary.CoverBytes) > 0 {
+			_ = os.MkdirAll(m.thumbsDir, 0o755)
+			if os.WriteFile(m.ThumbnailPath(fileID), summary.CoverBytes, 0o644) == nil {
+				hasThumb = true
+			}
+		}
+	}
+
+	rf := &RemoteFile{
+		ID:              fileID,
+		Title:           title,
+		FileName:        fileName,
+		FilePath:        outputPath,
+		MediaKind:       "comic",
+		PageCount:       pageCount,
+		SizeBytes:       size,
+		ResolutionLabel: fmt.Sprintf("%dP CBZ", pageCount),
+		HasThumbnail:    hasThumb,
+		AddedAt:         addedAt,
+	}
+
+	m.mu.Lock()
+	m.files[rf.ID] = rf
+	m.persistFilesLocked()
+	cp := *rf
+	m.mu.Unlock()
+	return &cp
+}
+
+// UploadComicCbz receives a pre-packed CBZ (e.g. phone Canvas capture) and stores it either
+// in the public router library or encrypted directly into the router Private Vault.
+func (m *Manager) UploadComicCbz(title string, body io.Reader, isPrivate bool, vaultKey []byte) (*RemoteFile, *VaultEncryptedFile, error) {
+	if err := verifyExternalMount(m.cfg.RequireMount); err != nil {
+		return nil, nil, err
+	}
+	if err := os.MkdirAll(m.cfg.OutputDir, 0o755); err != nil {
+		return nil, nil, err
+	}
+	if err := os.MkdirAll(m.cfg.WorkDir, 0o755); err != nil {
+		return nil, nil, err
+	}
+	if isPrivate && len(vaultKey) != 32 {
+		return nil, nil, errors.New("vaultKeyB64 is required for private comic upload")
+	}
+
+	tmpPath := filepath.Join(m.cfg.WorkDir, "upload_"+newID()+".cbz")
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	written, copyErr := io.Copy(f, io.LimitReader(body, 1024*1024*1024))
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return nil, nil, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return nil, nil, closeErr
+	}
+	if written < 22 {
+		_ = os.Remove(tmpPath)
+		return nil, nil, errors.New("uploaded CBZ is empty or truncated")
+	}
+
+	summary, err := comic.InspectCbz(tmpPath, false)
+	if err != nil || summary.PageCount == 0 {
+		_ = os.Remove(tmpPath)
+		return nil, nil, errors.New("uploaded file is not a valid CBZ with images")
+	}
+
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		cleanTitle = "漫画_" + newID()[:6]
+	}
+
+	if isPrivate {
+		vf, encErr := m.EncryptCbzToVaultWithProgress(tmpPath, cleanTitle, summary.PageCount, vaultKey, nil)
+		if encErr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, nil, encErr
+		}
+		return nil, vf, nil
+	}
+
+	outName := m.allocateOutputFileNameWithExt(cleanTitle, ".cbz")
+	outPath := filepath.Join(m.cfg.OutputDir, outName)
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		// Cross-device rename fallback
+		if cErr := copyFile(tmpPath, outPath); cErr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, nil, cErr
+		}
+		_ = os.Remove(tmpPath)
+	}
+	rf := m.registerCompletedComicFile(cleanTitle, outPath, summary.PageCount, written)
+	return rf, nil, nil
+}
+
+func (m *Manager) InspectComicPages(fileID string) (*comic.CbzSummary, error) {
+	rf := m.GetFile(fileID)
+	if rf == nil {
+		m.RefreshLibrary()
+		rf = m.GetFile(fileID)
+	}
+	if rf == nil {
+		return nil, os.ErrNotExist
+	}
+	if rf.MediaKind != "comic" && !strings.HasSuffix(strings.ToLower(rf.FileName), ".cbz") {
+		return nil, errors.New("file is not a CBZ comic")
+	}
+	return comic.InspectCbz(rf.FilePath, false)
+}
+
+func (m *Manager) ReadComicPage(fileID string, pageIndex int) ([]byte, string, error) {
+	rf := m.GetFile(fileID)
+	if rf == nil {
+		m.RefreshLibrary()
+		rf = m.GetFile(fileID)
+	}
+	if rf == nil {
+		return nil, "", os.ErrNotExist
+	}
+	if rf.MediaKind != "comic" && !strings.HasSuffix(strings.ToLower(rf.FileName), ".cbz") {
+		return nil, "", errors.New("file is not a CBZ comic")
+	}
+	return comic.ReadCbzPage(rf.FilePath, pageIndex)
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
 func (m *Manager) RefreshLibrary() []*RemoteFile {
 	if err := verifyExternalMount(m.cfg.RequireMount); err != nil {
 		return nil
@@ -918,7 +1197,8 @@ func (m *Manager) RefreshLibrary() []*RemoteFile {
 		}
 		name := entry.Name()
 		lower := strings.ToLower(name)
-		if !strings.HasSuffix(lower, ".mp4") && !strings.HasSuffix(lower, ".ts") && !strings.HasSuffix(lower, ".mkv") {
+		isComic := strings.HasSuffix(lower, ".cbz")
+		if !isComic && !strings.HasSuffix(lower, ".mp4") && !strings.HasSuffix(lower, ".ts") && !strings.HasSuffix(lower, ".mkv") {
 			continue
 		}
 		if strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".part") {
@@ -932,12 +1212,41 @@ func (m *Manager) RefreshLibrary() []*RemoteFile {
 		seen[id] = struct{}{}
 		fullPath := filepath.Join(m.cfg.OutputDir, name)
 		existing, ok := m.files[id]
-		if ok && existing.SizeBytes == info.Size() && existing.FilePath == fullPath {
+		if ok && existing.SizeBytes == info.Size() && existing.FilePath == fullPath && (!isComic || existing.MediaKind == "comic") {
 			continue
 		}
 		title := strings.TrimSuffix(name, filepath.Ext(name))
 		if ok && existing.Title != "" {
 			title = existing.Title
+		}
+		if isComic {
+			pageCount := 0
+			hasThumb := false
+			if _, thumbErr := os.Stat(m.ThumbnailPath(id)); thumbErr == nil {
+				hasThumb = true
+			}
+			if summary, sErr := comic.InspectCbz(fullPath, !hasThumb); sErr == nil {
+				pageCount = summary.PageCount
+				if !hasThumb && len(summary.CoverBytes) > 0 {
+					_ = os.MkdirAll(m.thumbsDir, 0o755)
+					if os.WriteFile(m.ThumbnailPath(id), summary.CoverBytes, 0o644) == nil {
+						hasThumb = true
+					}
+				}
+			}
+			m.files[id] = &RemoteFile{
+				ID:              id,
+				Title:           title,
+				FileName:        name,
+				FilePath:        fullPath,
+				MediaKind:       "comic",
+				PageCount:       pageCount,
+				SizeBytes:       info.Size(),
+				ResolutionLabel: fmt.Sprintf("%dP CBZ", pageCount),
+				HasThumbnail:    hasThumb,
+				AddedAt:         info.ModTime().UnixMilli(),
+			}
+			continue
 		}
 		meta := remux.ProbeMP4(fullPath)
 		_, thumbErr := os.Stat(m.ThumbnailPath(id))
@@ -946,6 +1255,7 @@ func (m *Manager) RefreshLibrary() []*RemoteFile {
 			Title:           title,
 			FileName:        name,
 			FilePath:        fullPath,
+			MediaKind:       "video",
 			SizeBytes:       info.Size(),
 			DurationMs:      meta.DurationMs,
 			Width:           meta.Width,
@@ -1018,15 +1328,19 @@ func (m *Manager) ThumbnailPath(fileID string) string {
 }
 
 func (m *Manager) allocateOutputFileName(title string) string {
+	return m.allocateOutputFileNameWithExt(title, ".mp4")
+}
+
+func (m *Manager) allocateOutputFileNameWithExt(title, ext string) string {
 	base := SanitizeFileName(title)
-	candidate := base + ".mp4"
+	candidate := base + ext
 	for i := 1; i < 1000; i++ {
 		if _, err := os.Stat(filepath.Join(m.cfg.OutputDir, candidate)); errors.Is(err, os.ErrNotExist) {
 			return candidate
 		}
-		candidate = fmt.Sprintf("%s_%d.mp4", base, i)
+		candidate = fmt.Sprintf("%s_%d%s", base, i, ext)
 	}
-	return fmt.Sprintf("%s_%s.mp4", base, newID()[:6])
+	return fmt.Sprintf("%s_%s%s", base, newID()[:6], ext)
 }
 
 func (m *Manager) updateTask(id string, fn func(*RemoteTask)) {

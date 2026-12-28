@@ -7,6 +7,9 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import com.nodownload.app.comic.CbzArchive
+import com.nodownload.app.comic.LibraryComic
+import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.MediaStoreExporter
 import com.nodownload.app.download.VideoThumbnailCache
@@ -80,12 +83,17 @@ class VaultRepository(
     private val thumbsDir = File(vaultRoot, "thumbs").apply { mkdirs() }
     private val realIndexFile = File(vaultRoot, "index_r.enc")
     private val decoyIndexFile = File(vaultRoot, "index_d.enc")
+    private val realComicIndexFile = File(vaultRoot, "comics_r.enc")
+    private val decoyComicIndexFile = File(vaultRoot, "comics_d.enc")
 
     private val _mode = MutableStateFlow(VaultMode.LOCKED)
     val mode: StateFlow<VaultMode> = _mode.asStateFlow()
 
     private val _videos = MutableStateFlow<List<VaultVideo>>(emptyList())
     val videos: StateFlow<List<VaultVideo>> = _videos.asStateFlow()
+
+    private val _comics = MutableStateFlow<List<VaultComic>>(emptyList())
+    val comics: StateFlow<List<VaultComic>> = _comics.asStateFlow()
 
     private val _cryptoTasks = MutableStateFlow<Map<String, VaultCryptoTaskProgress>>(emptyMap())
     val cryptoTasks: StateFlow<Map<String, VaultCryptoTaskProgress>> = _cryptoTasks.asStateFlow()
@@ -208,11 +216,14 @@ class VaultRepository(
     fun lock() {
         _mode.value = VaultMode.LOCKED
         _videos.value = emptyList()
+        _comics.value = emptyList()
     }
 
     private fun unlock(targetMode: VaultMode) {
         _mode.value = targetMode
-        _videos.value = loadIndex(isDecoy = targetMode == VaultMode.DECOY)
+        val decoy = targetMode == VaultMode.DECOY
+        _videos.value = loadIndex(isDecoy = decoy)
+        _comics.value = loadComicIndex(isDecoy = decoy)
     }
 
     /**
@@ -504,6 +515,182 @@ class VaultRepository(
             val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), dataKey())
             BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
         }.getOrNull()
+    }
+
+    /**
+     * Encrypts a CBZ comic archive straight into the private vault (`.cenc`) with an encrypted
+     * cover thumbnail (`.ctenc`), leaving zero plaintext files in public storage.
+     */
+    suspend fun ingestCbzDirectly(
+        sourceCbz: File,
+        title: String,
+        pageCountHint: Int = 0,
+        onProgress: ((bytesProcessed: Long, totalBytes: Long) -> Unit)? = null
+    ): VaultComic = withContext(Dispatchers.IO) {
+        val summary = runCatching { CbzArchive.inspectCbz(sourceCbz, readCover = true) }.getOrNull()
+        val pageCount = summary?.pageCount?.takeIf { it > 0 } ?: pageCountHint
+        val id = UUID.randomUUID().toString()
+        val encCbzFile = File(mediaDir, "$id.cenc")
+        val encThumbFile = File(thumbsDir, "$id.ctenc")
+        val key = dataKey()
+
+        val thumbSaved = summary?.coverBytes?.let { coverRaw ->
+            encryptCoverBytes(coverRaw, encThumbFile, key)
+        } ?: false
+
+        val totalLen = sourceCbz.length()
+        try {
+            sourceCbz.inputStream().buffered(256 * 1024).use { input ->
+                encCbzFile.outputStream().buffered(256 * 1024).use { output ->
+                    VaultCipher.encryptStreamToFile(input, totalLen, output, key, onProgress)
+                }
+            }
+        } catch (t: Throwable) {
+            encCbzFile.delete()
+            if (thumbSaved) encThumbFile.delete()
+            throw t
+        }
+
+        val entry = VaultComic(
+            id = id,
+            title = title,
+            encryptedFilePath = encCbzFile.absolutePath,
+            encryptedThumbPath = if (thumbSaved) encThumbFile.absolutePath else null,
+            sizeBytes = totalLen,
+            pageCount = pageCount,
+            addedAt = System.currentTimeMillis(),
+            isDecoySpace = false
+        )
+
+        val updated = listOf(entry) + loadComicIndex(isDecoy = false)
+        saveComicIndex(updated, isDecoy = false)
+        if (_mode.value == VaultMode.REAL) {
+            _comics.value = updated
+        }
+        entry
+    }
+
+    suspend fun hideExistingLibraryComic(comic: LibraryComic): VaultComic = withContext(Dispatchers.IO) {
+        val srcFile = File(comic.filePath)
+        require(srcFile.exists()) { "原漫画文件不存在" }
+        val entry = ingestCbzDirectly(
+            sourceCbz = srcFile,
+            title = comic.title,
+            pageCountHint = comic.pageCount
+        )
+        srcFile.delete()
+        comic.publicUri?.let { uriStr ->
+            runCatching { context.contentResolver.delete(Uri.parse(uriStr), null, null) }
+        }
+        entry
+    }
+
+    suspend fun unhideComicToDownloads(comic: VaultComic) = withContext(Dispatchers.IO) {
+        val encFile = File(comic.encryptedFilePath)
+        require(encFile.exists()) { "加密漫画文件不存在" }
+        val key = dataKey()
+        val tempCbz = File(context.cacheDir, "unhide_comic_${comic.id}.cbz")
+        try {
+            encFile.inputStream().buffered(256 * 1024).use { input ->
+                tempCbz.outputStream().buffered(256 * 1024).use { output ->
+                    VaultCipher.decryptFileToStream(input, output, key)
+                }
+            }
+            exporter.exportComicToDownloads(tempCbz, comic.title)
+            deleteVaultComic(comic)
+        } finally {
+            tempCbz.delete()
+        }
+    }
+
+    suspend fun deleteVaultComic(comic: VaultComic) = withContext(Dispatchers.IO) {
+        File(comic.encryptedFilePath).delete()
+        comic.encryptedThumbPath?.let { File(it).delete() }
+        val isDecoy = comic.isDecoySpace || _mode.value == VaultMode.DECOY
+        val updated = loadComicIndex(isDecoy = isDecoy).filterNot { it.id == comic.id }
+        saveComicIndex(updated, isDecoy = isDecoy)
+        if ((isDecoy && _mode.value == VaultMode.DECOY) || (!isDecoy && _mode.value == VaultMode.REAL)) {
+            _comics.value = updated
+        }
+    }
+
+    suspend fun loadDecryptedComicCover(comic: VaultComic): Bitmap? = withContext(Dispatchers.IO) {
+        val path = comic.encryptedThumbPath ?: return@withContext null
+        val file = File(path)
+        if (!file.exists()) return@withContext null
+        runCatching {
+            val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), dataKey())
+            BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
+        }.getOrNull()
+    }
+
+    private fun encryptCoverBytes(rawImageBytes: ByteArray, targetEncThumb: File, key: ByteArray): Boolean {
+        return runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, opts)
+            var sample = 1
+            while (opts.outWidth / sample > 480 || opts.outHeight / sample > 640) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, decodeOpts)
+                ?: return@runCatching false
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            bmp.recycle()
+            val enc = VaultCipher.encryptGcm(baos.toByteArray(), key)
+            targetEncThumb.writeBytes(enc)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun loadComicIndex(isDecoy: Boolean): List<VaultComic> {
+        val file = if (isDecoy) decoyComicIndexFile else realComicIndexFile
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val plain = VaultCipher.decryptGcm(file.readBytes(), dataKey())
+            val arr = JSONArray(plain.toString(Charsets.UTF_8))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val path = o.getString("encryptedFilePath")
+                    if (File(path).exists()) {
+                        add(
+                            VaultComic(
+                                id = o.getString("id"),
+                                title = o.getString("title"),
+                                encryptedFilePath = path,
+                                encryptedThumbPath = o.optString("encryptedThumbPath").takeIf { it.isNotBlank() && it != "null" },
+                                sizeBytes = o.getLong("sizeBytes"),
+                                pageCount = o.optInt("pageCount", 0),
+                                addedAt = o.getLong("addedAt"),
+                                isDecoySpace = isDecoy
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveComicIndex(list: List<VaultComic>, isDecoy: Boolean) {
+        val file = if (isDecoy) decoyComicIndexFile else realComicIndexFile
+        val arr = JSONArray()
+        list.forEach { c ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("title", c.title)
+                    put("encryptedFilePath", c.encryptedFilePath)
+                    put("encryptedThumbPath", c.encryptedThumbPath ?: JSONObject.NULL)
+                    put("sizeBytes", c.sizeBytes)
+                    put("pageCount", c.pageCount)
+                    put("addedAt", c.addedAt)
+                }
+            )
+        }
+        val enc = VaultCipher.encryptGcm(arr.toString().toByteArray(Charsets.UTF_8), dataKey())
+        file.writeBytes(enc)
     }
 
     private fun extractAndEncryptThumbnail(

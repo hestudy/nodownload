@@ -1,5 +1,6 @@
 package com.nodownload.app.remote
 
+import com.nodownload.app.comic.ComicDownloadSpec
 import com.nodownload.app.download.DownloadStatus
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaType
@@ -8,10 +9,13 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class RemoteApiException(
@@ -103,6 +107,72 @@ class RemoteWorkerClient(
             )
         }.getOrElse { err ->
             RemoteSubmitResult(errorMessage = formatFriendlyError(err))
+        }
+    }
+
+    suspend fun submitComicTask(
+        baseUrl: String,
+        token: String,
+        title: String,
+        spec: ComicDownloadSpec,
+        headers: Map<String, String>,
+        isPrivate: Boolean = false,
+        vaultKeyB64: String? = null
+    ): RemoteSubmitResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("title", title.ifBlank { "未命名漫画" })
+            put("url", spec.pageUrl)
+            put("type", MediaType.COMIC.name)
+            put("comicSpecJson", spec.toJson())
+            put("qualityLabel", spec.mode.displayLabel)
+            if (headers.isNotEmpty()) {
+                val hdrs = JSONObject()
+                headers.forEach { (k, v) -> hdrs.put(k, v) }
+                put("headers", hdrs)
+            }
+            if (isPrivate) {
+                put("isPrivate", true)
+                if (!vaultKeyB64.isNullOrBlank()) put("vaultKeyB64", vaultKeyB64)
+            }
+        }
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/tasks"
+            val reqBody = payload.toString().toRequestBody(JSON_MEDIA_TYPE)
+            val obj = executeJson(newRequest(url, token).post(reqBody).build())
+            val taskObj = obj.optJSONObject("task")
+                ?: throw IOException("远端响应缺少 task 字段")
+            RemoteSubmitResult(
+                task = parseTask(taskObj),
+                alreadyActive = obj.optBoolean("alreadyActive", false)
+            )
+        }.getOrElse { err ->
+            RemoteSubmitResult(errorMessage = formatFriendlyError(err))
+        }
+    }
+
+    suspend fun uploadComicCbz(
+        baseUrl: String,
+        token: String,
+        cbzFile: File,
+        title: String,
+        isPrivate: Boolean = false,
+        vaultKeyB64: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/comics/upload"
+            val encodedTitle = URLEncoder.encode(title.ifBlank { "未命名漫画" }, "UTF-8").replace("+", "%20")
+            val body = cbzFile.asRequestBody(CBZ_MEDIA_TYPE)
+            val reqBuilder = newRequest(url, token)
+                .post(body)
+                .header("X-Comic-Title", encodedTitle)
+            if (isPrivate) {
+                reqBuilder.header("X-Comic-Private", "true")
+                if (!vaultKeyB64.isNullOrBlank()) {
+                    reqBuilder.header("X-Vault-Key-B64", vaultKeyB64)
+                }
+            }
+            executeJson(reqBuilder.build(), httpClient = longOpClient)
+            Unit
         }
     }
 
@@ -346,6 +416,7 @@ class RemoteWorkerClient(
             type = type,
             headers = headersMap,
             hasRawM3u8 = obj.optBoolean("hasRawM3u8", false),
+            comicSpecJson = obj.optString("comicSpecJson").takeIf { it.isNotBlank() && it != "null" },
             qualityLabel = obj.optString("qualityLabel").takeIf { it.isNotBlank() },
             status = status,
             progress = obj.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
@@ -371,6 +442,8 @@ class RemoteWorkerClient(
         id = obj.optString("id"),
         title = obj.optString("title", "未命名视频"),
         fileName = obj.optString("fileName", ""),
+        mediaKind = obj.optString("mediaKind", "video").ifBlank { "video" },
+        pageCount = obj.optInt("pageCount", 0),
         sizeBytes = obj.optLong("sizeBytes", 0L),
         durationMs = obj.optLong("durationMs", 0L),
         width = obj.optInt("width", 0),
@@ -392,6 +465,7 @@ class RemoteWorkerClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val CBZ_MEDIA_TYPE = "application/vnd.comicbook+zip".toMediaType()
 
         fun formatFriendlyError(err: Throwable): String = when (err) {
             is RemoteApiException -> err.message

@@ -37,7 +37,7 @@ class MainActivity : FragmentActivity() {
         requestNotificationPermissionIfNeeded()
 
         val app = application as NoDownloadApplication
-        browserController = BrowserController(this, app.mediaRepository)
+        browserController = BrowserController(this, app.mediaRepository, app.comicBridge)
         intent?.getStringExtra("open_url")?.takeIf { it.isNotBlank() }?.let { url ->
             browserController.loadInput(url)
         }

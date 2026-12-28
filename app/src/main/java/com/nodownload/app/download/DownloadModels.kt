@@ -21,6 +21,7 @@ data class DownloadTask(
     val type: MediaType,
     val headers: Map<String, String> = emptyMap(),
     val rawM3u8Text: String? = null,
+    val comicSpecJson: String? = null,
     val qualityLabel: String? = null,
     val status: DownloadStatus = DownloadStatus.QUEUED,
     val progress: Float = 0f,                 // 0f..1f

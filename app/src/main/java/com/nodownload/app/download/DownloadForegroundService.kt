@@ -61,7 +61,7 @@ class DownloadForegroundService : Service() {
                     val title = when {
                         hasPrivate -> "后台数据同步中"
                         active.size == 1 -> primary.title
-                        else -> "正在下载 ${active.size} 个视频"
+                        else -> "正在下载 ${active.size} 个任务"
                     }
                     val detail = if (hasPrivate) {
                         "正在处理队列 (${percent}%) · ${Formatters.formatSpeed(totalSpeed)}"

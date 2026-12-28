@@ -11,6 +11,196 @@ const SNIFF_REQUEST_FILTER = {
 
 // requestId -> { headers, pageUrl }
 const pendingRequests = new Map();
+// origin -> latest main_frame request headers (preserves HttpOnly cookies, UA, Accept-Language)
+const originHeaders = new Map();
+const MAX_ORIGIN_HEADERS = 100;
+
+function recordOriginHeaders(url, headersMap) {
+  try {
+    const origin = new URL(url).origin;
+    if (originHeaders.has(origin)) {
+      originHeaders.delete(origin);
+    }
+    originHeaders.set(origin, headersMap);
+    if (originHeaders.size > MAX_ORIGIN_HEADERS) {
+      const oldest = originHeaders.keys().next().value;
+      if (oldest) originHeaders.delete(oldest);
+    }
+  } catch (e) {}
+}
+
+function getHeadersForUrl(url) {
+  try {
+    const origin = new URL(url).origin;
+    return originHeaders.get(origin) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function mergeCookieHeader(existingCookie, newPairs) {
+  const map = new Map();
+  if (existingCookie) {
+    for (const part of existingCookie.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq > 0) {
+        map.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+      }
+    }
+  }
+  for (const [k, v] of newPairs) {
+    if (k) map.set(k, v);
+  }
+  return Array.from(map.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function recordSetCookiesFromResponse(url, responseHeaders = []) {
+  try {
+    const origin = new URL(url).origin;
+    const pairs = [];
+    for (const h of responseHeaders) {
+      if (!h.name || h.name.toLowerCase() !== "set-cookie" || !h.value) continue;
+      const first = h.value.split(";")[0];
+      const eq = first.indexOf("=");
+      if (eq > 0) {
+        pairs.push([first.slice(0, eq).trim(), first.slice(eq + 1).trim()]);
+      }
+    }
+    if (pairs.length === 0) return;
+    const existing = Object.assign({}, originHeaders.get(origin) || {});
+    const cookieKey = Object.keys(existing).find((k) => k.toLowerCase() === "cookie") || "Cookie";
+    existing[cookieKey] = mergeCookieHeader(existing[cookieKey] || "", pairs);
+    recordOriginHeaders(url, existing);
+  } catch (e) {}
+}
+
+// Relay bridge between Android native app ("comic") and content scripts ("comic_tab").
+// GeckoView 133 requires connectNative() to originate from the background addon_child context.
+const comicContentPorts = new Map(); // portKey -> { port, url, tabId, lastActive }
+const capturePortById = new Map(); // captureId -> portKey
+let nativeComicPort = null;
+
+function pickContentPort(targetUrl) {
+  let exact = null;
+  let fallback = null;
+  for (const [key, entry] of comicContentPorts.entries()) {
+    if (targetUrl && entry.url === targetUrl) {
+      if (!exact || entry.lastActive > exact.entry.lastActive) {
+        exact = { key, entry };
+      }
+    }
+    if (!fallback || entry.lastActive > fallback.entry.lastActive) {
+      fallback = { key, entry };
+    }
+  }
+  return exact || fallback;
+}
+
+function ensureNativeComicPort() {
+  if (nativeComicPort) return nativeComicPort;
+  try {
+    nativeComicPort = browser.runtime.connectNative("comic");
+    nativeComicPort.onMessage.addListener((msg) => {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.cmd === "canvas_page_ack" || msg.cmd === "cancel_canvas_capture") {
+        const key = capturePortById.get(msg.captureId);
+        const entry = key ? comicContentPorts.get(key) : null;
+        if (entry) {
+          try {
+            entry.port.postMessage(msg);
+          } catch (e) {}
+        }
+        if (msg.cmd === "cancel_canvas_capture") {
+          capturePortById.delete(msg.captureId);
+        }
+        return;
+      }
+
+      const chosen = pickContentPort(msg.targetUrl || "");
+      if (!chosen) {
+        try {
+          if (msg.cmd === "scan_comic") {
+            nativeComicPort.postMessage({
+              event: "scan_error",
+              requestId: msg.requestId || "",
+              error: "页面尚未连接扩展，请等待网页加载完成或刷新页面后重试"
+            });
+          } else if (msg.cmd === "start_canvas_capture") {
+            nativeComicPort.postMessage({
+              event: "canvas_error",
+              captureId: msg.captureId || "",
+              error: "目标漫画标签页未连接，请切回该页面后重试"
+            });
+          }
+        } catch (e) {}
+        return;
+      }
+
+      if (msg.cmd === "start_canvas_capture" && msg.captureId) {
+        capturePortById.set(msg.captureId, chosen.key);
+      }
+
+      const forwarded = Object.assign({}, msg, {
+        bgHeaders: getHeadersForUrl(chosen.entry.url)
+      });
+      try {
+        chosen.entry.port.postMessage(forwarded);
+      } catch (e) {
+        comicContentPorts.delete(chosen.key);
+      }
+    });
+    nativeComicPort.onDisconnect.addListener(() => {
+      nativeComicPort = null;
+      setTimeout(() => ensureNativeComicPort(), 500);
+    });
+  } catch (e) {
+    nativeComicPort = null;
+  }
+  return nativeComicPort;
+}
+
+browser.runtime.onConnect.addListener((contentPort) => {
+  if (!contentPort || contentPort.name !== "comic_tab") return;
+  const tabId = contentPort.sender && contentPort.sender.tab ? contentPort.sender.tab.id : -1;
+  const initUrl = (contentPort.sender && (contentPort.sender.url || (contentPort.sender.tab && contentPort.sender.tab.url))) || "";
+  const portKey = `${tabId}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+
+  comicContentPorts.set(portKey, {
+    port: contentPort,
+    url: initUrl,
+    tabId,
+    lastActive: Date.now()
+  });
+  ensureNativeComicPort();
+
+  contentPort.onMessage.addListener((msg) => {
+    if (!msg || typeof msg !== "object") return;
+    const entry = comicContentPorts.get(portKey);
+    if (entry) {
+      if (msg.pageUrl) entry.url = msg.pageUrl;
+      entry.lastActive = Date.now();
+    }
+    if (msg.event === "hello") return;
+    if (msg.event === "canvas_done" || msg.event === "canvas_error") {
+      if (msg.captureId) capturePortById.delete(msg.captureId);
+    }
+    const np = ensureNativeComicPort();
+    if (np) {
+      try {
+        np.postMessage(msg);
+      } catch (e) {}
+    }
+  });
+
+  contentPort.onDisconnect.addListener(() => {
+    comicContentPorts.delete(portKey);
+    for (const [cid, key] of capturePortById.entries()) {
+      if (key === portKey) capturePortById.delete(cid);
+    }
+  });
+});
+
+ensureNativeComicPort();
 
 function headersToMap(headers = []) {
   const map = {};
@@ -127,10 +317,14 @@ function emitMedia(details, reqMeta, type, contentLength, rawM3u8Text, filteredR
 // 1. Capture complete outgoing request headers (Cookie, Referer, Origin, UA, auth headers)
 browser.webRequest.onSendHeaders.addListener(
   (details) => {
+    const mapped = headersToMap(details.requestHeaders);
     pendingRequests.set(details.requestId, {
-      headers: headersToMap(details.requestHeaders),
+      headers: mapped,
       pageUrl: details.documentUrl || details.originUrl || ""
     });
+    if (details.type === "main_frame" && details.url) {
+      recordOriginHeaders(details.url, mapped);
+    }
   },
   SNIFF_REQUEST_FILTER,
   ["requestHeaders"]
@@ -139,6 +333,9 @@ browser.webRequest.onSendHeaders.addListener(
 // 2. Classify MP4 / M3U8 (including obfuscated extensionless M3U8 via zero-overhead first-chunk peek)
 browser.webRequest.onHeadersReceived.addListener(
   (details) => {
+    if (details.type === "main_frame" && details.url && details.responseHeaders) {
+      recordSetCookiesFromResponse(details.url, details.responseHeaders);
+    }
     if (details.statusCode < 200 || details.statusCode >= 300) {
       return;
     }

@@ -1,6 +1,7 @@
 package com.nodownload.app
 
 import android.app.Application
+import com.nodownload.app.comic.ComicBridge
 import com.nodownload.app.download.DownloadManager
 import com.nodownload.app.download.DownloadSettingsStore
 import com.nodownload.app.download.MediaStoreExporter
@@ -20,6 +21,9 @@ class NoDownloadApplication : Application() {
         private set
 
     lateinit var mediaRepository: MediaRepository
+        private set
+
+    lateinit var comicBridge: ComicBridge
         private set
 
     lateinit var settingsStore: DownloadSettingsStore
@@ -56,25 +60,30 @@ class NoDownloadApplication : Application() {
             .build()
 
         mediaRepository = MediaRepository()
+        comicBridge = ComicBridge()
         settingsStore = DownloadSettingsStore(this)
         thumbnailCache = VideoThumbnailCache(this)
         previewEngine = VideoFramePreviewEngine(this)
         val exporter = MediaStoreExporter(this)
         vaultRepository = VaultRepository(this, exporter, thumbnailCache)
+        remoteSettingsStore = RemoteSettingsStore(this)
+        remoteWorkerRepository = RemoteWorkerRepository(
+            settingsStore = remoteSettingsStore,
+            okHttpClient = okHttpClient
+        )
         downloadManager = DownloadManager(
             context = this,
             okHttpClient = okHttpClient,
             settingsStore = settingsStore,
             thumbnailCache = thumbnailCache,
-            vaultRepository = vaultRepository
+            vaultRepository = vaultRepository,
+            comicBridge = comicBridge,
+            remoteComicUploader = { cbzFile, title, isPrivate ->
+                remoteWorkerRepository.uploadComicCbz(cbzFile, title, isPrivate, vaultRepository)
+            }
         )
         appUpdateManager = AppUpdateManager(
             context = this,
-            okHttpClient = okHttpClient
-        )
-        remoteSettingsStore = RemoteSettingsStore(this)
-        remoteWorkerRepository = RemoteWorkerRepository(
-            settingsStore = remoteSettingsStore,
             okHttpClient = okHttpClient
         )
     }

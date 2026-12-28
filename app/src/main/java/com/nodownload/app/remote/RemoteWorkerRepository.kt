@@ -1,6 +1,8 @@
 package com.nodownload.app.remote
 
 import android.util.Base64
+import com.nodownload.app.comic.ComicDownloadSpec
+import com.nodownload.app.download.MediaStoreExporter
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.vault.CryptoOperationType
 import com.nodownload.app.vault.RemotePrefixCache
@@ -99,6 +101,13 @@ class RemoteWorkerRepository(
         return "$base/api/v1/files/$fileId/stream"
     }
 
+    fun thumbUrlFor(fileId: String): String {
+        val base = settings.value.normalizedBaseUrl()
+        return "$base/api/v1/files/$fileId/thumb"
+    }
+
+    fun baseUrl(): String = settings.value.normalizedBaseUrl()
+
     fun vaultStreamUrlFor(fileId: String): String {
         val base = settings.value.normalizedBaseUrl()
         return "$base/api/v1/vault/files/$fileId/stream"
@@ -192,6 +201,158 @@ class RemoteWorkerRepository(
             res
         } finally {
             keyBytes?.fill(0)
+        }
+    }
+
+    suspend fun submitComicTask(
+        title: String,
+        spec: ComicDownloadSpec,
+        headers: Map<String, String>,
+        isPrivate: Boolean = false,
+        vaultRepository: VaultRepository? = null
+    ): RemoteSubmitResult {
+        val s = settings.value
+        if (!s.isConfigured) {
+            return RemoteSubmitResult(errorMessage = "尚未启用或配置软路由地址")
+        }
+
+        var keyBytes: ByteArray? = null
+        var keyB64: String? = null
+        if (isPrivate) {
+            val repo = vaultRepository
+                ?: return RemoteSubmitResult(errorMessage = "缺少私密空间密钥上下文")
+            val derived = resolveRemoteVaultKey(repo, requireRealUnlocked = false)
+                .getOrElse { return RemoteSubmitResult(errorMessage = it.message ?: "无法派生远端私密密钥") }
+            keyBytes = derived
+            keyB64 = Base64.encodeToString(derived, Base64.NO_WRAP)
+        }
+
+        return try {
+            val res = client.submitComicTask(
+                baseUrl = s.normalizedBaseUrl(),
+                token = s.token,
+                title = title,
+                spec = spec,
+                headers = headers,
+                isPrivate = isPrivate,
+                vaultKeyB64 = keyB64
+            )
+            if (res.task != null && !isPrivate) {
+                refreshTasksAsync()
+            }
+            res
+        } finally {
+            keyBytes?.fill(0)
+        }
+    }
+
+    suspend fun uploadComicCbz(
+        cbzFile: java.io.File,
+        title: String,
+        isPrivate: Boolean,
+        vaultRepository: VaultRepository? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("尚未配置软路由地址"))
+        }
+        var keyBytes: ByteArray? = null
+        var keyB64: String? = null
+        if (isPrivate) {
+            val repo = vaultRepository
+                ?: return@withContext Result.failure(IllegalStateException("缺少私密空间密钥上下文"))
+            val derived = resolveRemoteVaultKey(repo, requireRealUnlocked = false)
+                .getOrElse { return@withContext Result.failure(it) }
+            keyBytes = derived
+            keyB64 = Base64.encodeToString(derived, Base64.NO_WRAP)
+        }
+        return@withContext try {
+            val res = client.uploadComicCbz(
+                baseUrl = s.normalizedBaseUrl(),
+                token = s.token,
+                cbzFile = cbzFile,
+                title = title,
+                isPrivate = isPrivate,
+                vaultKeyB64 = keyB64
+            )
+            if (res.isSuccess) {
+                if (isPrivate && vaultRepository != null && vaultRepository.mode.value == VaultMode.REAL) {
+                    refreshRemoteVault(vaultRepository)
+                } else if (!isPrivate) {
+                    refreshFilesAsync()
+                }
+            }
+            res
+        } finally {
+            keyBytes?.fill(0)
+        }
+    }
+
+    suspend fun pullRemoteComicToLocal(
+        file: RemoteFile,
+        isPrivate: Boolean,
+        exporter: MediaStoreExporter,
+        vaultRepository: VaultRepository
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        val tempCbz = java.io.File(exporter.localComicsDir, "pull_${file.id}.cbz.tmp")
+        return@withContext try {
+            val req = Request.Builder()
+                .url(streamUrlFor(file.id))
+                .apply { s.authHeaders().forEach { (k, v) -> header(k, v) } }
+                .get()
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("拉取远端漫画失败 (HTTP ${resp.code})")
+                val body = resp.body ?: throw IOException("空响应体")
+                tempCbz.outputStream().buffered(256 * 1024).use { out ->
+                    body.byteStream().copyTo(out)
+                }
+            }
+            if (isPrivate) {
+                vaultRepository.ingestCbzDirectly(tempCbz, file.title, file.pageCount)
+            } else {
+                exporter.exportComicToDownloads(tempCbz, file.title)
+            }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            tempCbz.delete()
+        }
+    }
+
+    suspend fun pullRemoteVaultComicToLocalVault(
+        comic: RemoteVaultVideo,
+        vaultRepository: VaultRepository,
+        cacheDir: java.io.File
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        val remoteKey = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = true)
+            .getOrElse { return@withContext Result.failure(it) }
+        val tempPlain = java.io.File(cacheDir, "pull_vcomic_${comic.id}.cbz.tmp")
+        return@withContext try {
+            val req = Request.Builder()
+                .url(vaultStreamUrlFor(comic.id))
+                .apply { s.authHeaders().forEach { (k, v) -> header(k, v) } }
+                .get()
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("拉取远端私密漫画失败 (HTTP ${resp.code})")
+                val body = resp.body ?: throw IOException("空响应体")
+                tempPlain.outputStream().buffered(256 * 1024).use { out ->
+                    VaultCipher.decryptFileToStream(body.byteStream(), out, remoteKey)
+                }
+            }
+            vaultRepository.ingestCbzDirectly(tempPlain, comic.title, comic.pageCount)
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            tempPlain.delete()
+            remoteKey.fill(0)
         }
     }
 
@@ -504,6 +665,8 @@ class RemoteWorkerRepository(
         RemoteVaultVideo(
             id = enc.id,
             title = obj.optString("title", "私密视频"),
+            mediaKind = obj.optString("mediaKind", "video").ifBlank { "video" },
+            pageCount = obj.optInt("pageCount", 0),
             sizeBytes = obj.optLong("sizeBytes", (enc.encSizeBytes - VaultCipher.HEADER_SIZE).coerceAtLeast(0L)),
             durationMs = obj.optLong("durationMs", 0L),
             width = obj.optInt("width", 0),

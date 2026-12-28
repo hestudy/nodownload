@@ -89,7 +89,8 @@ data class RemoteTask(
     val errorMessage: String? = null,
     val outputFileId: String? = null,
     val outputFileName: String? = null,
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val comicSpecJson: String? = null
 ) {
     val isActive: Boolean
         get() = status == DownloadStatus.QUEUED ||
@@ -110,8 +111,13 @@ data class RemoteFile(
     val height: Int = 0,
     val resolutionLabel: String = "",
     val hasThumbnail: Boolean = false,
-    val addedAt: Long = 0L
-)
+    val addedAt: Long = 0L,
+    val mediaKind: String = "video",
+    val pageCount: Int = 0
+) {
+    val isComic: Boolean
+        get() = mediaKind.equals("comic", ignoreCase = true) || fileName.endsWith(".cbz", ignoreCase = true)
+}
 
 data class RemoteSubmitResult(
     val task: RemoteTask? = null,
@@ -142,8 +148,13 @@ data class RemoteVaultVideo(
     val width: Int = 0,
     val height: Int = 0,
     val resolutionLabel: String = "",
-    val addedAt: Long = 0L
-)
+    val addedAt: Long = 0L,
+    val mediaKind: String = "video",
+    val pageCount: Int = 0
+) {
+    val isComic: Boolean
+        get() = mediaKind.equals("comic", ignoreCase = true)
+}
 
 data class RemoteVaultImportProgressResponse(
     val fileId: String,

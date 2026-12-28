@@ -2,6 +2,12 @@ package com.nodownload.app.download
 
 import android.content.Context
 import android.util.Log
+import com.nodownload.app.comic.CbzArchive
+import com.nodownload.app.comic.ComicBridge
+import com.nodownload.app.comic.ComicDownloadSpec
+import com.nodownload.app.comic.ComicDownloader
+import com.nodownload.app.comic.LibraryComic
+import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.m3u8.M3u8AdFilter
 import com.nodownload.app.download.m3u8.M3u8Downloader
 import com.nodownload.app.download.mp4.Mp4Downloader
@@ -39,7 +45,9 @@ class DownloadManager(
     private val settingsStore: DownloadSettingsStore,
     private val thumbnailCache: VideoThumbnailCache,
     private val vaultRepository: VaultRepository,
-    private val remuxer: VideoRemuxer = AndroidMediaMuxerRemuxer()
+    private val remuxer: VideoRemuxer = AndroidMediaMuxerRemuxer(),
+    private val comicBridge: ComicBridge? = null,
+    private val remoteComicUploader: (suspend (cbzFile: File, title: String, isPrivate: Boolean) -> Result<Unit>)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val exporter = MediaStoreExporter(context)
@@ -55,10 +63,14 @@ class DownloadManager(
     private val _library = MutableStateFlow<List<LibraryVideo>>(emptyList())
     val library: StateFlow<List<LibraryVideo>> = _library.asStateFlow()
 
+    private val _libraryComics = MutableStateFlow<List<LibraryComic>>(emptyList())
+    val libraryComics: StateFlow<List<LibraryComic>> = _libraryComics.asStateFlow()
+
     init {
         loadPersistedTasks()
         cleanupOrphanWorkDirs()
         refreshLibrary()
+        refreshComicLibrary()
     }
 
     fun enqueue(
@@ -104,6 +116,57 @@ class DownloadManager(
                 isPrivate -> "私密下载队列（加密不入相册）"
                 audioUrl != null -> "已加入队列（音视频双轨合流）"
                 else -> "已加入队列"
+            }
+        )
+        _tasks.update { listOf(task) + it }
+        persistTasks()
+        startTask(task.id)
+        return EnqueueResult(taskId = task.id)
+    }
+
+    fun enqueueComic(
+        title: String,
+        spec: ComicDownloadSpec,
+        headers: Map<String, String>,
+        isPrivate: Boolean = false
+    ): EnqueueResult {
+        val canonicalKey = "COMIC:${spec.mode.name}:${spec.pageUrl}"
+        val duplicate = _tasks.value.firstOrNull { existing ->
+            existing.isActive &&
+                existing.type == MediaType.COMIC &&
+                existing.isPrivate == isPrivate &&
+                "COMIC:${existing.qualityLabel}:${existing.url}" == canonicalKey
+        }
+        if (duplicate != null) {
+            return EnqueueResult(taskId = duplicate.id, alreadyActive = true)
+        }
+
+        val spaceError = checkDiskSpaceError(expectedBytes = -1L, isM3u8 = false)
+        if (spaceError != null) {
+            return EnqueueResult(taskId = null, errorMessage = spaceError)
+        }
+
+        val estimatedPages = when {
+            spec.imageUrls.isNotEmpty() -> spec.imageUrls.size
+            spec.viewerUrls.isNotEmpty() -> spec.viewerUrls.size
+            spec.canvasSelectedIndices.isNotEmpty() -> spec.canvasSelectedIndices.size
+            else -> 0
+        }
+
+        val task = DownloadTask(
+            title = title.ifBlank { "未命名漫画" },
+            url = spec.pageUrl,
+            type = MediaType.COMIC,
+            headers = headers,
+            comicSpecJson = spec.toJson(),
+            qualityLabel = spec.mode.displayLabel,
+            totalSegments = estimatedPages,
+            isPrivate = isPrivate,
+            status = DownloadStatus.QUEUED,
+            statusDetail = if (isPrivate) {
+                "私密漫画队列（${spec.mode.displayLabel} · 加密打包 CBZ）"
+            } else {
+                "漫画下载队列（${spec.mode.displayLabel}）"
             }
         )
         _tasks.update { listOf(task) + it }
@@ -166,6 +229,59 @@ class DownloadManager(
         }
     }
 
+    fun hideLibraryComicToVault(comic: LibraryComic, onComplete: (Result<Unit>) -> Unit = {}) {
+        scope.launch {
+            val res = runCatching {
+                vaultRepository.hideExistingLibraryComic(comic)
+                _libraryComics.update { it.filterNot { item -> item.id == comic.id } }
+                _tasks.update { it.filterNot { t -> t.outputFilePath == comic.filePath } }
+                persistTasks()
+            }
+            onComplete(res)
+        }
+    }
+
+    fun unhideVaultComicToLibrary(comic: VaultComic, onComplete: (Result<Unit>) -> Unit = {}) {
+        scope.launch {
+            val res = runCatching {
+                vaultRepository.unhideComicToDownloads(comic)
+                refreshComicLibrary()
+            }
+            onComplete(res)
+        }
+    }
+
+    fun deleteLibraryComic(comic: LibraryComic) {
+        File(comic.filePath).delete()
+        _libraryComics.update { it.filterNot { c -> c.id == comic.id } }
+    }
+
+    fun refreshComicLibrary() {
+        scope.launch {
+            val files = exporter.localComicsDir
+                .listFiles { f -> f.isFile && f.extension.equals("cbz", true) && f.length() > 0L }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+
+            val taskByPath = _tasks.value.associateBy { it.outputFilePath }
+            val comics = files.map { file ->
+                val linked = taskByPath[file.absolutePath]
+                val pageCount = runCatching { CbzArchive.inspectCbz(file, readCover = false).pageCount }
+                    .getOrDefault(linked?.totalSegments ?: 0)
+                LibraryComic(
+                    id = linked?.id ?: file.name,
+                    title = linked?.title ?: file.nameWithoutExtension,
+                    filePath = file.absolutePath,
+                    publicUri = linked?.mediaStoreUri,
+                    sizeBytes = file.length(),
+                    pageCount = pageCount,
+                    addedAt = file.lastModified()
+                )
+            }
+            _libraryComics.value = comics
+        }
+    }
+
     fun startTask(taskId: String) {
         if (runningJobs[taskId]?.isActive == true) return
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
@@ -183,10 +299,10 @@ class DownloadManager(
                 checkDiskSpaceError(task.totalBytes, task.type == MediaType.M3U8)?.let { err ->
                     throw IllegalStateException(err)
                 }
-                if (task.type == MediaType.M3U8) {
-                    executeM3u8(task, runGen)
-                } else {
-                    executeMp4(task, runGen)
+                when (task.type) {
+                    MediaType.M3U8 -> executeM3u8(task, runGen)
+                    MediaType.MP4 -> executeMp4(task, runGen)
+                    MediaType.COMIC -> executeComic(task, runGen)
                 }
             } catch (_: CancellationException) {
                 updateTaskByEvent(taskId, DownloadEvent.PAUSE, expectedGen = runGen) {
@@ -433,6 +549,127 @@ class DownloadManager(
         finalizeOutput(task, tempMp4, workDir, runGen)
     }
 
+    private suspend fun executeComic(task: DownloadTask, runGen: Long) {
+        val rawSpec = task.comicSpecJson
+            ?: throw IllegalStateException("缺少漫画抓取参数，请重新扫描漫画页")
+        val spec = ComicDownloadSpec.fromJson(rawSpec)
+        val workDir = File(workRoot, task.id).apply { mkdirs() }
+        val downloader = ComicDownloader(
+            okHttpClient = okHttpClient,
+            comicBridge = comicBridge,
+            webtoonConcurrency = settingsStore.effectiveMp4Threads().coerceIn(2, 6)
+        )
+
+        val result = downloader.download(
+            title = task.title,
+            spec = spec,
+            headers = task.headers,
+            workDir = workDir,
+            onProgress = { p ->
+                val frac = if (p.totalPages > 0) {
+                    (p.completedPages.toFloat() / p.totalPages.toFloat()).coerceIn(0f, 0.92f)
+                } else 0f
+                updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
+                    it.copy(
+                        completedSegments = p.completedPages,
+                        totalSegments = p.totalPages,
+                        downloadedBytes = p.downloadedBytes,
+                        speedBytesPerSec = p.speedBytesPerSec,
+                        progress = frac,
+                        statusDetail = p.stageDetail
+                    )
+                }
+            },
+            onEnterPacking = {
+                updateTaskByEvent(task.id, DownloadEvent.ENTER_REMUX, expectedGen = runGen) {
+                    it.copy(
+                        speedBytesPerSec = 0L,
+                        progress = 0.92f,
+                        statusDetail = "正在封装 CBZ 漫画包..."
+                    )
+                }
+            }
+        )
+
+        finalizeComicOutput(task, result.cbzFile, result.pageCount, spec.uploadToRemoteAfterPack, workDir, runGen)
+    }
+
+    private suspend fun finalizeComicOutput(
+        task: DownloadTask,
+        tempCbz: File,
+        pageCount: Int,
+        uploadToRemote: Boolean,
+        workDir: File,
+        runGen: Long
+    ) {
+        if (uploadToRemote) {
+            val uploader = remoteComicUploader
+                ?: throw IllegalStateException("未配置软路由上传通道")
+            updateTaskByEvent(task.id, DownloadEvent.ENTER_REMUX, expectedGen = runGen) {
+                it.copy(
+                    progress = 0.95f,
+                    speedBytesPerSec = 0L,
+                    statusDetail = if (task.isPrivate) "正在加密上传至软路由私密空间..." else "正在上传 CBZ 至软路由..."
+                )
+            }
+            uploader(tempCbz, task.title, task.isPrivate).getOrThrow()
+            workDir.deleteRecursively()
+            if (task.isPrivate) {
+                _tasks.update { list -> list.filterNot { it.id == task.id } }
+                taskGenerations.remove(task.id)
+                persistTasks()
+                return
+            }
+            updateTaskByEvent(task.id, DownloadEvent.COMPLETE, expectedGen = runGen) {
+                it.copy(
+                    progress = 1f,
+                    completedSegments = pageCount,
+                    totalSegments = pageCount,
+                    speedBytesPerSec = 0L,
+                    statusDetail = "已上传至软路由 · ${pageCount}P CBZ"
+                )
+            }
+            return
+        }
+
+        if (task.isPrivate) {
+            updateTaskByEvent(task.id, DownloadEvent.ENTER_REMUX, expectedGen = runGen) {
+                it.copy(progress = 0.94f, speedBytesPerSec = 0L, statusDetail = "AES-256 加密写入私密漫画库...")
+            }
+            vaultRepository.ingestCbzDirectly(tempCbz, task.title, pageCount) { done, total ->
+                val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                updateTaskByEvent(task.id, DownloadEvent.PROGRESS, expectedGen = runGen) {
+                    it.copy(
+                        progress = 0.94f + frac * 0.05f,
+                        statusDetail = "AES-256 加密写入私密漫画库 (${(frac * 100).toInt()}%)"
+                    )
+                }
+            }
+            workDir.deleteRecursively()
+            _tasks.update { list -> list.filterNot { it.id == task.id } }
+            taskGenerations.remove(task.id)
+            persistTasks()
+            return
+        }
+
+        val exported = exporter.exportComicToDownloads(tempCbz, task.title)
+        workDir.deleteRecursively()
+        updateTaskByEvent(task.id, DownloadEvent.COMPLETE, expectedGen = runGen) {
+            it.copy(
+                progress = 1f,
+                completedSegments = pageCount,
+                totalSegments = pageCount,
+                downloadedBytes = exported.localFile.length(),
+                totalBytes = exported.localFile.length(),
+                speedBytesPerSec = 0L,
+                outputFilePath = exported.localFile.absolutePath,
+                mediaStoreUri = exported.mediaStoreUri?.toString(),
+                statusDetail = if (exported.syncedToGallery) "已完成 · ${pageCount}P CBZ（已导出至 Downloads/noDownload）" else "已完成 · ${pageCount}P CBZ"
+            )
+        }
+        refreshComicLibrary()
+    }
+
     private suspend fun finalizeOutput(task: DownloadTask, tempMp4: File, workDir: File, runGen: Long) {
         if (task.isPrivate) {
             updateTaskByEvent(task.id, DownloadEvent.ENTER_REMUX, expectedGen = runGen) {
@@ -509,6 +746,7 @@ class DownloadManager(
                     put("url", t.url)
                     put("audioUrl", t.audioUrl ?: JSONObject.NULL)
                     put("type", t.type.name)
+                    put("comicSpecJson", t.comicSpecJson ?: JSONObject.NULL)
                     put("qualityLabel", t.qualityLabel ?: JSONObject.NULL)
                     put("status", t.status.name)
                     put("progress", t.progress.toDouble())
@@ -558,6 +796,7 @@ class DownloadManager(
                             type = runCatching { MediaType.valueOf(o.getString("type")) }
                                 .getOrDefault(MediaType.MP4),
                             headers = headers,
+                            comicSpecJson = o.optString("comicSpecJson").takeIf { it.isNotBlank() && it != "null" },
                             qualityLabel = o.optString("qualityLabel").takeIf { it.isNotBlank() && it != "null" },
                             status = safeStatus,
                             progress = o.optDouble("progress", 0.0).toFloat(),

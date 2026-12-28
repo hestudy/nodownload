@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -82,6 +83,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodownload.app.comic.CbzArchive
+import com.nodownload.app.comic.LibraryComic
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.LibraryVideo
 import com.nodownload.app.download.SpriteSheet
@@ -109,8 +112,12 @@ import com.nodownload.app.ui.components.tactileCombinedClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
 import com.nodownload.app.vault.VaultCryptoTaskProgress
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
 
 private val CoverGradients = listOf(
     Brush.linearGradient(listOf(Color(0xFF1E3A8A), Color(0xFF0E7490))),
@@ -139,6 +146,12 @@ fun LibraryScreen(
     onDelete: (LibraryVideo) -> Unit,
     onOpenVaultStealth: () -> Unit,
     onNavigateToBrowser: (() -> Unit)? = null,
+    comics: List<LibraryComic> = emptyList(),
+    onOpenComic: ((LibraryComic) -> Unit)? = null,
+    onHideComicToVault: ((LibraryComic) -> Unit)? = null,
+    onPushComicToRemote: ((LibraryComic) -> Unit)? = null,
+    onShareComic: ((LibraryComic) -> Unit)? = null,
+    onDeleteComic: ((LibraryComic) -> Unit)? = null,
     remoteConfigured: Boolean = false,
     remoteFiles: List<RemoteFile> = emptyList(),
     remoteError: String? = null,
@@ -156,12 +169,13 @@ fun LibraryScreen(
     onDeleteRemoteFile: ((RemoteFile) -> Unit)? = null
 ) {
     val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
+    val comicTotalBytes = remember(comics) { comics.sumOf { it.sizeBytes } }
     val remoteTotalBytes = remember(remoteFiles) { remoteFiles.sumOf { it.sizeBytes } }
     val localCryptoById = remember(localCryptoTasks) { localCryptoTasks.associateBy { it.id } }
     val remoteCryptoById = remember(remoteCryptoTasks) { remoteCryptoTasks.associateBy { it.id } }
     var tapCount by remember { mutableIntStateOf(0) }
     var lastTapMs by remember { mutableLongStateOf(0L) }
-    var libraryTab by remember { mutableIntStateOf(0) }
+    var libraryTab by remember { mutableIntStateOf(0) } // 0=视频, 1=漫画, 2=软路由库
     var previewingVideoId by remember { mutableStateOf<String?>(null) }
     var previewingRemoteFileId by remember { mutableStateOf<String?>(null) }
     var sortOption by remember { mutableStateOf(LibrarySortOption.NEWEST) }
@@ -169,6 +183,7 @@ fun LibraryScreen(
     var searchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var pendingDeleteVideo by remember { mutableStateOf<LibraryVideo?>(null) }
+    var pendingDeleteComic by remember { mutableStateOf<LibraryComic?>(null) }
     var pendingDeleteRemoteFile by remember { mutableStateOf<RemoteFile?>(null) }
 
     LaunchedEffect(libraryTab) {
@@ -177,11 +192,26 @@ fun LibraryScreen(
     }
 
     LaunchedEffect(remoteConfigured) {
-        if (!remoteConfigured && libraryTab == 1) libraryTab = 0
+        if (!remoteConfigured && libraryTab == 2) libraryTab = 0
     }
     LaunchedEffect(libraryTab, remoteConfigured) {
-        if (remoteConfigured && libraryTab == 1) {
+        if (remoteConfigured && libraryTab == 2) {
             onRefreshRemoteFiles?.invoke()
+        }
+    }
+
+    val displayedComics = remember(comics, sortOption, searchQuery) {
+        val filtered = if (searchQuery.isBlank()) {
+            comics
+        } else {
+            val q = searchQuery.trim().lowercase()
+            comics.filter { it.title.lowercase().contains(q) }
+        }
+        when (sortOption) {
+            LibrarySortOption.NEWEST -> filtered.sortedByDescending { it.addedAt }
+            LibrarySortOption.LARGEST -> filtered.sortedByDescending { it.sizeBytes }
+            LibrarySortOption.LONGEST -> filtered.sortedByDescending { it.pageCount }
+            LibrarySortOption.TITLE -> filtered.sortedBy { it.title.lowercase() }
         }
     }
 
@@ -228,7 +258,7 @@ fun LibraryScreen(
         navBackdrop?.invalidate()
     }
 
-    val resumeItem = if (!(remoteConfigured && libraryTab == 1)) (lastPlayedVideo ?: videos.firstOrNull()) else null
+    val resumeItem = if (libraryTab == 0) (lastPlayedVideo ?: videos.firstOrNull()) else null
 
     Box(modifier = Modifier.fillMaxSize()) {
     LiquidGlassBackdrop(
@@ -276,7 +306,7 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (videos.isNotEmpty()) {
+                if (videos.isNotEmpty() || comics.isNotEmpty()) {
                     ObsidianIconButton(
                         icon = if (searchVisible) Icons.Rounded.Close else Icons.Rounded.Search,
                         contentDescription = if (searchVisible) "关闭搜索" else "搜索视频",
@@ -371,15 +401,18 @@ fun LibraryScreen(
             }
         }
 
-        // Local / Remote Router segmented switch
-        if (remoteConfigured) {
-            ObsidianSegmentedControl(
-                items = listOf("本机视频 (${videos.size})", "软路由库 (${remoteFiles.size})"),
-                selectedIndex = libraryTab,
-                onSelect = { libraryTab = it }
-            )
-            Spacer(Modifier.height(10.dp))
+        // Videos / Comics / optional Remote Router segmented switch
+        val segmentItems = buildList {
+            add("本机视频 (${videos.size})")
+            add("离线漫画 (${comics.size})")
+            if (remoteConfigured) add("软路由库 (${remoteFiles.size})")
         }
+        ObsidianSegmentedControl(
+            items = segmentItems,
+            selectedIndex = libraryTab.coerceIn(0, segmentItems.lastIndex),
+            onSelect = { libraryTab = it }
+        )
+        Spacer(Modifier.height(10.dp))
 
         // Expandable Search Field
         AnimatedVisibility(
@@ -436,7 +469,7 @@ fun LibraryScreen(
             }
         }
 
-        if (remoteConfigured && libraryTab == 1) {
+        if (remoteConfigured && libraryTab == 2) {
             // Remote Router Library Summary Bar (Liquid Glass)
             Row(
                 modifier = Modifier
@@ -474,7 +507,7 @@ fun LibraryScreen(
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "${remoteFiles.size} 部远端视频 · ${Formatters.formatBytes(remoteTotalBytes)}",
+                            text = "${remoteFiles.size} 项远端资源 · ${Formatters.formatBytes(remoteTotalBytes)}",
                             style = ObsidianType.Telemetry,
                             fontSize = 13.5.sp
                         )
@@ -569,6 +602,107 @@ fun LibraryScreen(
                             onPullToVault = { onPullRemoteToLocal?.invoke(file, true) },
                             onHideToRemoteVault = onHideRemoteToRemoteVault?.let { cb -> { cb(file) } },
                             onRequestDelete = { pendingDeleteRemoteFile = file },
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                }
+            }
+        } else if (libraryTab == 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassSurface(
+                        shape = RoundedCornerShape(20.dp),
+                        tier = LiquidGlassTier.CARD,
+                        tint = ObsidianColors.Violet.copy(alpha = 0.14f),
+                        accent = ObsidianColors.VioletSoft,
+                        borderWidth = 1.1.dp,
+                        cornerRadiusHint = 20.dp
+                    )
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ObsidianColors.Violet.copy(alpha = 0.18f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoStories,
+                            contentDescription = null,
+                            tint = ObsidianColors.VioletSoft,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${comics.size} 本离线漫画 · ${Formatters.formatBytes(comicTotalBytes)}",
+                            style = ObsidianType.Telemetry,
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            text = "Downloads/noDownload/ · 标准 CBZ · 点击立即阅读",
+                            fontSize = 11.sp,
+                            color = ObsidianColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                ObsidianBadge(text = "CBZ", color = ObsidianColors.VioletSoft)
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            if (displayedComics.isEmpty()) {
+                ObsidianEmptyState(
+                    icon = Icons.Rounded.AutoStories,
+                    title = if (searchQuery.isNotBlank()) "未找到匹配漫画" else "离线漫画库还是空的",
+                    subtitle = if (searchQuery.isNotBlank()) {
+                        "没有标题包含「$searchQuery」的漫画"
+                    } else {
+                        "打开漫画网站后，点击底栏书本图标即可按条漫直采、Canvas 还原或画廊逐页打包 CBZ"
+                    },
+                    accent = ObsidianColors.VioletSoft,
+                    actionLabel = when {
+                        searchQuery.isNotBlank() -> "清除筛选"
+                        onNavigateToBrowser != null -> "去浏览并抓取漫画"
+                        else -> null
+                    },
+                    onAction = {
+                        if (searchQuery.isNotBlank()) searchQuery = "" else onNavigateToBrowser?.invoke()
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(bottom = 82.dp)
+                )
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp),
+                    contentPadding = PaddingValues(bottom = 112.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    itemsIndexed(displayedComics, key = { _, c -> c.id }) { idx, comic ->
+                        LibraryComicCard(
+                            comic = comic,
+                            coverBrush = CoverGradients[idx % CoverGradients.size],
+                            onOpen = { onOpenComic?.invoke(comic) },
+                            onHideToVault = onHideComicToVault?.let { cb -> { cb(comic) } },
+                            onPushToRemote = if (remoteConfigured && onPushComicToRemote != null) {
+                                { onPushComicToRemote(comic) }
+                            } else null,
+                            onShare = onShareComic?.let { cb -> { cb(comic) } },
+                            onRequestDelete = { pendingDeleteComic = comic },
                             modifier = Modifier.animateItem()
                         )
                     }
@@ -803,6 +937,179 @@ fun LibraryScreen(
             onDismiss = { pendingDeleteRemoteFile = null }
         )
     }
+
+    pendingDeleteComic?.let { target ->
+        ObsidianConfirmDialog(
+            title = "删除离线漫画？",
+            message = "将删除「${target.title}」(${target.pageCount}P · ${Formatters.formatBytes(target.sizeBytes)})，此操作不可撤销。",
+            confirmText = "确认删除",
+            onConfirm = { onDeleteComic?.invoke(target) },
+            onDismiss = { pendingDeleteComic = null }
+        )
+    }
+}
+
+@Composable
+private fun LibraryComicCard(
+    comic: LibraryComic,
+    coverBrush: Brush,
+    onOpen: () -> Unit,
+    onHideToVault: (() -> Unit)?,
+    onPushToRemote: (() -> Unit)? = null,
+    onShare: (() -> Unit)?,
+    onRequestDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var menuExpanded by remember(comic.id) { mutableStateOf(false) }
+    val cover by produceState<Bitmap?>(initialValue = null, comic.filePath) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes = CbzArchive.inspectCbz(File(comic.filePath), readCover = true).coverBytes
+                    ?: return@runCatching null
+                decodeSampledBitmap(bytes, maxWidth = 480, maxHeight = 640)
+            }.getOrNull()
+        }
+    }
+
+    ObsidianCard(
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .tactileClickable(pressedScale = 0.965f, onClick = onOpen)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 4f)
+                .background(coverBrush)
+        ) {
+            if (cover != null) {
+                Image(
+                    bitmap = cover!!.asImageBitmap(),
+                    contentDescription = comic.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.AutoStories,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .align(Alignment.Center)
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+            ) {
+                ObsidianBadge(text = "CBZ", color = ObsidianColors.VioletSoft, filled = true)
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xB8050811))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = "${comic.pageCount}P",
+                    style = ObsidianType.TelemetrySmall,
+                    color = Color.White,
+                    fontSize = 10.5.sp
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = comic.title,
+                    color = ObsidianColors.TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = Formatters.formatBytes(comic.sizeBytes),
+                    style = ObsidianType.TelemetrySmall,
+                    color = ObsidianColors.TextMuted,
+                    fontSize = 10.5.sp
+                )
+            }
+            Box {
+                ObsidianIconButton(
+                    icon = Icons.Rounded.MoreVert,
+                    contentDescription = "漫画选项",
+                    size = 30.dp,
+                    iconSize = 16.dp,
+                    tint = ObsidianColors.TextSecondary,
+                    onClick = { menuExpanded = true }
+                )
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = ObsidianColors.SheetSurface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderBright)
+                ) {
+                    if (onHideToVault != null) {
+                        DropdownMenuItem(
+                            text = { Text("隐藏至私密空间", color = ObsidianColors.Amber, fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onHideToVault()
+                            }
+                        )
+                    }
+                    if (onPushToRemote != null) {
+                        DropdownMenuItem(
+                            text = { Text("上传至软路由", color = ObsidianColors.Emerald, fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.Router, null, tint = ObsidianColors.Emerald, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onPushToRemote()
+                            }
+                        )
+                    }
+                    if (onShare != null) {
+                        DropdownMenuItem(
+                            text = { Text("分享 CBZ 文件", color = ObsidianColors.TextPrimary, fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.Share, null, tint = ObsidianColors.Cyan, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onShare()
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("删除漫画", color = ObsidianColors.Danger, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Danger, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestDelete()
+                        }
+                    )
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -831,8 +1138,27 @@ private fun RemoteLibraryCard(
     var previewFailed by remember(file.id) { mutableStateOf(false) }
     val cryptoPct = cryptoProgress?.takeIf { !it.isIndeterminate }?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
 
-    LaunchedEffect(isPreviewing, file.id, streamUrl) {
-        if (!isPreviewing) {
+    val remoteComicCover by produceState<Bitmap?>(initialValue = null, file.id, file.isComic, streamUrl) {
+        if (!file.isComic || okHttpClient == null || streamUrl.isNullOrBlank()) return@produceState
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val thumbUrl = streamUrl.replace("/stream", "/thumb")
+                val req = Request.Builder()
+                    .url(thumbUrl)
+                    .apply { headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) } }
+                    .get()
+                    .build()
+                okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val bytes = resp.body?.bytes() ?: return@use null
+                    decodeSampledBitmap(bytes, maxWidth = 480, maxHeight = 640)
+                }
+            }.getOrNull()
+        }
+    }
+
+    LaunchedEffect(isPreviewing, file.id, streamUrl, file.isComic) {
+        if (!isPreviewing || file.isComic) {
             liveFrame = null
             liveTimestampMs = 0L
             liveProgress = 0f
@@ -912,7 +1238,31 @@ private fun RemoteLibraryCard(
                 .background(coverBrush)
         ) {
             val activeLive = liveFrame
-            if (isPreviewing && activeLive != null) {
+            if (file.isComic && remoteComicCover != null) {
+                Image(
+                    bitmap = remoteComicCover!!.asImageBitmap(),
+                    contentDescription = file.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (file.isComic) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .border(1.dp, ObsidianColors.VioletSoft.copy(alpha = 0.55f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoStories,
+                        contentDescription = "远程阅读漫画",
+                        tint = ObsidianColors.VioletSoft,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            } else if (isPreviewing && activeLive != null) {
                 Image(
                     bitmap = activeLive.asImageBitmap(),
                     contentDescription = file.title,
@@ -970,11 +1320,16 @@ private fun RemoteLibraryCard(
                 text = when {
                     cryptoPct != null -> "加密中 $cryptoPct%"
                     cryptoProgress != null -> "加密中…"
+                    file.isComic -> "CBZ 漫画"
                     isPreviewing -> "实时帧"
                     file.resolutionLabel.isNotBlank() -> file.resolutionLabel
                     else -> "软路由"
                 },
-                accent = if (cryptoProgress != null) ObsidianColors.Amber else ObsidianColors.Emerald,
+                accent = when {
+                    cryptoProgress != null -> ObsidianColors.Amber
+                    file.isComic -> ObsidianColors.VioletSoft
+                    else -> ObsidianColors.Emerald
+                },
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(7.dp)
@@ -985,7 +1340,14 @@ private fun RemoteLibraryCard(
                 file.durationMs > 0L -> file.durationMs / 1000L
                 else -> 0L
             }
-            if (shownSec > 0L || (isPreviewing && activeLive != null)) {
+            if (file.isComic && file.pageCount > 0) {
+                DarkPillTag(
+                    text = "${file.pageCount}P",
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
+                )
+            } else if (shownSec > 0L || (isPreviewing && activeLive != null)) {
                 DarkPillTag(
                     text = Formatters.formatDurationSeconds(shownSec),
                     modifier = Modifier

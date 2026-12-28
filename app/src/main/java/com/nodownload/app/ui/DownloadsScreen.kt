@@ -600,11 +600,12 @@ private fun RemoteTaskCard(
     onFallbackToLocal: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
-    val progressBrush = when (task.status) {
-        DownloadStatus.REMUXING -> ObsidianColors.AmberGradient
-        DownloadStatus.FAILED -> ObsidianColors.DangerGradient
-        DownloadStatus.COMPLETED -> ObsidianColors.EmeraldGradient
-        DownloadStatus.PAUSED -> Brush.linearGradient(listOf(Color(0xFF64748B), Color(0xFF64748B)))
+    val progressBrush = when {
+        task.status == DownloadStatus.REMUXING -> ObsidianColors.AmberGradient
+        task.status == DownloadStatus.FAILED -> ObsidianColors.DangerGradient
+        task.status == DownloadStatus.COMPLETED -> ObsidianColors.EmeraldGradient
+        task.status == DownloadStatus.PAUSED -> Brush.linearGradient(listOf(Color(0xFF64748B), Color(0xFF64748B)))
+        task.type == MediaType.COMIC -> ObsidianColors.VioletGradient
         else -> ObsidianColors.PrimaryGradient
     }
     val accentBorder = when (task.status) {
@@ -637,10 +638,12 @@ private fun RemoteTaskCard(
                         .background(progressBrush)
                 ) {
                     Text(
-                        text = when (task.status) {
-                            DownloadStatus.REMUXING -> "MUX"
-                            DownloadStatus.FAILED -> "失败"
-                            else -> if (task.type == MediaType.M3U8) "M3U8" else "MP4"
+                        text = when {
+                            task.status == DownloadStatus.REMUXING -> if (task.type == MediaType.COMIC) "CBZ" else "MUX"
+                            task.status == DownloadStatus.FAILED -> "失败"
+                            task.type == MediaType.COMIC -> "CBZ"
+                            task.type == MediaType.M3U8 -> "M3U8"
+                            else -> "MP4"
                         },
                         color = Color.White,
                         fontSize = 10.sp,
@@ -755,7 +758,8 @@ private fun RemoteTaskCard(
                     ObsidianBadge("fMP4", ObsidianColors.Cyan)
                 }
                 if (task.totalSegments > 0 && task.status != DownloadStatus.COMPLETED) {
-                    ObsidianBadge("${task.completedSegments}/${task.totalSegments} 分片", ObsidianColors.TextSecondary)
+                    val unit = if (task.type == MediaType.COMIC) "页" else "分片"
+                    ObsidianBadge("${task.completedSegments}/${task.totalSegments} $unit", ObsidianColors.TextSecondary)
                 }
             }
 
@@ -860,7 +864,7 @@ private fun DownloadTaskCard(
     when {
         task.status == DownloadStatus.REMUXING -> {
             badgeBrush = ObsidianColors.AmberGradient
-            badgeLabel = "MUX"
+            badgeLabel = if (task.type == MediaType.COMIC) "CBZ" else "MUX"
             progressBrush = ObsidianColors.AmberGradient
             accentBorder = ObsidianColors.Amber
         }
@@ -872,9 +876,19 @@ private fun DownloadTaskCard(
         }
         task.status == DownloadStatus.PAUSED -> {
             badgeBrush = Brush.linearGradient(listOf(Color(0xFF334155), Color(0xFF475569)))
-            badgeLabel = if (task.type == MediaType.M3U8) "M3U8" else "MP4"
+            badgeLabel = when (task.type) {
+                MediaType.M3U8 -> "M3U8"
+                MediaType.COMIC -> "CBZ"
+                MediaType.MP4 -> "MP4"
+            }
             progressBrush = Brush.linearGradient(listOf(Color(0xFF64748B), Color(0xFF64748B)))
             accentBorder = null
+        }
+        task.type == MediaType.COMIC -> {
+            badgeBrush = ObsidianColors.VioletGradient
+            badgeLabel = "CBZ"
+            progressBrush = ObsidianColors.VioletGradient
+            accentBorder = if (task.status == DownloadStatus.DOWNLOADING) ObsidianColors.VioletSoft else null
         }
         task.type == MediaType.MP4 -> {
             badgeBrush = ObsidianColors.EmeraldGradient

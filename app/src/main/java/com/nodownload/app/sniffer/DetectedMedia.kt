@@ -8,7 +8,8 @@ import java.util.UUID
 
 enum class MediaType {
     MP4,
-    M3U8
+    M3U8,
+    COMIC
 }
 
 data class DetectedMedia(

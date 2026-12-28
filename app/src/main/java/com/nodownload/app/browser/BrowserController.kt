@@ -2,6 +2,7 @@ package com.nodownload.app.browser
 
 import android.content.Context
 import android.util.Log
+import com.nodownload.app.comic.ComicBridge
 import com.nodownload.app.sniffer.MediaRepository
 import com.nodownload.app.sniffer.SnifferBridge
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -120,7 +121,8 @@ data class BrowserUiState(
 
 class BrowserController(
     context: Context,
-    private val mediaRepository: MediaRepository
+    private val mediaRepository: MediaRepository,
+    val comicBridge: ComicBridge = ComicBridge()
 ) {
     private class TabEntry(
         val id: String = UUID.randomUUID().toString(),
@@ -192,7 +194,7 @@ class BrowserController(
         repository = mediaRepository
     )
 
-    val runtime: GeckoRuntime = GeckoRuntimeHolder.getOrCreate(context, snifferBridge)
+    val runtime: GeckoRuntime = GeckoRuntimeHolder.getOrCreate(context, snifferBridge, comicBridge)
 
     private val tabs = mutableListOf<TabEntry>()
     private var activeIndex = 0

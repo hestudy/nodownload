@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/nodownload/remote-worker/internal/worker"
@@ -71,6 +72,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/tasks/", s.handleTaskByID)
 	s.mux.HandleFunc("/api/v1/files", s.handleFiles)
 	s.mux.HandleFunc("/api/v1/files/", s.handleFileByID)
+	s.mux.HandleFunc("/api/v1/comics/upload", s.handleComicUpload)
 	s.mux.HandleFunc("/api/v1/vault/info", s.handleVaultInfo)
 	s.mux.HandleFunc("/api/v1/vault/tasks", s.handleVaultTasks)
 	s.mux.HandleFunc("/api/v1/vault/files", s.handleVaultFiles)
@@ -247,7 +249,20 @@ func (s *Server) handleFileByID(w http.ResponseWriter, r *http.Request) {
 		case "thumb":
 			s.serveThumbnail(w, r, id)
 			return
+		case "pages":
+			s.serveComicPagesList(w, r, id)
+			return
 		}
+	}
+
+	if len(parts) == 3 && parts[1] == "pages" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		idx, err := strconv.Atoi(parts[2])
+		if err != nil || idx < 0 {
+			writeError(w, http.StatusBadRequest, "invalid page index")
+			return
+		}
+		s.serveComicPage(w, r, id, idx)
+		return
 	}
 
 	writeError(w, http.StatusNotFound, "not found")
@@ -284,6 +299,8 @@ func (s *Server) serveFileStream(w http.ResponseWriter, r *http.Request, id stri
 		w.Header().Set("Content-Type", "video/mp4")
 	case ".ts":
 		w.Header().Set("Content-Type", "video/mp2t")
+	case ".cbz":
+		w.Header().Set("Content-Type", "application/vnd.comicbook+zip")
 	default:
 		w.Header().Set("Content-Type", "application/octet-stream")
 	}
@@ -313,9 +330,97 @@ func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Type", detectThumbContentType(f))
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeContent(w, r, id+".jpg", fi.ModTime(), f)
+}
+
+func detectThumbContentType(f *os.File) string {
+	var head [12]byte
+	n, _ := f.ReadAt(head[:], 0)
+	if n >= 4 && head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47 {
+		return "image/png"
+	}
+	if n >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	return "image/jpeg"
+}
+
+func (s *Server) serveComicPagesList(w http.ResponseWriter, r *http.Request, id string) {
+	summary, err := s.manager.InspectComicPages(id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "comic not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pageCount": summary.PageCount,
+		"pages":     summary.PageNames,
+	})
+}
+
+func (s *Server) serveComicPage(w http.ResponseWriter, r *http.Request, id string, index int) {
+	data, contentType, err := s.manager.ReadComicPage(id, index)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "comic page not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) handleComicUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	rawTitle := strings.TrimSpace(r.Header.Get("X-Comic-Title"))
+	if decoded, err := url.PathUnescape(rawTitle); err == nil && decoded != "" {
+		rawTitle = decoded
+	}
+	isPrivate := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Comic-Private")), "true")
+	var key []byte
+	if isPrivate {
+		k, err := decodeBase64Key32(r.Header.Get("X-Vault-Key-B64"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		key = k
+		defer func() {
+			for i := range key {
+				key[i] = 0
+			}
+		}()
+	}
+
+	rf, vf, err := s.manager.UploadComicCbz(rawTitle, r.Body, isPrivate, key)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if isPrivate {
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"vaultFile": vf,
+		})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"file": rf,
+	})
 }
 
 func (s *Server) handleVaultInfo(w http.ResponseWriter, r *http.Request) {

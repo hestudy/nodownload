@@ -17,5 +17,13 @@
   ],
   "background": {
     "scripts": ["background.js"]
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["comic_content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
 }

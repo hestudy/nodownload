@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nodownload/remote-worker/internal/comic"
 	"github.com/nodownload/remote-worker/internal/remux"
 	"github.com/nodownload/remote-worker/internal/vaultcrypto"
 )
@@ -26,6 +27,8 @@ var (
 type vaultPlainMetadata struct {
 	ID              string `json:"id"`
 	Title           string `json:"title"`
+	MediaKind       string `json:"mediaKind,omitempty"`
+	PageCount       int    `json:"pageCount,omitempty"`
 	SizeBytes       int64  `json:"sizeBytes"`
 	DurationMs      int64  `json:"durationMs"`
 	Width           int    `json:"width"`
@@ -261,6 +264,83 @@ func (m *Manager) EncryptMp4ToVaultWithProgress(
 	}, nil
 }
 
+func (m *Manager) EncryptCbzToVaultWithProgress(
+	plainCbzPath, title string,
+	pageCount int,
+	key []byte,
+	onProgress func(done, total int64),
+) (*VaultEncryptedFile, error) {
+	if len(key) != 32 {
+		return nil, errors.New("invalid vault key length")
+	}
+	if _, err := m.GetOrCreateVaultSalt(); err != nil {
+		return nil, err
+	}
+	blobsDir := m.vaultBlobsDir()
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		return nil, err
+	}
+
+	fi, err := os.Stat(plainCbzPath)
+	if err != nil {
+		return nil, err
+	}
+	if pageCount <= 0 {
+		if summary, sErr := comic.InspectCbz(plainCbzPath, false); sErr == nil {
+			pageCount = summary.PageCount
+		}
+	}
+
+	id := newID()
+	encPath := filepath.Join(blobsDir, id+".enc")
+	metaPath := filepath.Join(blobsDir, id+".meta.enc")
+
+	encSize, err := vaultcrypto.EncryptFileToVaultWithProgress(plainCbzPath, encPath, key, onProgress)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt comic to vault: %w", err)
+	}
+
+	now := time.Now().UnixMilli()
+	plainMeta := vaultPlainMetadata{
+		ID:              id,
+		Title:           title,
+		MediaKind:       "comic",
+		PageCount:       pageCount,
+		SizeBytes:       fi.Size(),
+		ResolutionLabel: fmt.Sprintf("%dP CBZ", pageCount),
+		AddedAt:         now,
+	}
+	metaJSON, err := json.Marshal(plainMeta)
+	if err != nil {
+		_ = os.Remove(encPath)
+		return nil, err
+	}
+	encMeta, err := vaultcrypto.EncryptBytesGCM(metaJSON, key)
+	if err != nil {
+		_ = os.Remove(encPath)
+		return nil, fmt.Errorf("encrypt vault comic metadata: %w", err)
+	}
+	tmpMeta := metaPath + ".tmp"
+	if err := os.WriteFile(tmpMeta, encMeta, 0o600); err != nil {
+		_ = os.Remove(encPath)
+		return nil, err
+	}
+	if err := os.Rename(tmpMeta, metaPath); err != nil {
+		_ = os.Remove(tmpMeta)
+		_ = os.Remove(encPath)
+		return nil, err
+	}
+
+	_ = os.Remove(plainCbzPath)
+
+	return &VaultEncryptedFile{
+		ID:           id,
+		EncSizeBytes: encSize,
+		MetaEncB64:   base64.StdEncoding.EncodeToString(encMeta),
+		AddedAt:      now,
+	}, nil
+}
+
 func (m *Manager) GetVaultImportProgress(fileID string) *VaultImportProgress {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -305,7 +385,7 @@ func (m *Manager) ImportPublicFileToVault(fileID string, key []byte) (*VaultEncr
 
 	lastAt := time.Now()
 	var lastBytes int64
-	vf, err := m.EncryptMp4ToVaultWithProgress(rf.FilePath, rf.Title, key, func(done, total int64) {
+	progressCb := func(done, total int64) {
 		now := time.Now()
 		elapsed := now.Sub(lastAt)
 		var speed int64
@@ -330,7 +410,17 @@ func (m *Manager) ImportPublicFileToVault(fileID string, key []byte) (*VaultEncr
 			p.Done = total > 0 && done >= total
 		}
 		m.mu.Unlock()
-	})
+	}
+
+	var (
+		vf  *VaultEncryptedFile
+		err error
+	)
+	if rf.MediaKind == "comic" || strings.HasSuffix(strings.ToLower(rf.FileName), ".cbz") {
+		vf, err = m.EncryptCbzToVaultWithProgress(rf.FilePath, rf.Title, rf.PageCount, key, progressCb)
+	} else {
+		vf, err = m.EncryptMp4ToVaultWithProgress(rf.FilePath, rf.Title, key, progressCb)
+	}
 	if err != nil {
 		return nil, err
 	}

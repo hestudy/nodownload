@@ -11,8 +11,9 @@ import (
 type MediaType string
 
 const (
-	MediaTypeMP4  MediaType = "MP4"
-	MediaTypeM3U8 MediaType = "M3U8"
+	MediaTypeMP4   MediaType = "MP4"
+	MediaTypeM3U8  MediaType = "M3U8"
+	MediaTypeComic MediaType = "COMIC"
 )
 
 type TaskStatus string
@@ -38,16 +39,17 @@ const (
 )
 
 type CreateTaskRequest struct {
-	Title        string            `json:"title"`
-	URL          string            `json:"url"`
-	AudioURL     string            `json:"audioUrl,omitempty"`
-	Type         MediaType         `json:"type"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	RawM3u8Text  string            `json:"rawM3u8Text,omitempty"`
-	QualityLabel string            `json:"qualityLabel,omitempty"`
-	TotalBytes   int64             `json:"totalBytes,omitempty"`
-	IsPrivate    bool              `json:"isPrivate,omitempty"`
-	VaultKeyB64  string            `json:"vaultKeyB64,omitempty"`
+	Title         string            `json:"title"`
+	URL           string            `json:"url"`
+	AudioURL      string            `json:"audioUrl,omitempty"`
+	Type          MediaType         `json:"type"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	RawM3u8Text   string            `json:"rawM3u8Text,omitempty"`
+	ComicSpecJSON string            `json:"comicSpecJson,omitempty"`
+	QualityLabel  string            `json:"qualityLabel,omitempty"`
+	TotalBytes    int64             `json:"totalBytes,omitempty"`
+	IsPrivate     bool              `json:"isPrivate,omitempty"`
+	VaultKeyB64   string            `json:"vaultKeyB64,omitempty"`
 }
 
 type CreateTaskResponse struct {
@@ -64,6 +66,7 @@ type RemoteTask struct {
 	Headers           map[string]string `json:"headers,omitempty"`
 	RawM3u8Text       string            `json:"-"`
 	HasRawM3u8        bool              `json:"hasRawM3u8,omitempty"`
+	ComicSpecJSON     string            `json:"comicSpecJson,omitempty"`
 	QualityLabel      string            `json:"qualityLabel,omitempty"`
 	Status            TaskStatus        `json:"status"`
 	Progress          float64           `json:"progress"`
@@ -121,6 +124,8 @@ type RemoteFile struct {
 	Title           string `json:"title"`
 	FileName        string `json:"fileName"`
 	FilePath        string `json:"-"`
+	MediaKind       string `json:"mediaKind,omitempty"`
+	PageCount       int    `json:"pageCount,omitempty"`
 	SizeBytes       int64  `json:"sizeBytes"`
 	DurationMs      int64  `json:"durationMs"`
 	Width           int    `json:"width"`

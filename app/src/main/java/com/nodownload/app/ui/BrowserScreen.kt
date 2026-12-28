@@ -50,6 +50,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -146,6 +147,7 @@ fun BrowserScreen(
     onCheckUpdate: () -> Unit,
     onCopyCurrentUrl: (String) -> Unit,
     onOpenSnifferSheet: () -> Unit,
+    onOpenComicExtractor: () -> Unit = {},
     onOpenTabSwitcher: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenLibrary: () -> Unit
@@ -574,6 +576,37 @@ fun BrowserScreen(
 
                                 // Integrated glowing liquid-glass download droplet pill inside the bottom bar
                                 AnimatedVisibility(
+                                    visible = browserState.hasLoadedPage && !compactForUrlEditing,
+                                    enter = fadeIn(tween(180)) + scaleIn(
+                                        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = 500f),
+                                        initialScale = 0.78f
+                                    ),
+                                    exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.80f)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(41.dp)
+                                            .liquidGlassSurface(
+                                                shape = CircleShape,
+                                                tier = LiquidGlassTier.DROPLET,
+                                                tint = ObsidianColors.Violet.copy(alpha = 0.24f),
+                                                accent = ObsidianColors.VioletSoft,
+                                                borderWidth = 1.dp,
+                                                cornerRadiusHint = 21.dp
+                                            )
+                                            .tactileClickable(pressedScale = 0.92f, haptic = true, onClick = onOpenComicExtractor)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.AutoStories,
+                                            contentDescription = "抓取漫画",
+                                            tint = ObsidianColors.VioletSoft,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+
+                                AnimatedVisibility(
                                     visible = snifferState.items.isNotEmpty() && !compactForUrlEditing,
                                     enter = fadeIn(tween(180)) + scaleIn(
                                         spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = 500f),
@@ -824,6 +857,28 @@ fun BrowserScreen(
                                                 onClick = {
                                                     menuExpanded = false
                                                     onOpenSnifferSheet()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = "抓取漫画 / 图集",
+                                                        color = ObsidianColors.VioletSoft,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Rounded.AutoStories,
+                                                        null,
+                                                        tint = ObsidianColors.VioletSoft,
+                                                        modifier = Modifier.size(17.dp)
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onOpenComicExtractor()
                                                 }
                                             )
                                             HorizontalDivider(

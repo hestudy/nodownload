@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
@@ -74,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.DownloadStatus
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.SpriteSheet
@@ -115,6 +117,10 @@ fun VaultScreen(
     onDelete: (VaultVideo) -> Unit,
     onLock: () -> Unit,
     isDecoyMode: Boolean = false,
+    comics: List<VaultComic> = emptyList(),
+    onOpenVaultComic: ((VaultComic) -> Unit)? = null,
+    onUnhideVaultComic: ((VaultComic) -> Unit)? = null,
+    onDeleteVaultComic: ((VaultComic) -> Unit)? = null,
     remoteConfigured: Boolean = false,
     remoteVaultVideos: List<RemoteVaultVideo> = emptyList(),
     remoteVaultTasks: List<RemoteTask> = emptyList(),
@@ -138,7 +144,9 @@ fun VaultScreen(
     onReauthenticatePin: (() -> Unit)? = null,
     isVideoPlaying: Boolean = false
 ) {
-    val totalBytes = remember(videos) { videos.sumOf { it.sizeBytes } }
+    val totalBytes = remember(videos, comics) {
+        videos.sumOf { it.sizeBytes } + comics.sumOf { it.sizeBytes }
+    }
     val remoteTotalBytes = remember(remoteVaultVideos) { remoteVaultVideos.sumOf { it.sizeBytes } }
     val activeRemoteVaultTasks = remember(remoteVaultTasks) {
         remoteVaultTasks.filter { it.status != DownloadStatus.COMPLETED }
@@ -150,9 +158,11 @@ fun VaultScreen(
         cryptoTasks.associateBy { it.id }
     }
     var vaultTab by remember { mutableIntStateOf(0) }
+    var localMediaTab by remember { mutableIntStateOf(0) } // 0=加密视频, 1=加密漫画
     var previewingId by remember { mutableStateOf<String?>(null) }
     var previewingRemoteId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteVideo by remember { mutableStateOf<VaultVideo?>(null) }
+    var pendingDeleteComic by remember { mutableStateOf<VaultComic?>(null) }
     var pendingDeleteRemoteVideo by remember { mutableStateOf<RemoteVaultVideo?>(null) }
 
     LaunchedEffect(vaultTab) {
@@ -262,7 +272,7 @@ fun VaultScreen(
             if (remoteConfigured) {
                 ObsidianSegmentedControl(
                     items = listOf(
-                        "本机保险箱 (${videos.size})",
+                        "本机保险箱 (${videos.size + comics.size})",
                         "软路由私密库 (${if (isDecoyMode) 0 else remoteVaultVideos.size})"
                     ),
                     selectedIndex = vaultTab,
@@ -534,7 +544,7 @@ fun VaultScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${videos.size} 个加密视频 · ${Formatters.formatBytes(totalBytes)}",
+                            text = "${videos.size} 视频 · ${comics.size} 漫画 · ${Formatters.formatBytes(totalBytes)}",
                             style = ObsidianType.Telemetry,
                             fontSize = 14.sp
                         )
@@ -569,9 +579,46 @@ fun VaultScreen(
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
-            if (videos.isEmpty()) {
+            ObsidianSegmentedControl(
+                items = listOf("加密视频 (${videos.size})", "加密漫画 (${comics.size})"),
+                selectedIndex = localMediaTab,
+                onSelect = { localMediaTab = it }
+            )
+
+            Spacer(Modifier.height(12.dp))
+
+            if (localMediaTab == 1) {
+                if (comics.isEmpty()) {
+                    ObsidianEmptyState(
+                        icon = Icons.Rounded.AutoStories,
+                        title = "私密空间暂无加密漫画",
+                        subtitle = "在漫画抓取弹窗开启「加密存入私密空间」，或在离线漫画库中隐藏入库，支持零明文内存解密阅读",
+                        accent = ObsidianColors.Amber,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(11.dp),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(comics, key = { it.id }) { comic ->
+                            VaultComicCard(
+                                comic = comic,
+                                vaultRepository = vaultRepository,
+                                onOpen = { onOpenVaultComic?.invoke(comic) },
+                                onUnhide = { onUnhideVaultComic?.invoke(comic) },
+                                onRequestDelete = { pendingDeleteComic = comic },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
+                    }
+                }
+            } else if (videos.isEmpty()) {
                 ObsidianEmptyState(
                     icon = Icons.Rounded.Lock,
                     title = "私密空间暂无加密视频",
@@ -630,6 +677,149 @@ fun VaultScreen(
             onConfirm = { onDeleteRemoteVault?.invoke(target) },
             onDismiss = { pendingDeleteRemoteVideo = null }
         )
+    }
+
+    pendingDeleteComic?.let { target ->
+        ObsidianConfirmDialog(
+            title = "彻底删除加密漫画？",
+            message = "将永久销毁密文漫画「${target.title}」(${target.pageCount}P · ${Formatters.formatBytes(target.sizeBytes)})，无法恢复。",
+            confirmText = "彻底删除",
+            onConfirm = { onDeleteVaultComic?.invoke(target) },
+            onDismiss = { pendingDeleteComic = null }
+        )
+    }
+}
+
+@Composable
+private fun VaultComicCard(
+    comic: VaultComic,
+    vaultRepository: VaultRepository,
+    onOpen: () -> Unit,
+    onUnhide: () -> Unit,
+    onRequestDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var menuExpanded by remember(comic.id) { mutableStateOf(false) }
+    val cover by produceState<Bitmap?>(initialValue = null, comic.id) {
+        value = vaultRepository.loadDecryptedComicCover(comic)
+    }
+
+    ObsidianCard(
+        shape = RoundedCornerShape(16.dp),
+        accentBorder = ObsidianColors.Amber.copy(alpha = 0.45f),
+        modifier = modifier
+            .fillMaxWidth()
+            .tactileClickable(pressedScale = 0.965f, onClick = onOpen)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 4f)
+                .background(ObsidianColors.AmberGradient)
+        ) {
+            if (cover != null) {
+                Image(
+                    bitmap = cover!!.asImageBitmap(),
+                    contentDescription = comic.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.AutoStories,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .align(Alignment.Center)
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+            ) {
+                ObsidianBadge(text = "AES-256", color = ObsidianColors.Amber, filled = true, icon = Icons.Rounded.Lock)
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xB8050811))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = "${comic.pageCount}P",
+                    style = ObsidianType.TelemetrySmall,
+                    color = Color.White,
+                    fontSize = 10.5.sp
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = comic.title,
+                    color = ObsidianColors.TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = Formatters.formatBytes(comic.sizeBytes),
+                    style = ObsidianType.TelemetrySmall,
+                    color = ObsidianColors.TextMuted,
+                    fontSize = 10.5.sp
+                )
+            }
+            Box {
+                ObsidianIconButton(
+                    icon = Icons.Rounded.MoreVert,
+                    contentDescription = "加密漫画选项",
+                    size = 30.dp,
+                    iconSize = 16.dp,
+                    tint = ObsidianColors.TextSecondary,
+                    onClick = { menuExpanded = true }
+                )
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = ObsidianColors.SheetSurface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderBright)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("移出并还原 CBZ", color = ObsidianColors.Emerald, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.LockOpen, null, tint = ObsidianColors.Emerald, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onUnhide()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("彻底删除密文", color = ObsidianColors.Danger, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Danger, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestDelete()
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -867,8 +1057,8 @@ private fun RemoteVaultVideoCard(
     var liveProgress by remember(video.id) { mutableStateOf(0f) }
     var previewFailed by remember(video.id) { mutableStateOf(false) }
 
-    LaunchedEffect(isPreviewing, video.id, streamUrl) {
-        if (!isPreviewing) {
+    LaunchedEffect(isPreviewing, video.id, streamUrl, video.isComic) {
+        if (!isPreviewing || video.isComic) {
             liveFrame = null
             liveTimestampMs = 0L
             liveProgress = 0f
@@ -966,8 +1156,8 @@ private fun RemoteVaultVideoCard(
                         .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.55f), CircleShape)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "流式解密播放",
+                        imageVector = if (video.isComic) Icons.Rounded.AutoStories else Icons.Rounded.PlayArrow,
+                        contentDescription = if (video.isComic) "流式解密阅读漫画" else "流式解密播放",
                         tint = Color.White,
                         modifier = Modifier.size(22.dp)
                     )
@@ -1005,6 +1195,7 @@ private fun RemoteVaultVideoCard(
             DarkPillTag(
                 text = when {
                     pullPct != null -> "拉回中 $pullPct%"
+                    video.isComic -> "密文 CBZ"
                     isPreviewing -> "密文实时帧"
                     video.resolutionLabel.isNotBlank() -> "密文 · ${video.resolutionLabel}"
                     else -> "软路由密文"
@@ -1020,7 +1211,14 @@ private fun RemoteVaultVideoCard(
                 video.durationMs > 0L -> video.durationMs / 1000L
                 else -> 0L
             }
-            if (shownSec > 0L || (isPreviewing && activeLive != null)) {
+            if (video.isComic && video.pageCount > 0) {
+                DarkPillTag(
+                    text = "${video.pageCount}P",
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
+                )
+            } else if (shownSec > 0L || (isPreviewing && activeLive != null)) {
                 DarkPillTag(
                     text = Formatters.formatDurationSeconds(shownSec),
                     modifier = Modifier
