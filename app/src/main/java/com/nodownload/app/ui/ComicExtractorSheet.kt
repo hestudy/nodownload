@@ -196,7 +196,9 @@ internal fun ComicExtractorSheetContent(
         mutableStateOf(defaultEnd.coerceAtLeast(1).toString())
     }
     var requestDelayMs by remember { mutableLongStateOf(1500L) }
-    var canvasQuality by remember { mutableDoubleStateOf(0.90) }
+    var preferOriginalImage by remember { mutableStateOf(false) }
+    var canvasFormat by remember { mutableStateOf("jpeg") }
+    var canvasQuality by remember { mutableDoubleStateOf(0.95) }
 
     Column(
         modifier = Modifier
@@ -438,16 +440,31 @@ internal fun ComicExtractorSheetContent(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     SmallChoiceChip(
-                                        label = "高清画质 (92%)",
-                                        selected = canvasQuality >= 0.90,
+                                        label = "无损 PNG",
+                                        selected = canvasFormat == "png",
                                         accent = ObsidianColors.VioletSoft,
-                                        onClick = { canvasQuality = 0.92 }
+                                        onClick = {
+                                            canvasFormat = "png"
+                                            canvasQuality = 1.0
+                                        }
                                     )
                                     SmallChoiceChip(
-                                        label = "体积均衡 (82%)",
-                                        selected = canvasQuality < 0.90,
+                                        label = "超清 95%",
+                                        selected = canvasFormat == "jpeg" && canvasQuality >= 0.90,
                                         accent = ObsidianColors.VioletSoft,
-                                        onClick = { canvasQuality = 0.82 }
+                                        onClick = {
+                                            canvasFormat = "jpeg"
+                                            canvasQuality = 0.95
+                                        }
+                                    )
+                                    SmallChoiceChip(
+                                        label = "体积均衡 85%",
+                                        selected = canvasFormat == "jpeg" && canvasQuality < 0.90,
+                                        accent = ObsidianColors.VioletSoft,
+                                        onClick = {
+                                            canvasFormat = "jpeg"
+                                            canvasQuality = 0.85
+                                        }
                                     )
                                 }
                                 if (scanResult.effectiveCanvasCount > 1) {
@@ -519,6 +536,23 @@ internal fun ComicExtractorSheetContent(
                                         selected = requestDelayMs == 2500L,
                                         accent = ObsidianColors.Emerald,
                                         onClick = { requestDelayMs = 2500L }
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    SmallChoiceChip(
+                                        label = "标准展示图",
+                                        selected = !preferOriginalImage,
+                                        accent = ObsidianColors.Emerald,
+                                        onClick = { preferOriginalImage = false }
+                                    )
+                                    SmallChoiceChip(
+                                        label = "原图优先（失败回退）",
+                                        selected = preferOriginalImage,
+                                        accent = ObsidianColors.Emerald,
+                                        onClick = { preferOriginalImage = true }
                                     )
                                 }
                                 PageRangeRow(
@@ -662,6 +696,7 @@ internal fun ComicExtractorSheetContent(
                                     mode = ComicExtractionMode.CANVAS,
                                     pageUrl = scanResult.pageUrl,
                                     canvasQuality = canvasQuality,
+                                    canvasFormat = canvasFormat,
                                     canvasSelectedIndices = indices,
                                     sourceTabId = activeTabId,
                                     uploadToRemoteAfterPack = sendToRemote
@@ -676,6 +711,7 @@ internal fun ComicExtractorSheetContent(
                                     paginationUrls = gi.paginationUrls,
                                     maxPages = endInclusive.coerceIn(1, 2000),
                                     requestDelayMs = requestDelayMs,
+                                    preferOriginalImage = preferOriginalImage,
                                     sourceTabId = activeTabId
                                 )
                             }
@@ -686,9 +722,11 @@ internal fun ComicExtractorSheetContent(
                                     pageUrl = scanResult.pageUrl,
                                     singleStartPageUrl = scanResult.pageUrl,
                                     singleFirstImageUrl = gs.currentImageUrl,
+                                    singleFirstOriginalImageUrl = gs.currentOriginalImageUrl,
                                     singleNextPageUrl = gs.nextPageUrl,
                                     maxPages = endInclusive.coerceIn(1, 2000),
                                     requestDelayMs = requestDelayMs,
+                                    preferOriginalImage = preferOriginalImage,
                                     sourceTabId = activeTabId
                                 )
                             }

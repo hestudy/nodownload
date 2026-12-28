@@ -28,7 +28,8 @@ data class GallerySingleInfo(
     val currentImageUrl: String?,
     val nextPageUrl: String?,
     val currentPageHint: Int? = null,
-    val totalPagesHint: Int? = null
+    val totalPagesHint: Int? = null,
+    val currentOriginalImageUrl: String? = null
 )
 
 data class ComicScanResult(
@@ -102,12 +103,14 @@ data class ComicScanResult(
             val gallerySingle = if (gallerySingleObj != null) {
                 val curImg = gallerySingleObj.optString("currentImageUrl").takeIf { it.isNotBlank() && it != "null" }
                 val nextUrl = gallerySingleObj.optString("nextPageUrl").takeIf { it.isNotBlank() && it != "null" }
+                val curOrig = gallerySingleObj.optString("currentOriginalImageUrl").takeIf { it.isNotBlank() && it != "null" }
                 if (curImg != null || nextUrl != null) {
                     GallerySingleInfo(
                         currentImageUrl = curImg,
                         nextPageUrl = nextUrl,
                         currentPageHint = gallerySingleObj.optInt("currentPageHint", -1).takeIf { it > 0 },
-                        totalPagesHint = gallerySingleObj.optInt("totalPagesHint", -1).takeIf { it > 0 }
+                        totalPagesHint = gallerySingleObj.optInt("totalPagesHint", -1).takeIf { it > 0 },
+                        currentOriginalImageUrl = curOrig
                     )
                 } else null
             } else null
@@ -148,10 +151,13 @@ data class ComicDownloadSpec(
     val paginationUrls: List<String> = emptyList(),
     val singleStartPageUrl: String? = null,
     val singleFirstImageUrl: String? = null,
+    val singleFirstOriginalImageUrl: String? = null,
     val singleNextPageUrl: String? = null,
     val maxPages: Int = 500,
     val requestDelayMs: Long = 1500L,
-    val canvasQuality: Double = 0.90,
+    val preferOriginalImage: Boolean = false,
+    val canvasQuality: Double = 0.95,
+    val canvasFormat: String = "jpeg",
     val canvasSelectedIndices: List<Int> = emptyList(),
     val sourceTabId: String? = null,
     val uploadToRemoteAfterPack: Boolean = false
@@ -164,10 +170,13 @@ data class ComicDownloadSpec(
         put("paginationUrls", JSONArray(paginationUrls))
         put("singleStartPageUrl", singleStartPageUrl ?: JSONObject.NULL)
         put("singleFirstImageUrl", singleFirstImageUrl ?: JSONObject.NULL)
+        put("singleFirstOriginalImageUrl", singleFirstOriginalImageUrl ?: JSONObject.NULL)
         put("singleNextPageUrl", singleNextPageUrl ?: JSONObject.NULL)
         put("maxPages", maxPages)
         put("requestDelayMs", requestDelayMs)
+        put("preferOriginalImage", preferOriginalImage)
         put("canvasQuality", canvasQuality)
+        put("canvasFormat", canvasFormat)
         put("canvasSelectedIndices", JSONArray(canvasSelectedIndices))
         put("sourceTabId", sourceTabId ?: JSONObject.NULL)
         put("uploadToRemoteAfterPack", uploadToRemoteAfterPack)
@@ -193,6 +202,7 @@ data class ComicDownloadSpec(
                     }
                 }
             }
+            val fmt = o.optString("canvasFormat", "jpeg").lowercase().takeIf { it in setOf("jpeg", "png", "webp") } ?: "jpeg"
             return ComicDownloadSpec(
                 mode = runCatching { ComicExtractionMode.valueOf(o.getString("mode")) }
                     .getOrDefault(ComicExtractionMode.WEBTOON),
@@ -202,10 +212,13 @@ data class ComicDownloadSpec(
                 paginationUrls = strList("paginationUrls"),
                 singleStartPageUrl = o.optString("singleStartPageUrl").takeIf { it.isNotBlank() && it != "null" },
                 singleFirstImageUrl = o.optString("singleFirstImageUrl").takeIf { it.isNotBlank() && it != "null" },
+                singleFirstOriginalImageUrl = o.optString("singleFirstOriginalImageUrl").takeIf { it.isNotBlank() && it != "null" },
                 singleNextPageUrl = o.optString("singleNextPageUrl").takeIf { it.isNotBlank() && it != "null" },
                 maxPages = o.optInt("maxPages", 500).coerceIn(1, 2000),
                 requestDelayMs = o.optLong("requestDelayMs", 1500L).coerceIn(0L, 10_000L),
-                canvasQuality = o.optDouble("canvasQuality", 0.90).coerceIn(0.5, 0.98),
+                preferOriginalImage = o.optBoolean("preferOriginalImage", false),
+                canvasQuality = o.optDouble("canvasQuality", 0.95).coerceIn(0.5, 1.0),
+                canvasFormat = fmt,
                 canvasSelectedIndices = intList("canvasSelectedIndices"),
                 sourceTabId = o.optString("sourceTabId").takeIf { it.isNotBlank() && it != "null" },
                 uploadToRemoteAfterPack = o.optBoolean("uploadToRemoteAfterPack", false)

@@ -14,9 +14,10 @@ type ParsedGalleryIndexPage struct {
 }
 
 type ParsedViewerPage struct {
-	ImageURL    string
-	NextPageURL string
-	ReloadToken string
+	ImageURL         string
+	NextPageURL      string
+	ReloadToken      string
+	OriginalImageURL string
 }
 
 var (
@@ -27,8 +28,9 @@ var (
 	imgTagRe             = regexp.MustCompile(`(?i)<img\b([^>]+)>`)
 	anchorTagRe          = regexp.MustCompile(`(?i)<a\b([^>]+)>`)
 	attrRe               = regexp.MustCompile(`([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	ehReloadTokenRe      = regexp.MustCompile(`(?i)return\s+nl\(\s*['"]([^'"]+)['"]\s*\)`)
-	wrappingAnchorImgRe  = regexp.MustCompile(`(?is)<a\b([^>]*)>\s*<img\b([^>]*)>\s*</a>`)
+	ehReloadTokenRe     = regexp.MustCompile(`(?i)return\s+nl\(\s*['"]([^'"]+)['"]\s*\)`)
+	ehFullImgLinkRe     = regexp.MustCompile(`(?i)<a\b[^>]*href=["']([^"']*fullimg(?:\.php)?[^"']*)["']`)
+	wrappingAnchorImgRe = regexp.MustCompile(`(?is)<a\b([^>]*)>\s*<img\b([^>]*)>\s*</a>`)
 	adOrIconURLRe        = regexp.MustCompile(`(?i)(logo|avatar|icon|favicon|banner|advert|loading|spacer|blank|pixel|1x1|509\.gif|ehgt\.org/g/)`)
 	digitsOnlyRe         = regexp.MustCompile(`\d+`)
 )
@@ -126,6 +128,10 @@ func ParseViewerPage(body, baseURL string) ParsedViewerPage {
 	if m := ehReloadTokenRe.FindStringSubmatch(body); len(m) > 1 {
 		reloadToken = strings.TrimSpace(m[1])
 	}
+	originalImageURL := ""
+	if m := ehFullImgLinkRe.FindStringSubmatch(body); len(m) > 1 {
+		originalImageURL = ResolveURL(baseURL, html.UnescapeString(m[1]))
+	}
 
 	bestImage := ""
 	bestImageScore := -1
@@ -221,9 +227,10 @@ func ParseViewerPage(body, baseURL string) ParsedViewerPage {
 	}
 
 	return ParsedViewerPage{
-		ImageURL:    bestImage,
-		NextPageURL: nextPageURL,
-		ReloadToken: reloadToken,
+		ImageURL:         bestImage,
+		NextPageURL:      nextPageURL,
+		ReloadToken:      reloadToken,
+		OriginalImageURL: originalImageURL,
 	}
 }
 

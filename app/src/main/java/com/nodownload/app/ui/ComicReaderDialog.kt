@@ -2,6 +2,8 @@ package com.nodownload.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
 import android.util.Log
 import android.util.LruCache
 import androidx.activity.compose.BackHandler
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -60,10 +63,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -130,10 +138,20 @@ internal fun ComicReaderContent(
     var openError by remember { mutableStateOf<String?>(null) }
     var pageSource by remember { mutableStateOf<CbzPageSource?>(null) }
 
-    // Memory-bounded bitmap cache (~10 decoded comic pages max)
+    // Memory-bounded bitmap cache (KB-sized) so high-resolution / tiled comic pages stay crisp without OOM
     val bitmapCache = remember(filePath, title) {
-        object : LruCache<Int, Bitmap>(10) {}
+        val maxCacheKb = (Runtime.getRuntime().maxMemory() / 1024L / 6L).toInt().coerceIn(24 * 1024, 96 * 1024)
+        object : LruCache<Int, DecodedComicPage>(maxCacheKb) {
+            override fun sizeOf(key: Int, value: DecodedComicPage): Int =
+                (value.totalByteCount / 1024).coerceAtLeast(1)
+        }
     }
+
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val screenWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() }.coerceAtLeast(1080)
+    val webtoonMaxDecodeWidth = maxOf((screenWidthPx * 1.5f).roundToInt(), 2160).coerceAtMost(3200)
+    val pagerMaxDecodeWidth = maxOf(screenWidthPx * 2, 2560).coerceAtMost(3840)
 
     LaunchedEffect(filePath, isEncryptedVault, customPageSourceFactory) {
         openError = null
@@ -269,6 +287,7 @@ internal fun ComicReaderContent(
                             pageSource = pageSource!!,
                             pageIndex = pageIdx,
                             cache = bitmapCache,
+                            maxDecodeWidth = webtoonMaxDecodeWidth,
                             contentScale = ContentScale.FillWidth,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -287,6 +306,7 @@ internal fun ComicReaderContent(
                         pageSource = pageSource!!,
                         pageIndex = pageIdx,
                         cache = bitmapCache,
+                        maxDecodeWidth = pagerMaxDecodeWidth,
                         onTapZone = { zone ->
                             when (zone) {
                                 TapZone.CENTER -> showHud = !showHud
@@ -465,7 +485,8 @@ private enum class TapZone { LEFT, CENTER, RIGHT }
 private fun ZoomablePagerPage(
     pageSource: CbzPageSource,
     pageIndex: Int,
-    cache: LruCache<Int, Bitmap>,
+    cache: LruCache<Int, DecodedComicPage>,
+    maxDecodeWidth: Int,
     onTapZone: (TapZone) -> Unit
 ) {
     var scale by remember(pageIndex) { mutableFloatStateOf(1f) }
@@ -508,6 +529,7 @@ private fun ZoomablePagerPage(
             pageSource = pageSource,
             pageIndex = pageIndex,
             cache = cache,
+            maxDecodeWidth = maxDecodeWidth,
             contentScale = ContentScale.Fit,
             modifier = Modifier
                 .fillMaxSize()
@@ -525,20 +547,26 @@ private fun ZoomablePagerPage(
 private fun ComicPageBitmapView(
     pageSource: CbzPageSource,
     pageIndex: Int,
-    cache: LruCache<Int, Bitmap>,
+    cache: LruCache<Int, DecodedComicPage>,
+    maxDecodeWidth: Int,
     contentScale: ContentScale,
     modifier: Modifier = Modifier
 ) {
-    val bitmap by produceState<Bitmap?>(initialValue = cache.get(pageIndex), pageSource, pageIndex) {
+    val decodedPage by produceState<DecodedComicPage?>(
+        initialValue = cache.get(pageIndex),
+        pageSource,
+        pageIndex,
+        maxDecodeWidth
+    ) {
         val cached = cache.get(pageIndex)
-        if (cached != null) {
+        if (cached != null && cached.decodedWidth >= minOf(cached.sourceWidth, maxDecodeWidth)) {
             value = cached
             return@produceState
         }
         val decoded = withContext(Dispatchers.IO) {
             runCatching {
                 val raw = pageSource.readPageBytes(pageIndex)
-                decodeSampledBitmap(raw, maxWidth = 1600, maxHeight = 3200)
+                decodeComicPage(raw, maxWidth = maxDecodeWidth)
             }.onFailure { err ->
                 Log.e("ComicReader", "Failed to decode page $pageIndex", err)
             }.getOrNull()
@@ -549,14 +577,54 @@ private fun ComicPageBitmapView(
         }
     }
 
-    val bmp = bitmap
-    if (bmp != null) {
-        Image(
-            bitmap = bmp.asImageBitmap(),
-            contentDescription = "第 ${pageIndex + 1} 页",
-            contentScale = contentScale,
-            modifier = modifier
-        )
+    val page = decodedPage
+    if (page != null && page.tiles.isNotEmpty()) {
+        if (page.tiles.size == 1) {
+            Image(
+                bitmap = page.primaryBitmap.asImageBitmap(),
+                contentDescription = "第 ${pageIndex + 1} 页",
+                contentScale = contentScale,
+                filterQuality = FilterQuality.High,
+                modifier = modifier
+            )
+        } else if (contentScale == ContentScale.FillWidth) {
+            Column(
+                modifier = modifier.semantics {
+                    contentDescription = "第 ${pageIndex + 1} 页"
+                }
+            ) {
+                page.tiles.forEach { tile ->
+                    Image(
+                        bitmap = tile.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.FillWidth,
+                        filterQuality = FilterQuality.High,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        } else {
+            val ratio = (page.decodedWidth.toFloat() / page.decodedHeight.coerceAtLeast(1).toFloat())
+                .coerceIn(0.05f, 20f)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = modifier.semantics {
+                    contentDescription = "第 ${pageIndex + 1} 页"
+                }
+            ) {
+                Column(modifier = Modifier.aspectRatio(ratio)) {
+                    page.tiles.forEach { tile ->
+                        Image(
+                            bitmap = tile.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.FillWidth,
+                            filterQuality = FilterQuality.High,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
     } else {
         Box(
             contentAlignment = Alignment.Center,
@@ -584,16 +652,153 @@ private fun ComicPageBitmapView(
     }
 }
 
+internal data class DecodedComicPage(
+    val tiles: List<Bitmap>,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val decodedWidth: Int,
+    val decodedHeight: Int
+) {
+    val totalByteCount: Int = tiles.sumOf { it.allocationByteCount }
+    val primaryBitmap: Bitmap get() = tiles.first()
+}
+
+internal fun decodeComicPage(
+    bytes: ByteArray,
+    maxWidth: Int = 2560,
+    maxTileHeight: Int = 2048,
+    maxTextureHeight: Int = 4096
+): DecodedComicPage? {
+    val safeMaxWidth = maxWidth.coerceAtLeast(256)
+    val safeTileHeight = maxTileHeight.coerceIn(512, maxTextureHeight)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val srcW = bounds.outWidth
+    val srcH = bounds.outHeight
+    if (srcW <= 0 || srcH <= 0) {
+        val fallback = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        return DecodedComicPage(
+            tiles = listOf(fallback),
+            sourceWidth = fallback.width,
+            sourceHeight = fallback.height,
+            decodedWidth = fallback.width,
+            decodedHeight = fallback.height
+        )
+    }
+
+    // Tall webtoon/strip images: slice vertically with BitmapRegionDecoder so width stays 100% sharp
+    // instead of collapsing to 1/2 or 1/4 width due to height exceeding GPU texture limits.
+    if (srcH > safeTileHeight && (srcH > maxTextureHeight || srcH >= srcW * 2)) {
+        val tiled = decodeVerticalTiles(bytes, srcW, srcH, safeMaxWidth, safeTileHeight)
+        if (tiled != null) {
+            return tiled
+        }
+    }
+
+    val bmp = decodeSampledBitmap(bytes, maxWidth = safeMaxWidth, maxHeight = maxTextureHeight) ?: return null
+    return DecodedComicPage(
+        tiles = listOf(bmp),
+        sourceWidth = srcW,
+        sourceHeight = srcH,
+        decodedWidth = bmp.width,
+        decodedHeight = bmp.height
+    )
+}
+
+private fun decodeVerticalTiles(
+    bytes: ByteArray,
+    srcW: Int,
+    srcH: Int,
+    maxWidth: Int,
+    maxTileHeight: Int
+): DecodedComicPage? {
+    val decoder = runCatching {
+        @Suppress("DEPRECATION")
+        BitmapRegionDecoder.newInstance(bytes, 0, bytes.size, false)
+    }.getOrNull() ?: return null
+
+    val tiles = ArrayList<Bitmap>()
+    return try {
+        var sample = 1
+        while ((srcW / (sample * 2)) >= maxWidth) {
+            sample *= 2
+        }
+        val sliceSrcHeight = (maxTileHeight * sample).coerceAtLeast(1024)
+        var top = 0
+        var totalDecodedH = 0
+        var decodedW = 0
+
+        while (top < srcH) {
+            val bottom = minOf(top + sliceSrcHeight, srcH)
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val rawTile = decoder.decodeRegion(Rect(0, top, srcW, bottom), opts)
+                ?: throw IllegalStateException("Region decode returned null for rect 0..$srcW, $top..$bottom")
+            val finalTile = if (rawTile.width > maxWidth) {
+                val targetH = ((rawTile.height.toLong() * maxWidth.toLong()) / rawTile.width.coerceAtLeast(1))
+                    .toInt()
+                    .coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(rawTile, maxWidth, targetH, true)
+                if (scaled !== rawTile) rawTile.recycle()
+                scaled
+            } else {
+                rawTile
+            }
+            tiles.add(finalTile)
+            decodedW = maxOf(decodedW, finalTile.width)
+            totalDecodedH += finalTile.height
+            top = bottom
+        }
+        if (tiles.isEmpty()) return null
+        DecodedComicPage(
+            tiles = tiles,
+            sourceWidth = srcW,
+            sourceHeight = srcH,
+            decodedWidth = decodedW,
+            decodedHeight = totalDecodedH
+        )
+    } catch (_: Throwable) {
+        tiles.forEach { if (!it.isRecycled) it.recycle() }
+        null
+    } finally {
+        runCatching { decoder.recycle() }
+    }
+}
+
 internal fun decodeSampledBitmap(bytes: ByteArray, maxWidth: Int, maxHeight: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     }
+    // Conservative power-of-2 sampling: never drop below maxWidth/maxHeight via coarse inSampleSize;
+    // perform exact bilinear-filtered downscaling only if the decoded bitmap still exceeds bounds.
     var sample = 1
-    while ((bounds.outWidth / sample) > maxWidth || (bounds.outHeight / sample) > maxHeight) {
+    while ((bounds.outWidth / (sample * 2)) >= maxWidth && (bounds.outHeight / (sample * 2)) >= maxHeight) {
         sample *= 2
     }
-    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    while ((bounds.outWidth / (sample * 2)) >= maxWidth * 2 || (bounds.outHeight / (sample * 2)) >= maxHeight * 2) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+    if (decoded.width <= maxWidth && decoded.height <= maxHeight) {
+        return decoded
+    }
+    val scale = minOf(
+        maxWidth.toFloat() / decoded.width.coerceAtLeast(1).toFloat(),
+        maxHeight.toFloat() / decoded.height.coerceAtLeast(1).toFloat()
+    )
+    val targetW = (decoded.width * scale).roundToInt().coerceAtLeast(1)
+    val targetH = (decoded.height * scale).roundToInt().coerceAtLeast(1)
+    val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+    if (scaled !== decoded) {
+        decoded.recycle()
+    }
+    return scaled
 }

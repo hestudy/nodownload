@@ -17,6 +17,7 @@
     "data-cfsrc"
   ];
   const PLACEHOLDER_RE = /(blank|spacer|loading|placeholder|transparent|pixel|1x1|grey|gray|default_cover)\.(gif|png|jpg|svg)/i;
+  const SVG_URL_RE = /\.svg(?:$|[?#])/i;
   const AD_HINT_RE = /(ad[-_]?banner|advert|sponsor|logo|avatar|icon|emoji|badge|favicon|gravatar|qrcode|qr[-_]?code)/i;
 
   let port = null;
@@ -135,13 +136,13 @@
     for (const attr of LAZY_ATTRS) {
       const val = img.getAttribute(attr);
       const resolved = resolveUrl(val);
-      if (resolved && !PLACEHOLDER_RE.test(resolved)) return resolved;
+      if (resolved && !PLACEHOLDER_RE.test(resolved) && !SVG_URL_RE.test(resolved)) return resolved;
     }
     const srcsetUrl = pickLargestSrcset(img.getAttribute("data-srcset") || img.getAttribute("srcset"));
-    if (srcsetUrl && !PLACEHOLDER_RE.test(srcsetUrl)) return srcsetUrl;
+    if (srcsetUrl && !PLACEHOLDER_RE.test(srcsetUrl) && !SVG_URL_RE.test(srcsetUrl)) return srcsetUrl;
 
     const current = resolveUrl(img.currentSrc || img.getAttribute("src") || img.src);
-    if (current && !PLACEHOLDER_RE.test(current)) return current;
+    if (current && !PLACEHOLDER_RE.test(current) && !SVG_URL_RE.test(current)) return current;
     return "";
   }
 
@@ -384,12 +385,15 @@
           totalPagesHint = parseInt(m[2], 10);
         }
       }
+      const origEl = document.querySelector('#i7 a[href*="fullimg"], a[href*="fullimg"]');
+      const currentOriginalImageUrl = origEl ? (resolveUrl(origEl.getAttribute("href")) || null) : null;
       if (imgUrl) {
         return {
           currentImageUrl: imgUrl,
           nextPageUrl: nextUrl && nextUrl !== location.href ? nextUrl : null,
           currentPageHint,
-          totalPagesHint
+          totalPagesHint,
+          currentOriginalImageUrl
         };
       }
     }
@@ -570,16 +574,33 @@
     return null;
   }
 
-  function exportImageViaCanvas(img, quality) {
+  function exportCanvasData(canvas, format, quality) {
+    const reqFormat = String(format || "jpeg").toLowerCase();
+    let dataUrl = "";
+    if (reqFormat === "png") {
+      dataUrl = canvas.toDataURL("image/png");
+    } else if (reqFormat === "webp") {
+      dataUrl = canvas.toDataURL("image/webp", quality);
+    } else {
+      dataUrl = canvas.toDataURL("image/jpeg", quality);
+    }
+    const comma = dataUrl.indexOf(",");
+    if (comma <= 0) return null;
+    const header = dataUrl.slice(0, comma).toLowerCase();
+    let mimeType = "image/jpeg";
+    if (header.includes("image/png")) mimeType = "image/png";
+    else if (header.includes("image/webp")) mimeType = "image/webp";
+    return { base64Data: dataUrl.slice(comma + 1), mimeType };
+  }
+
+  function exportImageViaCanvas(img, format, quality) {
     try {
       const c = document.createElement("canvas");
       c.width = img.naturalWidth;
       c.height = img.naturalHeight;
       const ctx = c.getContext("2d");
       ctx.drawImage(img, 0, 0);
-      const dataUrl = c.toDataURL("image/jpeg", quality);
-      const comma = dataUrl.indexOf(",");
-      return comma > 0 ? dataUrl.slice(comma + 1) : null;
+      return exportCanvasData(c, format, quality);
     } catch (e) {
       return null;
     }
@@ -587,7 +608,8 @@
 
   async function performCanvasCapture(msg) {
     const captureId = msg.captureId;
-    const quality = typeof msg.quality === "number" ? Math.min(0.98, Math.max(0.5, msg.quality)) : 0.9;
+    const format = typeof msg.format === "string" ? msg.format.toLowerCase() : "jpeg";
+    const quality = typeof msg.quality === "number" ? Math.min(1.0, Math.max(0.5, msg.quality)) : 0.95;
     activeCaptureId = captureId;
     captureCancelled = false;
 
@@ -637,10 +659,10 @@
 
         if (ready && ready.kind === "canvas") {
           try {
-            const dataUrl = ready.el.toDataURL("image/jpeg", quality);
-            const comma = dataUrl.indexOf(",");
-            if (comma > 0) {
-              base64Data = dataUrl.slice(comma + 1);
+            const exported = exportCanvasData(ready.el, format, quality);
+            if (exported) {
+              base64Data = exported.base64Data;
+              mimeType = exported.mimeType;
             }
           } catch (e) {
             // Tainted cross-origin canvas -> fall back to associated img URL if present
@@ -648,9 +670,14 @@
             if (assocImg) fallbackUrl = extractImgUrl(assocImg) || null;
           }
         } else if (ready && ready.kind === "img") {
-          base64Data = exportImageViaCanvas(ready.el, quality);
-          if (!base64Data) {
-            fallbackUrl = extractImgUrl(ready.el) || null;
+          // Non-scrambled <img> panel: prefer direct original URL to avoid lossy canvas re-encoding
+          fallbackUrl = extractImgUrl(ready.el) || null;
+          if (!fallbackUrl) {
+            const exported = exportImageViaCanvas(ready.el, format, quality);
+            if (exported) {
+              base64Data = exported.base64Data;
+              mimeType = exported.mimeType;
+            }
           }
         }
 

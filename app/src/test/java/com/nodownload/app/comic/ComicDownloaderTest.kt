@@ -266,7 +266,9 @@ class ComicDownloaderTest {
             paginationUrls = listOf("https://e-hentai.org/g/1/abc/?p=1"),
             maxPages = 80,
             requestDelayMs = 2500L,
-            canvasQuality = 0.92,
+            preferOriginalImage = true,
+            canvasQuality = 1.0,
+            canvasFormat = "png",
             canvasSelectedIndices = listOf(0, 1, 2),
             sourceTabId = "tab-42"
         )
@@ -292,5 +294,66 @@ class ComicDownloaderTest {
         assertEquals(ComicExtractionMode.CANVAS, scan.recommendedMode)
         assertEquals(12, scan.canvasCount)
         assertEquals("sid=xyz", scan.headers["Cookie"])
+    }
+
+    @Test
+    fun galleryPreferOriginalDownloadsOriginalPngAndFallsBackWhenQuotaBlocked() = runTest {
+        val base = "https://eh.local"
+        val origP1 = fakePng(88)
+        val stdP2 = fakeJpeg(99)
+
+        val client = mockClient { req ->
+            val path = req.url.encodedPath
+            when {
+                path == "/s/h1/200-1" -> {
+                    val html = """
+                        <html><body>
+                          <img id="img" src="$base/std/1.jpg" />
+                          <div id="i7"><a href="$base/fullimg.php?p=1">Download original</a></div>
+                        </body></html>
+                    """.trimIndent()
+                    resp(req, 200, "text/html", html.toByteArray())
+                }
+                path == "/s/h2/200-2" -> {
+                    val html = """
+                        <html><body>
+                          <img id="img" src="$base/std/2.jpg" />
+                          <div id="i7"><a href="$base/fullimg.php?p=2">Download original</a></div>
+                        </body></html>
+                    """.trimIndent()
+                    resp(req, 200, "text/html", html.toByteArray())
+                }
+                path == "/fullimg.php" && req.url.queryParameter("p") == "1" ->
+                    resp(req, 200, "image/png", origP1)
+                path == "/fullimg.php" && req.url.queryParameter("p") == "2" ->
+                    resp(req, 403, "text/html", "<html>quota exceeded</html>".toByteArray())
+                path == "/std/2.jpg" ->
+                    resp(req, 200, "image/jpeg", stdP2)
+                else -> resp(req, 404, "text/plain", "Not Found".toByteArray())
+            }
+        }
+
+        val spec = ComicDownloadSpec(
+            mode = ComicExtractionMode.GALLERY_INDEX,
+            pageUrl = "$base/g/200/tok/",
+            viewerUrls = listOf("$base/s/h1/200-1", "$base/s/h2/200-2"),
+            maxPages = 10,
+            requestDelayMs = 5L,
+            preferOriginalImage = true
+        )
+        val result = ComicDownloader(client).download(
+            title = "原图优先测试",
+            spec = spec,
+            headers = emptyMap(),
+            workDir = tempFolder.newFolder("orig_pref_work"),
+            onProgress = {}
+        )
+
+        assertEquals(2, result.pageCount)
+        CbzArchive.openPlain(result.cbzFile).use { src ->
+            assertEquals(listOf("0001.png", "0002.jpg"), src.pageNames)
+            assertArrayEquals(origP1, src.readPageBytes(0))
+            assertArrayEquals(stdP2, src.readPageBytes(1))
+        }
     }
 }

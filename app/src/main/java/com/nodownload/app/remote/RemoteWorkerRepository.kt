@@ -35,7 +35,8 @@ data class LocalFallbackPayload(
     val media: DetectedMedia,
     val overrideUrl: String?,
     val audioUrl: String?,
-    val qualityLabel: String?
+    val qualityLabel: String?,
+    val comicSpecJson: String? = null
 )
 
 class RemoteWorkerRepository(
@@ -228,6 +229,7 @@ class RemoteWorkerRepository(
         }
 
         return try {
+            val specJson = spec.toJson()
             val res = client.submitComicTask(
                 baseUrl = s.normalizedBaseUrl(),
                 token = s.token,
@@ -237,8 +239,23 @@ class RemoteWorkerRepository(
                 isPrivate = isPrivate,
                 vaultKeyB64 = keyB64
             )
-            if (res.task != null && !isPrivate) {
-                refreshTasksAsync()
+            res.task?.let { t ->
+                fallbackCache[t.id] = LocalFallbackPayload(
+                    media = DetectedMedia(
+                        url = spec.pageUrl,
+                        type = com.nodownload.app.sniffer.MediaType.COMIC,
+                        pageUrl = spec.pageUrl,
+                        pageTitle = title.ifBlank { "未命名漫画" },
+                        headers = headers
+                    ),
+                    overrideUrl = null,
+                    audioUrl = null,
+                    qualityLabel = spec.mode.displayLabel,
+                    comicSpecJson = specJson
+                )
+                if (!isPrivate) {
+                    refreshTasksAsync()
+                }
             }
             res
         } finally {
@@ -700,7 +717,8 @@ class RemoteWorkerRepository(
                 ),
                 overrideUrl = null,
                 audioUrl = full.audioUrl,
-                qualityLabel = full.qualityLabel
+                qualityLabel = full.qualityLabel,
+                comicSpecJson = full.comicSpecJson ?: task.comicSpecJson
             )
         }
     }

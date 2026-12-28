@@ -27,16 +27,17 @@ class RemoteWorkerClient(
     baseClient: OkHttpClient
 ) {
     private val client: OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    // Long-running router-side encryption (large files on USB storage) needs an extended read timeout
+    // Long-running router-side encryption and large CBZ uploads over Mesh/USB storage need extended read & write timeouts
     private val longOpClient: OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.MINUTES)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.MINUTES)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     suspend fun checkHealth(baseUrl: String, token: String): Result<RemoteHealth> =
@@ -173,6 +174,9 @@ class RemoteWorkerClient(
             }
             executeJson(reqBuilder.build(), httpClient = longOpClient)
             Unit
+        }.recoverCatching { err ->
+            if (err is RemoteApiException) throw err
+            throw IOException(formatFriendlyError(err), err)
         }
     }
 
@@ -469,6 +473,10 @@ class RemoteWorkerClient(
 
         fun formatFriendlyError(err: Throwable): String = when (err) {
             is RemoteApiException -> err.message
+            is java.net.SocketTimeoutException -> {
+                val detail = err.message?.takeIf { it.isNotBlank() } ?: "timeout"
+                "软路由传输超时（$detail），请检查网络或软路由磁盘负载"
+            }
             else -> err.message?.takeIf { it.isNotBlank() } ?: "连接软路由失败"
         }
     }

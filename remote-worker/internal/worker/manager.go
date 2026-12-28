@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,7 +28,7 @@ import (
 )
 
 const (
-	Version              = "1.9.0"
+	Version              = "1.9.1"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -91,10 +92,18 @@ func NewManager(cfg Config) (*Manager, error) {
 		client = &http.Client{
 			Timeout: 0, // per-request timeouts handled via Transport + context
 			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:   20 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				ForceAttemptHTTP2:     true,
 				MaxIdleConns:          32,
 				MaxIdleConnsPerHost:   12,
 				IdleConnTimeout:       60 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
+				TLSHandshakeTimeout:   15 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+				ResponseHeaderTimeout: 45 * time.Second,
 			},
 		}
 	}

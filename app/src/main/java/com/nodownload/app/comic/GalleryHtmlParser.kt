@@ -10,7 +10,8 @@ data class ParsedGalleryIndexPage(
 data class ParsedViewerPage(
     val imageUrl: String?,
     val nextPageUrl: String?,
-    val reloadToken: String? = null
+    val reloadToken: String? = null,
+    val originalImageUrl: String? = null
 )
 
 /**
@@ -54,6 +55,10 @@ object GalleryHtmlParser {
     private val WRAPPING_ANCHOR_FOR_IMG_RE = Regex(
         """<a\b([^>]*)>\s*<img\b([^>]*)>\s*</a>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val EH_FULLIMG_LINK_RE = Regex(
+        """<a\b[^>]*href=["']([^"']*fullimg(?:\.php)?[^"']*)["']""",
+        RegexOption.IGNORE_CASE
     )
     private val AD_OR_ICON_URL_RE = Regex(
         """(logo|avatar|icon|favicon|banner|advert|loading|spacer|blank|pixel|1x1|509\.gif|ehgt\.org/g/)""",
@@ -116,6 +121,10 @@ object GalleryHtmlParser {
 
     fun parseViewerPage(html: String, baseUrl: String): ParsedViewerPage {
         val reloadToken = EH_RELOAD_TOKEN_RE.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        val originalImageUrl = EH_FULLIMG_LINK_RE.find(html)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.let { resolveUrl(baseUrl, unescapeHtml(it)) }
 
         // 1. E-Hentai style: <img id="img" src="..."> + <a id="next" href="...">
         var bestImageUrl: String? = null
@@ -199,7 +208,8 @@ object GalleryHtmlParser {
         return ParsedViewerPage(
             imageUrl = bestImageUrl,
             nextPageUrl = nextPageUrl,
-            reloadToken = reloadToken
+            reloadToken = reloadToken,
+            originalImageUrl = originalImageUrl
         )
     }
 

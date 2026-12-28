@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nodownload/remote-worker/internal/m3u8"
 )
 
 type Mode string
@@ -26,16 +30,18 @@ const (
 )
 
 type Spec struct {
-	Mode                Mode     `json:"mode"`
-	PageURL             string   `json:"pageUrl"`
-	ImageURLs           []string `json:"imageUrls,omitempty"`
-	ViewerURLs          []string `json:"viewerUrls,omitempty"`
-	PaginationURLs      []string `json:"paginationUrls,omitempty"`
-	SingleStartPageURL  string   `json:"singleStartPageUrl,omitempty"`
-	SingleFirstImageURL string   `json:"singleFirstImageUrl,omitempty"`
-	SingleNextPageURL   string   `json:"singleNextPageUrl,omitempty"`
-	MaxPages            int      `json:"maxPages,omitempty"`
-	RequestDelayMs      int64    `json:"requestDelayMs,omitempty"`
+	Mode                        Mode     `json:"mode"`
+	PageURL                     string   `json:"pageUrl"`
+	ImageURLs                   []string `json:"imageUrls,omitempty"`
+	ViewerURLs                  []string `json:"viewerUrls,omitempty"`
+	PaginationURLs              []string `json:"paginationUrls,omitempty"`
+	SingleStartPageURL          string   `json:"singleStartPageUrl,omitempty"`
+	SingleFirstImageURL         string   `json:"singleFirstImageUrl,omitempty"`
+	SingleFirstOriginalImageURL string   `json:"singleFirstOriginalImageUrl,omitempty"`
+	SingleNextPageURL           string   `json:"singleNextPageUrl,omitempty"`
+	MaxPages                    int      `json:"maxPages,omitempty"`
+	RequestDelayMs              int64    `json:"requestDelayMs,omitempty"`
+	PreferOriginalImage         bool     `json:"preferOriginalImage,omitempty"`
 }
 
 type DownloadProgress struct {
@@ -215,7 +221,7 @@ func (d *Downloader) downloadWebtoon(
 			case <-ctx.Done():
 				return
 			}
-			data, err := d.fetchImageWithRetry(ctx, u, headers)
+			data, err := d.fetchImageWithRetry(ctx, u, spec.PageURL, headers)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 					return
@@ -307,7 +313,7 @@ func (d *Downloader) downloadGalleryIndex(
 			if err := sleepCtx(ctx, time.Duration(spec.RequestDelayMs)*time.Millisecond); err != nil {
 				return err
 			}
-			htmlStr, err := d.fetchTextWithRetry(ctx, nextIdxURL, headers)
+			htmlStr, err := d.fetchTextWithRetry(ctx, nextIdxURL, spec.PageURL, headers)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -375,7 +381,7 @@ func (d *Downloader) downloadGalleryIndex(
 		}
 
 		viewerHeaders := headersWithReferer(headers, spec.PageURL)
-		htmlStr, err := d.fetchTextWithRetry(ctx, viewerURL, viewerHeaders)
+		htmlStr, err := d.fetchTextWithRetry(ctx, viewerURL, spec.PageURL, viewerHeaders)
 		if err != nil {
 			return err
 		}
@@ -384,7 +390,19 @@ func (d *Downloader) downloadGalleryIndex(
 			return fmt.Errorf("page %d missing image URL (%s)", idx+1, viewerURL)
 		}
 
-		imgData, err := d.fetchImageWithRetry(ctx, parsed.ImageURL, headersWithReferer(headers, viewerURL))
+		imgHeaders := headersWithReferer(headers, viewerURL)
+		chosenURL := parsed.ImageURL
+		var imgData []byte
+		err = nil
+		if spec.PreferOriginalImage && parsed.OriginalImageURL != "" {
+			if origData, oErr := d.fetchImageOnce(ctx, parsed.OriginalImageURL, spec.PageURL, imgHeaders); oErr == nil {
+				imgData = origData
+				chosenURL = parsed.OriginalImageURL
+			}
+		}
+		if len(imgData) == 0 {
+			imgData, err = d.fetchImageWithRetry(ctx, parsed.ImageURL, spec.PageURL, imgHeaders)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -392,11 +410,12 @@ func (d *Downloader) downloadGalleryIndex(
 			if parsed.ReloadToken != "" {
 				reloadURL := AppendQueryParam(viewerURL, "nl", parsed.ReloadToken)
 				_ = sleepCtx(ctx, minDuration(time.Duration(spec.RequestDelayMs)*time.Millisecond, time.Second))
-				retryHTML, rErr := d.fetchTextWithRetry(ctx, reloadURL, viewerHeaders)
+				retryHTML, rErr := d.fetchTextWithRetry(ctx, reloadURL, spec.PageURL, viewerHeaders)
 				if rErr == nil {
 					retryParsed := ParseViewerPage(retryHTML, reloadURL)
 					if retryParsed.ImageURL != "" {
-						imgData, err = d.fetchImageWithRetry(ctx, retryParsed.ImageURL, headersWithReferer(headers, reloadURL))
+						chosenURL = retryParsed.ImageURL
+						imgData, err = d.fetchImageWithRetry(ctx, retryParsed.ImageURL, spec.PageURL, headersWithReferer(headers, reloadURL))
 					}
 				}
 			}
@@ -405,7 +424,7 @@ func (d *Downloader) downloadGalleryIndex(
 			}
 		}
 
-		if _, err := writePageAtomically(pagesDir, idx, imgData, extHintFromURL(parsed.ImageURL)); err != nil {
+		if _, err := writePageAtomically(pagesDir, idx, imgData, extHintFromURL(chosenURL)); err != nil {
 			return err
 		}
 		doneCount++
@@ -470,11 +489,23 @@ func (d *Downloader) downloadGallerySingle(
 		visited[startURL] = true
 		visitedOrder = append(visitedOrder, startURL)
 		if spec.SingleFirstImageURL != "" {
-			imgData, err := d.fetchImageWithRetry(ctx, spec.SingleFirstImageURL, headersWithReferer(headers, startURL))
+			firstHeaders := headersWithReferer(headers, startURL)
+			chosenFirst := spec.SingleFirstImageURL
+			var imgData []byte
+			var err error
+			if spec.PreferOriginalImage && spec.SingleFirstOriginalImageURL != "" {
+				if origData, oErr := d.fetchImageOnce(ctx, spec.SingleFirstOriginalImageURL, startURL, firstHeaders); oErr == nil {
+					imgData = origData
+					chosenFirst = spec.SingleFirstOriginalImageURL
+				}
+			}
+			if len(imgData) == 0 {
+				imgData, err = d.fetchImageWithRetry(ctx, spec.SingleFirstImageURL, startURL, firstHeaders)
+			}
 			if err != nil {
 				return err
 			}
-			if _, err := writePageAtomically(pagesDir, 0, imgData, extHintFromURL(spec.SingleFirstImageURL)); err != nil {
+			if _, err := writePageAtomically(pagesDir, 0, imgData, extHintFromURL(chosenFirst)); err != nil {
 				return err
 			}
 			accBytes += int64(len(imgData))
@@ -512,7 +543,7 @@ func (d *Downloader) downloadGallerySingle(
 			}
 		}
 
-		htmlStr, err := d.fetchTextWithRetry(ctx, curURL, headersWithReferer(headers, spec.PageURL))
+		htmlStr, err := d.fetchTextWithRetry(ctx, curURL, spec.PageURL, headersWithReferer(headers, spec.PageURL))
 		if err != nil {
 			return err
 		}
@@ -521,7 +552,18 @@ func (d *Downloader) downloadGallerySingle(
 			break
 		}
 
-		imgData, err := d.fetchImageWithRetry(ctx, parsed.ImageURL, headersWithReferer(headers, curURL))
+		curHeaders := headersWithReferer(headers, curURL)
+		chosenURL := parsed.ImageURL
+		var imgData []byte
+		if spec.PreferOriginalImage && parsed.OriginalImageURL != "" {
+			if origData, oErr := d.fetchImageOnce(ctx, parsed.OriginalImageURL, spec.PageURL, curHeaders); oErr == nil {
+				imgData = origData
+				chosenURL = parsed.OriginalImageURL
+			}
+		}
+		if len(imgData) == 0 {
+			imgData, err = d.fetchImageWithRetry(ctx, parsed.ImageURL, spec.PageURL, curHeaders)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -529,11 +571,12 @@ func (d *Downloader) downloadGallerySingle(
 			if parsed.ReloadToken != "" {
 				reloadURL := AppendQueryParam(curURL, "nl", parsed.ReloadToken)
 				_ = sleepCtx(ctx, minDuration(time.Duration(spec.RequestDelayMs)*time.Millisecond, time.Second))
-				retryHTML, rErr := d.fetchTextWithRetry(ctx, reloadURL, headersWithReferer(headers, spec.PageURL))
+				retryHTML, rErr := d.fetchTextWithRetry(ctx, reloadURL, spec.PageURL, headersWithReferer(headers, spec.PageURL))
 				if rErr == nil {
 					retryParsed := ParseViewerPage(retryHTML, reloadURL)
 					if retryParsed.ImageURL != "" {
-						imgData, err = d.fetchImageWithRetry(ctx, retryParsed.ImageURL, headersWithReferer(headers, reloadURL))
+						chosenURL = retryParsed.ImageURL
+						imgData, err = d.fetchImageWithRetry(ctx, retryParsed.ImageURL, spec.PageURL, headersWithReferer(headers, reloadURL))
 					}
 				}
 			}
@@ -542,7 +585,7 @@ func (d *Downloader) downloadGallerySingle(
 			}
 		}
 
-		if _, err := writePageAtomically(pagesDir, nextIndex, imgData, extHintFromURL(parsed.ImageURL)); err != nil {
+		if _, err := writePageAtomically(pagesDir, nextIndex, imgData, extHintFromURL(chosenURL)); err != nil {
 			return err
 		}
 		accBytes += int64(len(imgData))
@@ -574,30 +617,60 @@ type rateLimitError struct{ msg string }
 
 func (e rateLimitError) Error() string { return e.msg }
 
-func (d *Downloader) fetchImageWithRetry(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error) {
+const (
+	imageAttemptTimeout = 60 * time.Second
+	htmlAttemptTimeout  = 45 * time.Second
+	defaultComicUA      = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+
+func (d *Downloader) fetchImageOnce(ctx context.Context, rawURL, pageURL string, headers map[string]string) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, imageAttemptTimeout)
+	defer cancel()
+	req, err := buildRequest(reqCtx, rawURL, pageURL, headers, true)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 40*1024*1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		return nil, rateLimitError{msg: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+		return nil, &m3u8.UpstreamHTTPError{StatusCode: resp.StatusCode, URL: rawURL}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d (%s)", resp.StatusCode, rawURL)
+	}
+	if rErr != nil {
+		return nil, rErr
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "image/svg") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(string(body[:minInt(len(body), 64)]))), "<svg") {
+		return nil, errors.New("skipped SVG vector icon (not a raster comic page)")
+	}
+	if strings.Contains(ct, "text/html") && len(body) < 256*1024 {
+		return nil, errors.New("server returned HTML instead of image (rate limited or hotlink blocked)")
+	}
+	if len(body) < 64 {
+		return nil, fmt.Errorf("image payload too small (%d B)", len(body))
+	}
+	return body, nil
+}
+
+func (d *Downloader) fetchImageWithRetry(ctx context.Context, rawURL, pageURL string, headers map[string]string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
-		req, err := buildRequest(ctx, rawURL, headers)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := d.client.Do(req)
+		body, err := d.fetchImageOnce(ctx, rawURL, pageURL, headers)
 		if err == nil {
-			body, rErr := io.ReadAll(io.LimitReader(resp.Body, 40*1024*1024))
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-				err = rateLimitError{msg: fmt.Sprintf("HTTP %d", resp.StatusCode)}
-			} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				err = fmt.Errorf("HTTP %d (%s)", resp.StatusCode, rawURL)
-			} else if rErr != nil {
-				err = rErr
-			} else if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") && len(body) < 256*1024 {
-				err = errors.New("server returned HTML instead of image (rate limited or hotlink blocked)")
-			} else if len(body) < 64 {
-				err = fmt.Errorf("image payload too small (%d B)", len(body))
-			} else {
-				return body, nil
-			}
+			return body, nil
+		}
+		var httpErr *m3u8.UpstreamHTTPError
+		if errors.As(err, &httpErr) {
+			return nil, err
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -616,19 +689,24 @@ func (d *Downloader) fetchImageWithRetry(ctx context.Context, rawURL string, hea
 	return nil, lastErr
 }
 
-func (d *Downloader) fetchTextWithRetry(ctx context.Context, rawURL string, headers map[string]string) (string, error) {
+func (d *Downloader) fetchTextWithRetry(ctx context.Context, rawURL, pageURL string, headers map[string]string) (string, error) {
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
-		req, err := buildRequest(ctx, rawURL, headers)
+		reqCtx, cancel := context.WithTimeout(ctx, htmlAttemptTimeout)
+		req, err := buildRequest(reqCtx, rawURL, pageURL, headers, false)
 		if err != nil {
+			cancel()
 			return "", err
 		}
 		resp, err := d.client.Do(req)
 		if err == nil {
 			body, rErr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 			_ = resp.Body.Close()
+			cancel()
 			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 				err = rateLimitError{msg: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+			} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
+				return "", &m3u8.UpstreamHTTPError{StatusCode: resp.StatusCode, URL: rawURL}
 			} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				err = fmt.Errorf("HTTP %d (%s)", resp.StatusCode, rawURL)
 			} else if rErr != nil {
@@ -636,6 +714,8 @@ func (d *Downloader) fetchTextWithRetry(ctx context.Context, rawURL string, head
 			} else {
 				return string(body), nil
 			}
+		} else {
+			cancel()
 		}
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -658,21 +738,89 @@ var skippedHeaders = map[string]bool{
 	"host":                      true,
 	"content-length":            true,
 	"connection":                true,
+	"keep-alive":                true,
+	"proxy-connection":          true,
+	"transfer-encoding":         true,
+	"upgrade":                   true,
+	"te":                        true,
+	"accept":                    true,
 	"accept-encoding":           true,
 	"upgrade-insecure-requests": true,
+	"range":                     true,
+	"if-range":                  true,
+	"if-modified-since":         true,
+	"if-none-match":             true,
+	"origin":                    true,
+	"priority":                  true,
 }
 
-func buildRequest(ctx context.Context, rawURL string, headers map[string]string) (*http.Request, error) {
+func buildRequest(ctx context.Context, rawURL, pageURL string, headers map[string]string, isImage bool) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
+	hasUA := false
 	for k, v := range headers {
-		if !skippedHeaders[strings.ToLower(k)] && strings.TrimSpace(v) != "" {
-			req.Header.Set(k, v)
+		key := strings.TrimSpace(k)
+		if key == "" || strings.HasPrefix(key, ":") || strings.TrimSpace(v) == "" {
+			continue
 		}
+		lower := strings.ToLower(key)
+		if skippedHeaders[lower] || strings.HasPrefix(lower, "sec-fetch-") || strings.HasPrefix(lower, "sec-ch-") {
+			continue
+		}
+		if lower == "cookie" && !shouldForwardCookie(rawURL, pageURL) {
+			continue
+		}
+		if lower == "user-agent" {
+			hasUA = true
+		}
+		req.Header.Set(key, v)
+	}
+	if !hasUA {
+		req.Header.Set("User-Agent", defaultComicUA)
+	}
+	if isImage {
+		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+	} else {
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	}
 	return req, nil
+}
+
+func shouldForwardCookie(targetURL, pageURL string) bool {
+	if strings.TrimSpace(pageURL) == "" {
+		return true
+	}
+	tu, err1 := url.Parse(targetURL)
+	pu, err2 := url.Parse(pageURL)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	th := strings.ToLower(strings.TrimSuffix(tu.Hostname(), "."))
+	ph := strings.ToLower(strings.TrimSuffix(pu.Hostname(), "."))
+	if th == "" || ph == "" {
+		return false
+	}
+	if th == ph {
+		return true
+	}
+	if net.ParseIP(th) != nil || net.ParseIP(ph) != nil {
+		return false
+	}
+	return registrableSite(th) == registrableSite(ph)
+}
+
+func registrableSite(host string) string {
+	parts := strings.Split(host, ".")
+	if len(parts) <= 2 {
+		return host
+	}
+	secondLast := parts[len(parts)-2]
+	if len(parts) >= 3 && (secondLast == "co" || secondLast == "com" || secondLast == "net" || secondLast == "org" || secondLast == "edu" || secondLast == "gov") {
+		return strings.Join(parts[len(parts)-3:], ".")
+	}
+	return strings.Join(parts[len(parts)-2:], ".")
 }
 
 func headersWithReferer(base map[string]string, referer string) map[string]string {
@@ -791,6 +939,13 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 
 func maxInt(a, b int) int {
 	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
 		return a
 	}
 	return b

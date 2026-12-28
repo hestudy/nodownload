@@ -554,6 +554,19 @@ class DownloadManager(
             ?: throw IllegalStateException("缺少漫画抓取参数，请重新扫描漫画页")
         val spec = ComicDownloadSpec.fromJson(rawSpec)
         val workDir = File(workRoot, task.id).apply { mkdirs() }
+
+        // If a previous upload-to-remote attempt failed after packing, reuse the already-packed CBZ
+        // instead of forcing a full Canvas re-capture from scratch.
+        val existingCbz = File(workDir, "comic.cbz")
+        if (spec.uploadToRemoteAfterPack && existingCbz.isFile && existingCbz.length() > 22L) {
+            val existingPages = runCatching { CbzArchive.inspectCbz(existingCbz, readCover = false).pageCount }
+                .getOrDefault(0)
+            if (existingPages > 0) {
+                finalizeComicOutput(task, existingCbz, existingPages, true, workDir, runGen)
+                return
+            }
+        }
+
         val downloader = ComicDownloader(
             okHttpClient = okHttpClient,
             comicBridge = comicBridge,

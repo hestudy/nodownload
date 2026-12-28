@@ -454,13 +454,23 @@ fun NoDownloadApp(
                                 scope.launch {
                                     val res = remoteWorkerRepository.resolveFallbackPayload(rTask)
                                     res.onSuccess { payload ->
-                                        val eq = downloadManager.enqueue(
-                                            media = payload.media,
-                                            overrideUrl = payload.overrideUrl,
-                                            audioUrl = payload.audioUrl,
-                                            qualityLabel = payload.qualityLabel,
-                                            isPrivate = false
-                                        )
+                                        val eq = if (payload.media.type == MediaType.COMIC && !payload.comicSpecJson.isNullOrBlank()) {
+                                            val spec = com.nodownload.app.comic.ComicDownloadSpec.fromJson(payload.comicSpecJson)
+                                            downloadManager.enqueueComic(
+                                                title = rTask.title,
+                                                spec = spec.copy(uploadToRemoteAfterPack = false),
+                                                headers = payload.media.headers,
+                                                isPrivate = false
+                                            )
+                                        } else {
+                                            downloadManager.enqueue(
+                                                media = payload.media,
+                                                overrideUrl = payload.overrideUrl,
+                                                audioUrl = payload.audioUrl,
+                                                qualityLabel = payload.qualityLabel,
+                                                isPrivate = false
+                                            )
+                                        }
                                         val msg = eq.errorMessage ?: "已改用本机下载：${rTask.title}"
                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     }.onFailure { err ->
@@ -866,14 +876,24 @@ fun NoDownloadApp(
                     scope.launch {
                         val res = remoteWorkerRepository.resolveFallbackPayload(rTask)
                         res.onSuccess { payload ->
-                            val fixedMedia = payload.media.copy(pageTitle = rTask.title)
-                            val eq = downloadManager.enqueue(
-                                media = fixedMedia,
-                                overrideUrl = payload.overrideUrl,
-                                audioUrl = payload.audioUrl,
-                                qualityLabel = payload.qualityLabel,
-                                isPrivate = true
-                            )
+                            val eq = if (payload.media.type == MediaType.COMIC && !payload.comicSpecJson.isNullOrBlank()) {
+                                val spec = com.nodownload.app.comic.ComicDownloadSpec.fromJson(payload.comicSpecJson)
+                                downloadManager.enqueueComic(
+                                    title = rTask.title,
+                                    spec = spec.copy(uploadToRemoteAfterPack = false),
+                                    headers = payload.media.headers,
+                                    isPrivate = true
+                                )
+                            } else {
+                                val fixedMedia = payload.media.copy(pageTitle = rTask.title)
+                                downloadManager.enqueue(
+                                    media = fixedMedia,
+                                    overrideUrl = payload.overrideUrl,
+                                    audioUrl = payload.audioUrl,
+                                    qualityLabel = payload.qualityLabel,
+                                    isPrivate = true
+                                )
+                            }
                             val msg = eq.errorMessage ?: "已改用本机私密加密下载：${rTask.title}"
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         }.onFailure { err ->

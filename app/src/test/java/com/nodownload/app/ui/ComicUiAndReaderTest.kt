@@ -315,4 +315,107 @@ class ComicUiAndReaderTest {
             }.getOrDefault(false)
         }
     }
+
+    @Test
+    fun decodeSampledBitmapPreservesHighResMangaWithoutPowerOfTwoCliff() {
+        // 900x1200 manga page with maxWidth=1280, maxHeight=2048 must stay at full 900x1200 (never halved)
+        val hdBmp = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888)
+        hdBmp.eraseColor(Color.DKGRAY)
+        val hdBytes = ByteArrayOutputStream().also {
+            hdBmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
+            hdBmp.recycle()
+        }.toByteArray()
+
+        val decodedHd = decodeSampledBitmap(hdBytes, maxWidth = 1280, maxHeight = 2048)
+        assertNotNull(decodedHd)
+        assertEquals(900, decodedHd!!.width)
+        assertEquals(1200, decodedHd.height)
+        decodedHd.recycle()
+
+        // 1400x1800 slightly exceeds maxWidth=1280: must scale smoothly to ~1280w instead of collapsing to 700w
+        val uhdBmp = Bitmap.createBitmap(1400, 1800, Bitmap.Config.ARGB_8888)
+        uhdBmp.eraseColor(Color.GRAY)
+        val uhdBytes = ByteArrayOutputStream().also {
+            uhdBmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
+            uhdBmp.recycle()
+        }.toByteArray()
+
+        val decodedUhd = decodeSampledBitmap(uhdBytes, maxWidth = 1280, maxHeight = 2048)
+        assertNotNull(decodedUhd)
+        assertTrue("Expected smooth downscale >= 1250w, got ${decodedUhd!!.width}", decodedUhd.width in 1250..1280)
+        assertTrue("Expected height <= 2048, got ${decodedUhd.height}", decodedUhd.height <= 2048)
+        decodedUhd.recycle()
+    }
+
+    @Test
+    fun decodeComicPagePreservesFullWidthOnTallWebtoonStrip() {
+        val tallBmp = Bitmap.createBitmap(500, 2600, Bitmap.Config.ARGB_8888)
+        tallBmp.eraseColor(Color.LTGRAY)
+        val tallBytes = ByteArrayOutputStream().also {
+            tallBmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
+            tallBmp.recycle()
+        }.toByteArray()
+
+        val page = decodeComicPage(tallBytes, maxWidth = 1080, maxTileHeight = 1024, maxTextureHeight = 2048)
+        assertNotNull(page)
+        assertEquals(500, page!!.sourceWidth)
+        assertEquals(2600, page.sourceHeight)
+        // Width must stay sharp (>= 380px even in fallback; full 500px when BitmapRegionDecoder tiles)
+        assertTrue("Expected tall strip width >= 380px, got ${page.decodedWidth}", page.decodedWidth >= 380)
+        assertTrue("Expected non-empty tiles", page.tiles.isNotEmpty())
+        assertTrue("Expected positive memory accounting", page.totalByteCount > 0)
+        page.tiles.forEach { it.recycle() }
+    }
+
+    @Test
+    fun extractorSheetSupportsLosslessPngCanvasAndPreferOriginalGallery() {
+        var canvasSpec: ComicDownloadSpec? = null
+        var gallerySpec: ComicDownloadSpec? = null
+
+        val scan = ComicScanResult(
+            title = "画质选项测试",
+            pageUrl = "https://comic.example/g/101/",
+            headers = emptyMap(),
+            recommendedMode = ComicExtractionMode.CANVAS,
+            webtoonImages = listOf(ComicCandidateImage(0, "https://cdn.example/1.jpg", 1200, 1800)),
+            canvasCount = 5,
+            mixedPanelCount = 5,
+            galleryIndex = GalleryIndexInfo(
+                viewerUrls = listOf("https://comic.example/s/a/1"),
+                paginationUrls = emptyList(),
+                totalPagesHint = 12
+            ),
+            gallerySingle = null
+        )
+
+        composeRule.setContent {
+            NoDownloadTheme {
+                ComicExtractorSheetContent(
+                    activeTabId = "tab-q",
+                    isScanning = false,
+                    scanResult = scan,
+                    scanError = null,
+                    defaultPrivateDownload = false,
+                    onRescan = {},
+                    onStartComicDownload = { _, spec, _, _ ->
+                        if (spec.mode == ComicExtractionMode.CANVAS) canvasSpec = spec
+                        else gallerySpec = spec
+                    },
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("无损 PNG").performScrollTo().performClick()
+        composeRule.onNodeWithText("开始下载并打包 CBZ").performScrollTo().performClick()
+        assertNotNull(canvasSpec)
+        assertEquals("png", canvasSpec!!.canvasFormat)
+        assertEquals(1.0, canvasSpec!!.canvasQuality, 0.001)
+
+        composeRule.onNodeWithText("画廊逐页").performScrollTo().performClick()
+        composeRule.onNodeWithText("原图优先（失败回退）").performScrollTo().performClick()
+        composeRule.onNodeWithText("开始下载并打包 CBZ").performScrollTo().performClick()
+        assertNotNull(gallerySpec)
+        assertEquals(true, gallerySpec!!.preferOriginalImage)
+    }
 }

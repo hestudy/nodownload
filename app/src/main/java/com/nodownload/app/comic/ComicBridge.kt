@@ -88,7 +88,8 @@ class ComicBridge {
         captureId: String,
         quality: Double,
         selectedIndices: List<Int>,
-        listener: CanvasCaptureListener
+        listener: CanvasCaptureListener,
+        format: String = "jpeg"
     ): Result<Unit> {
         val port = runtimePort
             ?: return Result.failure(IllegalStateException("扩展通道未连接，请切回漫画页面后重试"))
@@ -101,6 +102,7 @@ class ComicBridge {
                     put("captureId", captureId)
                     put("targetUrl", targetUrl)
                     put("quality", quality)
+                    put("format", format)
                     put("selectedIndices", JSONArray(selectedIndices))
                 }
             )

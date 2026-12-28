@@ -257,7 +257,14 @@ class ComicDownloader(
                 ?: throw IOException("第 ${idx + 1} 页未找到图片地址 ($viewerUrl)")
 
             val imgHeaders = headersWithReferer(headers, viewerUrl)
-            val bytes = try {
+            var chosenUrl = imgUrl
+            val origBytes = if (spec.preferOriginalImage && !parsed.originalImageUrl.isNullOrBlank()) {
+                runCatching { fetchImageBytesOnce(parsed.originalImageUrl, imgHeaders) }.getOrNull()?.also {
+                    chosenUrl = parsed.originalImageUrl
+                }
+            } else null
+
+            val bytes = origBytes ?: try {
                 fetchImageBytesWithRetry(imgUrl, imgHeaders)
             } catch (ce: CancellationException) {
                 throw ce
@@ -269,13 +276,14 @@ class ComicDownloader(
                     val retryHtml = fetchTextWithRetry(reloadUrl, viewerHeaders)
                     val retryParsed = GalleryHtmlParser.parseViewerPage(retryHtml, reloadUrl)
                     val retryImgUrl = retryParsed.imageUrl ?: throw firstErr
+                    chosenUrl = retryImgUrl
                     fetchImageBytesWithRetry(retryImgUrl, headersWithReferer(headers, reloadUrl))
                 } else {
                     throw firstErr
                 }
             }
 
-            writePageAtomically(pagesDir, idx, bytes, extensionHintFromUrl(imgUrl))
+            writePageAtomically(pagesDir, idx, bytes, extensionHintFromUrl(chosenUrl))
             doneCount++
             accBytes += bytes.size
             onProgress(
@@ -319,8 +327,14 @@ class ComicDownloader(
             // Page 0: if we already have first image URL from DOM scan, fetch it directly without extra HTML fetch
             val firstImg = spec.singleFirstImageUrl
             if (!firstImg.isNullOrBlank()) {
-                val bytes = fetchImageBytesWithRetry(firstImg, headersWithReferer(headers, startUrl))
-                writePageAtomically(pagesDir, 0, bytes, extensionHintFromUrl(firstImg))
+                val firstHeaders = headersWithReferer(headers, startUrl)
+                var chosenFirst = firstImg
+                val bytes = (if (spec.preferOriginalImage && !spec.singleFirstOriginalImageUrl.isNullOrBlank()) {
+                    runCatching { fetchImageBytesOnce(spec.singleFirstOriginalImageUrl, firstHeaders) }.getOrNull()?.also {
+                        chosenFirst = spec.singleFirstOriginalImageUrl
+                    }
+                } else null) ?: fetchImageBytesWithRetry(firstImg, firstHeaders)
+                writePageAtomically(pagesDir, 0, bytes, extensionHintFromUrl(chosenFirst))
                 accBytes += bytes.size
                 nextIndex = 1
                 nextPageUrl = spec.singleNextPageUrl
@@ -362,8 +376,16 @@ class ComicDownloader(
             val parsed = GalleryHtmlParser.parseViewerPage(html, currentUrl)
             val imgUrl = parsed.imageUrl ?: break
 
-            val bytes = try {
-                fetchImageBytesWithRetry(imgUrl, headersWithReferer(headers, currentUrl))
+            val curHeaders = headersWithReferer(headers, currentUrl)
+            var chosenUrl = imgUrl
+            val origBytes = if (spec.preferOriginalImage && !parsed.originalImageUrl.isNullOrBlank()) {
+                runCatching { fetchImageBytesOnce(parsed.originalImageUrl, curHeaders) }.getOrNull()?.also {
+                    chosenUrl = parsed.originalImageUrl
+                }
+            } else null
+
+            val bytes = origBytes ?: try {
+                fetchImageBytesWithRetry(imgUrl, curHeaders)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (firstErr: Throwable) {
@@ -373,13 +395,14 @@ class ComicDownloader(
                     if (spec.requestDelayMs > 0L) delay(minOf(spec.requestDelayMs, 1000L))
                     val retryHtml = fetchTextWithRetry(reloadUrl, headersWithReferer(headers, spec.pageUrl))
                     val retryImg = GalleryHtmlParser.parseViewerPage(retryHtml, reloadUrl).imageUrl ?: throw firstErr
+                    chosenUrl = retryImg
                     fetchImageBytesWithRetry(retryImg, headersWithReferer(headers, reloadUrl))
                 } else {
                     throw firstErr
                 }
             }
 
-            writePageAtomically(pagesDir, nextIndex, bytes, extensionHintFromUrl(imgUrl))
+            writePageAtomically(pagesDir, nextIndex, bytes, extensionHintFromUrl(chosenUrl))
             accBytes += bytes.size
             nextIndex++
             nextPageUrl = parsed.nextPageUrl?.takeIf { it !in visited }
@@ -415,6 +438,7 @@ class ComicDownloader(
             captureId = captureId,
             quality = spec.canvasQuality,
             selectedIndices = spec.canvasSelectedIndices,
+            format = spec.canvasFormat,
             listener = object : ComicBridge.CanvasCaptureListener {
                 override suspend fun onPage(payload: CanvasPagePayload) {
                     val bytes = when {
@@ -429,7 +453,12 @@ class ComicDownloader(
                         else -> null
                     }
                     if (bytes != null && bytes.size > 64) {
-                        val hint = if (payload.mimeType.contains("png", true)) "png" else "jpg"
+                        val hint = when {
+                            payload.mimeType.contains("png", true) -> "png"
+                            payload.mimeType.contains("webp", true) -> "webp"
+                            !payload.fallbackUrl.isNullOrEmpty() -> extensionHintFromUrl(payload.fallbackUrl)
+                            else -> "jpg"
+                        }
                         writePageAtomically(pagesDir, payload.pageIndex, bytes, hint)
                         val done = capturedCount.incrementAndGet()
                         val acc = capturedBytes.addAndGet(bytes.size.toLong())
@@ -467,28 +496,35 @@ class ComicDownloader(
         }
     }
 
+    private fun fetchImageBytesOnce(url: String, headers: Map<String, String>): ByteArray {
+        val req = buildRequest(url, headers, isImage = true)
+        okHttpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 429 || resp.code == 503) {
+                throw RateLimitException("HTTP ${resp.code}")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code} ($url)")
+            }
+            val ct = resp.header("Content-Type").orEmpty().lowercase()
+            val body = resp.body?.bytes() ?: throw IOException("空响应体")
+            if (ct.contains("image/svg") || body.take(64).toByteArray().toString(Charsets.UTF_8).trimStart().startsWith("<svg", ignoreCase = true)) {
+                throw IOException("跳过矢量图标 SVG（非位图漫画页）")
+            }
+            if (ct.contains("text/html") && body.size < 256 * 1024) {
+                throw IOException("服务器返回了 HTML 而非图片（可能触发限流或防盗链）")
+            }
+            if (body.size < 64) {
+                throw IOException("图片数据过小（${body.size} B）")
+            }
+            return body
+        }
+    }
+
     private suspend fun fetchImageBytesWithRetry(url: String, headers: Map<String, String>): ByteArray {
         var lastError: Throwable? = null
         repeat(MAX_RETRIES) { attempt ->
             try {
-                val req = buildRequest(url, headers)
-                okHttpClient.newCall(req).execute().use { resp ->
-                    if (resp.code == 429 || resp.code == 503) {
-                        throw RateLimitException("HTTP ${resp.code}")
-                    }
-                    if (!resp.isSuccessful) {
-                        throw IOException("HTTP ${resp.code} ($url)")
-                    }
-                    val ct = resp.header("Content-Type").orEmpty().lowercase()
-                    val body = resp.body?.bytes() ?: throw IOException("空响应体")
-                    if (ct.contains("text/html") && body.size < 256 * 1024) {
-                        throw IOException("服务器返回了 HTML 而非图片（可能触发限流或防盗链）")
-                    }
-                    if (body.size < 64) {
-                        throw IOException("图片数据过小（${body.size} B）")
-                    }
-                    return body
-                }
+                return fetchImageBytesOnce(url, headers)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -510,7 +546,7 @@ class ComicDownloader(
         var lastError: Throwable? = null
         repeat(MAX_RETRIES) { attempt ->
             try {
-                val req = buildRequest(url, headers)
+                val req = buildRequest(url, headers, isImage = false)
                 okHttpClient.newCall(req).execute().use { resp ->
                     if (resp.code == 429 || resp.code == 503) {
                         throw RateLimitException("HTTP ${resp.code}")
@@ -537,14 +573,21 @@ class ComicDownloader(
         throw lastError ?: IOException("页面请求失败: $url")
     }
 
-    private fun buildRequest(url: String, headers: Map<String, String>): Request {
+    private fun buildRequest(url: String, headers: Map<String, String>, isImage: Boolean): Request {
         val builder = Request.Builder().url(url).get()
         headers.forEach { (k, v) ->
-            val lower = k.lowercase()
-            if (lower !in SKIPPED_HEADERS && v.isNotBlank()) {
-                builder.header(k, v)
+            val key = k.trim()
+            if (key.isEmpty() || key.startsWith(":") || v.isBlank()) return@forEach
+            val lower = key.lowercase()
+            if (lower !in SKIPPED_HEADERS && !lower.startsWith("sec-fetch-") && !lower.startsWith("sec-ch-")) {
+                builder.header(key, v)
             }
         }
+        builder.header(
+            "Accept",
+            if (isImage) "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+            else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        )
         return builder.build()
     }
 
@@ -628,8 +671,20 @@ class ComicDownloader(
             "host",
             "content-length",
             "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "te",
+            "accept",
             "accept-encoding",
-            "upgrade-insecure-requests"
+            "upgrade-insecure-requests",
+            "range",
+            "if-range",
+            "if-modified-since",
+            "if-none-match",
+            "origin",
+            "priority"
         )
     }
 }

@@ -55,6 +55,9 @@ class GalleryHtmlParserTest {
                 <a id="next" href="https://e-hentai.org/s/cc33dd44/12345-2">
                   <img id="img" src="https://img.example.net/h/abc123/keystamp=1234/page1.jpg" style="width:1280px;height:1800px" />
                 </a>
+                <div id="i7">
+                  <a href="https://e-hentai.org/fullimg.php?gid=12345&amp;page=1&amp;key=origkey">Download original 2400 x 3400 3.1 MB source</a>
+                </div>
                 <a id="loadfail" href="#" onclick="return nl('54321-98765')">Click here if the image fails loading</a>
               </body>
             </html>
@@ -62,6 +65,7 @@ class GalleryHtmlParserTest {
 
         val parsed = GalleryHtmlParser.parseViewerPage(html, "https://e-hentai.org/s/aa11bb22/12345-1")
         assertEquals("https://img.example.net/h/abc123/keystamp=1234/page1.jpg", parsed.imageUrl)
+        assertEquals("https://e-hentai.org/fullimg.php?gid=12345&page=1&key=origkey", parsed.originalImageUrl)
         assertEquals("https://e-hentai.org/s/cc33dd44/12345-2", parsed.nextPageUrl)
         assertEquals("54321-98765", parsed.reloadToken)
         assertEquals(

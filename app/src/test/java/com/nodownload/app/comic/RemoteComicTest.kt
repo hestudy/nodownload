@@ -327,4 +327,33 @@ class RemoteComicTest {
         assertEquals(listOf(0, 1), decoded.canvasSelectedIndices)
         assertEquals(ComicExtractionMode.CANVAS, decoded.mode)
     }
+
+    @Test
+    fun uploadComicCbzUsesExtendedWriteTimeoutAndFriendlyTimeoutError() = runBlocking {
+        var observedWriteTimeoutMs = -1
+        val timeoutClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                observedWriteTimeoutMs = chain.writeTimeoutMillis()
+                throw java.net.SocketTimeoutException("timeout")
+            }
+            .build()
+
+        val workerClient = RemoteWorkerClient(timeoutClient)
+        val sampleCbz = makeZipWithMethod(listOf("0001.jpg" to makeFakeJpeg(3, 1024)), ZipEntry.STORED)
+        val res = workerClient.uploadComicCbz(
+            baseUrl = "http://127.0.0.1:18080",
+            token = "tok-1",
+            cbzFile = sampleCbz,
+            title = "超时测试"
+        )
+        assertTrue(res.isFailure)
+        assertTrue(
+            "Expected extended writeTimeout (>= 5min) for CBZ uploads, got ${observedWriteTimeoutMs}ms",
+            observedWriteTimeoutMs >= 5 * 60 * 1000
+        )
+        assertTrue(
+            "Expected friendly timeout message, got: ${res.exceptionOrNull()?.message}",
+            res.exceptionOrNull()?.message.orEmpty().contains("超时")
+        )
+    }
 }
