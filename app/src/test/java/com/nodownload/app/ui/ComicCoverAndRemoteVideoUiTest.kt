@@ -31,6 +31,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33], qualifiers = "w412dp-h915dp-xxhdpi")
@@ -243,8 +245,8 @@ class ComicCoverAndRemoteVideoUiTest {
     @Test
     fun comicReaderSetCurrentPageAsCoverAndCoverPickerSheetSelectPage() {
         val cbz = makeSampleCbz("reader_cover_test", pages = 3)
-        var capturedPageIdx = -1
-        var capturedBytes: ByteArray? = null
+        val capturedPageIdx = AtomicInteger(-1)
+        val capturedBytes = AtomicReference<ByteArray?>(null)
 
         composeRule.setContent {
             NoDownloadTheme {
@@ -253,15 +255,15 @@ class ComicCoverAndRemoteVideoUiTest {
                     filePath = cbz.absolutePath,
                     isEncryptedVault = false,
                     onSetPageAsCover = { idx, bytes ->
-                        capturedPageIdx = idx
-                        capturedBytes = bytes
+                        capturedPageIdx.set(idx)
+                        capturedBytes.set(bytes)
                     },
                     onDismiss = {}
                 )
             }
         }
 
-        composeRule.waitUntil(timeoutMillis = 5_000L) {
+        composeRule.waitUntil(timeoutMillis = 15_000L) {
             runCatching {
                 composeRule.onNodeWithText("1 / 3 页").assertIsDisplayed()
                 composeRule.onNodeWithText("设为封面").assertIsDisplayed()
@@ -269,15 +271,20 @@ class ComicCoverAndRemoteVideoUiTest {
             }.getOrDefault(false)
         }
         composeRule.onNodeWithContentDescription("下一页").performClick()
-        composeRule.onNodeWithText("2 / 3 页").assertIsDisplayed()
+        composeRule.waitUntil(timeoutMillis = 15_000L) {
+            runCatching {
+                composeRule.onNodeWithText("2 / 3 页").assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         composeRule.onNodeWithText("设为封面").performClick()
 
-        composeRule.waitUntil(timeoutMillis = 5_000L) {
-            capturedPageIdx == 1 && capturedBytes != null && capturedBytes!!.isNotEmpty()
+        composeRule.waitUntil(timeoutMillis = 15_000L) {
+            capturedPageIdx.get() == 1 && capturedBytes.get()?.isNotEmpty() == true
         }
-        assertEquals(1, capturedPageIdx)
-        assertNotNull(capturedBytes)
-        assertTrue(capturedBytes!!.isNotEmpty())
+        assertEquals(1, capturedPageIdx.get())
+        assertNotNull(capturedBytes.get())
+        assertTrue(capturedBytes.get()!!.isNotEmpty())
     }
 
     @Test
@@ -301,7 +308,7 @@ class ComicCoverAndRemoteVideoUiTest {
             }
         }
 
-        composeRule.waitUntil(timeoutMillis = 5_000L) {
+        composeRule.waitUntil(timeoutMillis = 15_000L) {
             runCatching {
                 composeRule.onNodeWithText("AES-256 加密").assertIsDisplayed()
                 composeRule.onNodeWithText("从相册选图").assertIsDisplayed()

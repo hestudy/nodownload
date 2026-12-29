@@ -87,7 +87,8 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+          ./gradlew testDebugUnitTest --no-daemon
+          ./gradlew assembleRelease --no-daemon
 
       - name: Package APK & SHA-256 checksum
         id: package
