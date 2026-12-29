@@ -5,8 +5,11 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.LruCache
 import com.nodownload.app.comic.ComicDownloadSpec
+import com.nodownload.app.comic.CoverImageEncoder
+import com.nodownload.app.comic.RemoteEncryptedCbzPageSource
 import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.MediaStoreExporter
+import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.vault.CryptoOperationType
 import com.nodownload.app.vault.RemotePrefixCache
@@ -27,6 +30,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -38,6 +43,7 @@ import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
@@ -55,7 +61,8 @@ data class LocalFallbackPayload(
 class RemoteWorkerRepository(
     val settingsStore: RemoteSettingsStore,
     private val okHttpClient: OkHttpClient,
-    private val importPollIntervalMs: Long = 350L
+    private val importPollIntervalMs: Long = 350L,
+    private val publicThumbCacheDir: File? = null
 ) {
     private val client = RemoteWorkerClient(okHttpClient)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -93,10 +100,21 @@ class RemoteWorkerRepository(
     private val activeComicTransferJobs = ConcurrentHashMap<String, Job>()
     private val activeVaultImportIds = ConcurrentHashMap<String, Boolean>()
 
-    // RAM-only decrypted thumbnail cache for remote private vault comics (cleared on lock/background)
-    private val remoteVaultThumbCache = object : LruCache<String, Bitmap>(6 * 1024) {
+    private val _coverRevision = MutableStateFlow(0L)
+    val coverRevision: StateFlow<Long> = _coverRevision.asStateFlow()
+
+    // Public remote cover cache (RAM + optional disk cacheDir; never stores private vault items)
+    private val remotePublicThumbCache = object : LruCache<String, Bitmap>(12 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
+
+    // RAM-only decrypted thumbnail cache for remote private vault videos & comics (cleared on lock/background)
+    private val remoteVaultThumbCache = object : LruCache<String, Bitmap>(10 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    // Bounds simultaneous Range frame/cover extractions so scrolling a large remote grid stays responsive
+    private val remoteCoverExtractSem = Semaphore(2)
 
     @Volatile
     private var cachedVaultSalt: Pair<String, ByteArray>? = null
@@ -177,24 +195,349 @@ class RemoteWorkerRepository(
         _comicTransferTasks.update { it - id }
     }
 
-    suspend fun loadDecryptedRemoteVaultCover(comic: RemoteVaultVideo): Bitmap? = withContext(Dispatchers.IO) {
-        if (!comic.isComic || !comic.hasThumbnail) return@withContext null
-        remoteVaultThumbCache.get(comic.id)?.let { return@withContext it }
+    /**
+     * Loads a cover/thumbnail for a public remote file (video OR comic).
+     * 1. Checks RAM & optional local disk cache.
+     * 2. Fetches `/api/v1/files/{id}/thumb` from the router.
+     * 3. If unavailable (e.g. ffmpeg-less router for video, or legacy router for comic), falls back
+     *    to extracting a frame via HTTP Range (video) or page 0 (comic) and best-effort uploads the
+     *    generated JPEG back to `/api/v1/files/{id}/thumb` so future opens and WebUI load instantly.
+     */
+    suspend fun loadRemotePublicCover(
+        file: RemoteFile,
+        previewEngine: VideoFramePreviewEngine? = null
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext null
+        val base = s.normalizedBaseUrl()
+        val cacheKey = publicThumbKey(base, file.id)
+
+        remotePublicThumbCache.get(cacheKey)?.let { return@withContext it }
+
+        val diskFile = publicThumbDiskFile(cacheKey)
+        if (diskFile != null && diskFile.isFile && diskFile.length() > 0L) {
+            BitmapFactory.decodeFile(diskFile.absolutePath)?.let { cached ->
+                remotePublicThumbCache.put(cacheKey, cached)
+                return@withContext cached
+            }
+        }
+
+        val maxW = 480
+        val maxH = if (file.isComic) 640 else 270
+        val fetchedBytes = client.fetchPublicThumbnail(base, s.token, file.id).getOrNull()
+        if (fetchedBytes != null) {
+            val bmp = CoverImageEncoder.decodeBoundedBitmap(fetchedBytes, maxW, maxH)
+            if (bmp != null) {
+                remotePublicThumbCache.put(cacheKey, bmp)
+                if (diskFile != null) {
+                    runCatching { writePublicThumbDisk(diskFile, fetchedBytes) }
+                }
+                return@withContext bmp
+            }
+        }
+
+        // Fallback extraction under bounded concurrency
+        remoteCoverExtractSem.withPermit {
+            remotePublicThumbCache.get(cacheKey)?.let { return@withPermit it }
+
+            val extracted: Pair<Bitmap, ByteArray>? = if (file.isComic) {
+                val page0 = client.fetchPublicComicPage(base, s.token, file.id, 0).getOrNull()
+                    ?: return@withPermit null
+                CoverImageEncoder.encodeToJpeg(page0, maxWidth = 480, maxHeight = 640, quality = 82)
+            } else if (previewEngine != null) {
+                val frame = extractRemoteVideoPosterFrame(
+                    previewEngine = previewEngine,
+                    streamUrl = streamUrlFor(file.id),
+                    durationHintMs = file.durationMs,
+                    isEncryptedVault = false,
+                    vaultKeyBytes = null
+                ) ?: return@withPermit null
+                CoverImageEncoder.encodeBitmapToJpeg(frame, maxWidth = 480, maxHeight = 270, quality = 82)
+            } else {
+                null
+            }
+
+            if (extracted == null) return@withPermit null
+            val (bmp, jpegBytes) = extracted
+            remotePublicThumbCache.put(cacheKey, bmp)
+            if (diskFile != null) {
+                runCatching { writePublicThumbDisk(diskFile, jpegBytes) }
+            }
+            // Best-effort backfill to router so other clients & WebUI get instant covers
+            scope.launch {
+                val up = client.uploadPublicThumbnail(base, s.token, file.id, jpegBytes, "image/jpeg")
+                if (up.isSuccess) {
+                    _files.update { list ->
+                        list.map { f -> if (f.id == file.id) f.copy(hasThumbnail = true) else f }
+                    }
+                }
+            }
+            bmp
+        }
+    }
+
+    /**
+     * Uploads a user-chosen custom cover for a public remote comic and refreshes caches immediately.
+     */
+    suspend fun updateRemotePublicComicCover(
+        file: RemoteFile,
+        imageBytes: ByteArray
+    ): Result<Bitmap> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        runCatching {
+            val encoded = CoverImageEncoder.encodeToJpeg(
+                rawBytes = imageBytes,
+                maxWidth = 640,
+                maxHeight = 960,
+                quality = 85
+            ) ?: throw IllegalArgumentException("无法解析所选封面图片")
+            val (bmp, jpegBytes) = encoded
+            val base = s.normalizedBaseUrl()
+            client.uploadPublicThumbnail(base, s.token, file.id, jpegBytes, "image/jpeg").getOrThrow()
+            val cacheKey = publicThumbKey(base, file.id)
+            remotePublicThumbCache.put(cacheKey, bmp)
+            publicThumbDiskFile(cacheKey)?.let { df -> runCatching { writePublicThumbDisk(df, jpegBytes) } }
+            _files.update { list ->
+                list.map { f -> if (f.id == file.id) f.copy(hasThumbnail = true) else f }
+            }
+            _coverRevision.value += 1L
+            bmp
+        }
+    }
+
+    /**
+     * Resets a public remote comic's cover back to page 0 of its CBZ archive.
+     */
+    suspend fun resetRemotePublicComicCover(file: RemoteFile): Result<Bitmap> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        val page0 = client.fetchPublicComicPage(s.normalizedBaseUrl(), s.token, file.id, 0)
+            .getOrElse { return@withContext Result.failure(it) }
+        updateRemotePublicComicCover(file, page0)
+    }
+
+    /**
+     * Loads a decrypted cover strictly into RAM for a remote private vault item (video OR comic).
+     * Never writes plaintext thumbnails to disk. When `.tenc` is missing (e.g. ffmpeg-less router
+     * for private videos, or legacy/WebP private comics), extracts a cover via zero-plaintext Range
+     * decryption in RAM and best-effort uploads the AES-256-GCM encrypted `.tenc` back to the router.
+     */
+    suspend fun loadDecryptedRemoteVaultCover(
+        item: RemoteVaultVideo,
+        previewEngine: VideoFramePreviewEngine? = null
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        remoteVaultThumbCache.get(item.id)?.let { return@withContext it }
         val s = settings.value
         if (!s.isConfigured) return@withContext null
         val key = currentRemoteVaultKey() ?: return@withContext null
+        val base = s.normalizedBaseUrl()
+        val maxW = 480
+        val maxH = if (item.isComic) 640 else 270
         try {
-            val encBytes = client.fetchVaultThumbnail(s.normalizedBaseUrl(), s.token, comic.id)
-                .getOrNull() ?: return@withContext null
-            val plainBytes = VaultCipher.decryptGcm(encBytes, key)
-            val bmp = BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size) ?: return@withContext null
-            remoteVaultThumbCache.put(comic.id, bmp)
-            bmp
+            if (item.hasThumbnail) {
+                val encBytes = client.fetchVaultThumbnail(base, s.token, item.id).getOrNull()
+                if (encBytes != null) {
+                    val plainBytes = runCatching { VaultCipher.decryptGcm(encBytes, key) }.getOrNull()
+                    if (plainBytes != null) {
+                        val bmp = CoverImageEncoder.decodeBoundedBitmap(plainBytes, maxW, maxH)
+                        plainBytes.fill(0)
+                        if (bmp != null) {
+                            remoteVaultThumbCache.put(item.id, bmp)
+                            return@withContext bmp
+                        }
+                    }
+                }
+            }
+
+            // Fallback: zero-plaintext Range extraction in RAM + best-effort encrypted .tenc backfill
+            remoteCoverExtractSem.withPermit {
+                remoteVaultThumbCache.get(item.id)?.let { return@withPermit it }
+                val extracted: Pair<Bitmap, ByteArray>? = if (item.isComic) {
+                    runCatching {
+                        val cipherLen = if (item.sizeBytes > 0L) {
+                            item.sizeBytes + VaultCipher.HEADER_SIZE.toLong()
+                        } else -1L
+                        RemoteEncryptedCbzPageSource(
+                            okHttpClient = okHttpClient,
+                            streamUrl = vaultStreamUrlFor(item.id),
+                            headers = authHeaders(),
+                            keyBytes = key,
+                            knownTotalCipherBytes = cipherLen
+                        ).use { src ->
+                            if (src.pageCount <= 0) return@use null
+                            val rawPage0 = src.readPageBytes(0)
+                            val res = CoverImageEncoder.encodeToJpeg(rawPage0, maxWidth = 480, maxHeight = 640, quality = 82)
+                            rawPage0.fill(0)
+                            res
+                        }
+                    }.getOrNull()
+                } else if (previewEngine != null) {
+                    val frame = extractRemoteVideoPosterFrame(
+                        previewEngine = previewEngine,
+                        streamUrl = vaultStreamUrlFor(item.id),
+                        durationHintMs = item.durationMs,
+                        isEncryptedVault = true,
+                        vaultKeyBytes = key
+                    ) ?: return@withPermit null
+                    CoverImageEncoder.encodeBitmapToJpeg(frame, maxWidth = 480, maxHeight = 270, quality = 82)
+                } else {
+                    null
+                }
+
+                if (extracted == null) return@withPermit null
+                val (bmp, jpegBytes) = extracted
+                remoteVaultThumbCache.put(item.id, bmp)
+
+                val encThumb = runCatching { VaultCipher.encryptGcm(jpegBytes, key) }.getOrNull()
+                jpegBytes.fill(0)
+                if (encThumb != null) {
+                    scope.launch {
+                        val up = client.uploadVaultThumbnail(base, s.token, item.id, encThumb)
+                        if (up.isSuccess) {
+                            _vaultVideos.update { list ->
+                                list.map { v -> if (v.id == item.id) v.copy(hasThumbnail = true) else v }
+                            }
+                        }
+                    }
+                }
+                bmp
+            }
         } catch (_: Throwable) {
             null
         } finally {
             key.fill(0)
         }
+    }
+
+    /**
+     * Encrypts a user-chosen cover image strictly in RAM with the remote vault key and uploads
+     * only the AES-256-GCM ciphertext (`.tenc`) to the router (zero plaintext leaves the phone).
+     */
+    suspend fun updateRemoteVaultComicCover(
+        comic: RemoteVaultVideo,
+        imageBytes: ByteArray
+    ): Result<Bitmap> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        val key = currentRemoteVaultKey()
+            ?: return@withContext Result.failure(IllegalStateException("请先用 6 位 PIN 解锁以派生远端私密密钥"))
+        try {
+            runCatching {
+                val encoded = CoverImageEncoder.encodeToJpeg(
+                    rawBytes = imageBytes,
+                    maxWidth = 640,
+                    maxHeight = 960,
+                    quality = 85
+                ) ?: throw IllegalArgumentException("无法解析所选封面图片")
+                val (bmp, jpegBytes) = encoded
+                val encBytes = try {
+                    VaultCipher.encryptGcm(jpegBytes, key)
+                } finally {
+                    jpegBytes.fill(0)
+                }
+                client.uploadVaultThumbnail(s.normalizedBaseUrl(), s.token, comic.id, encBytes).getOrThrow()
+                remoteVaultThumbCache.put(comic.id, bmp)
+                _vaultVideos.update { list ->
+                    list.map { v -> if (v.id == comic.id) v.copy(hasThumbnail = true) else v }
+                }
+                _coverRevision.value += 1L
+                bmp
+            }
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    /**
+     * Resets a remote private vault comic's cover back to page 0 strictly in RAM.
+     */
+    suspend fun resetRemoteVaultComicCover(comic: RemoteVaultVideo): Result<Bitmap> = withContext(Dispatchers.IO) {
+        val key = currentRemoteVaultKey()
+            ?: return@withContext Result.failure(IllegalStateException("请先用 6 位 PIN 解锁以派生远端私密密钥"))
+        val page0Bytes = try {
+            val cipherLen = if (comic.sizeBytes > 0L) {
+                comic.sizeBytes + VaultCipher.HEADER_SIZE.toLong()
+            } else -1L
+            RemoteEncryptedCbzPageSource(
+                okHttpClient = okHttpClient,
+                streamUrl = vaultStreamUrlFor(comic.id),
+                headers = authHeaders(),
+                keyBytes = key,
+                knownTotalCipherBytes = cipherLen
+            ).use { src ->
+                require(src.pageCount > 0) { "漫画不含可用页面" }
+                src.readPageBytes(0)
+            }
+        } catch (t: Throwable) {
+            return@withContext Result.failure(t)
+        } finally {
+            key.fill(0)
+        }
+        try {
+            updateRemoteVaultComicCover(comic, page0Bytes)
+        } finally {
+            page0Bytes.fill(0)
+        }
+    }
+
+    private suspend fun extractRemoteVideoPosterFrame(
+        previewEngine: VideoFramePreviewEngine,
+        streamUrl: String,
+        durationHintMs: Long,
+        isEncryptedVault: Boolean,
+        vaultKeyBytes: ByteArray?
+    ): Bitmap? {
+        val extractor = previewEngine.openRemoteRealtimeExtractor(
+            streamUrl = streamUrl,
+            headers = authHeaders(),
+            okHttpClient = okHttpClient,
+            isEncryptedVault = isEncryptedVault,
+            vaultKeyBytes = vaultKeyBytes
+        )
+        return try {
+            val resolvedDuration = if (durationHintMs > 0L) durationHintMs else extractor.probeDurationMs()
+            val primaryMs = when {
+                resolvedDuration > 10_000L -> minOf((resolvedDuration * 0.15).toLong(), 8_000L)
+                resolvedDuration > 2_000L -> resolvedDuration / 3L
+                else -> 500L
+            }
+            extractor.extractFrameAt(primaryMs, bucketMs = 500L, targetWidth = 480, targetHeight = 270)
+                ?: extractor.extractFrameAt(0L, bucketMs = 250L, targetWidth = 480, targetHeight = 270)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            extractor.close()
+        }
+    }
+
+    private fun publicThumbKey(baseUrl: String, fileId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest("$baseUrl|$fileId".toByteArray(Charsets.UTF_8))
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun publicThumbDiskFile(cacheKey: String): File? {
+        val dir = publicThumbCacheDir ?: return null
+        return File(dir, "$cacheKey.jpg")
+    }
+
+    private fun writePublicThumbDisk(target: File, data: ByteArray) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeBytes(data)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    private fun invalidatePublicThumbCache(fileId: String) {
+        val base = settings.value.normalizedBaseUrl()
+        if (base.isBlank()) return
+        val key = publicThumbKey(base, fileId)
+        remotePublicThumbCache.remove(key)
+        publicThumbDiskFile(key)?.delete()
     }
 
     fun authHeaders(): Map<String, String> = settings.value.authHeaders()
@@ -325,7 +668,8 @@ class RemoteWorkerRepository(
         title: String,
         isPrivate: Boolean,
         vaultRepository: VaultRepository? = null,
-        transferId: String? = null
+        transferId: String? = null,
+        customCoverBytes: ByteArray? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val s = settings.value
         if (!s.isConfigured) {
@@ -368,7 +712,7 @@ class RemoteWorkerRepository(
         var lastReportMs = System.currentTimeMillis()
         var lastReportBytes = 0L
         return@withContext try {
-            val res = client.uploadComicCbz(
+            val res = client.uploadComicCbzWithId(
                 baseUrl = s.normalizedBaseUrl(),
                 token = s.token,
                 cbzFile = cbzFile,
@@ -403,6 +747,23 @@ class RemoteWorkerRepository(
                 } else null,
                 onCallCreated = { activeCall = it }
             )
+            val createdId = res.getOrNull()
+            if (res.isSuccess && !createdId.isNullOrBlank() && customCoverBytes != null && customCoverBytes.isNotEmpty()) {
+                runCatching {
+                    val encoded = CoverImageEncoder.encodeToJpeg(customCoverBytes, maxWidth = 640, maxHeight = 960, quality = 85)
+                    if (encoded != null) {
+                        val (bmp, jpegBytes) = encoded
+                        bmp.recycle()
+                        if (isPrivate && keyBytes != null) {
+                            val encThumb = VaultCipher.encryptGcm(jpegBytes, keyBytes)
+                            jpegBytes.fill(0)
+                            client.uploadVaultThumbnail(s.normalizedBaseUrl(), s.token, createdId, encThumb)
+                        } else {
+                            client.uploadPublicThumbnail(s.normalizedBaseUrl(), s.token, createdId, jpegBytes, "image/jpeg")
+                        }
+                    }
+                }
+            }
             if (res.isSuccess) {
                 if (isPrivate && vaultRepository != null && vaultRepository.mode.value == VaultMode.REAL) {
                     refreshRemoteVault(vaultRepository)
@@ -410,7 +771,7 @@ class RemoteWorkerRepository(
                     refreshFilesAsync()
                 }
             }
-            res
+            res.map { Unit }
         } catch (ce: CancellationException) {
             throw ce
         } finally {
@@ -677,6 +1038,9 @@ class RemoteWorkerRepository(
                 }
 
                 if (isPrivate) {
+                    val remoteThumbBytes = if (file.hasThumbnail) {
+                        client.fetchPublicThumbnail(s.normalizedBaseUrl(), s.token, file.id).getOrNull()
+                    } else null
                     // Zero-plaintext streaming ingest directly into local encrypted vault
                     if (totalLen > 0L) {
                         vaultRepository.ingestDecryptedComicStreamDirectly(
@@ -684,6 +1048,7 @@ class RemoteWorkerRepository(
                             plaintextLength = totalLen,
                             title = file.title,
                             pageCountHint = file.pageCount,
+                            customCoverBytes = remoteThumbBytes,
                             onProgress = { done, _ -> emitProgress(done, "流式加密写入本机私密漫画库") }
                         )
                     } else {
@@ -696,6 +1061,7 @@ class RemoteWorkerRepository(
                             plaintextLength = raw.size.toLong(),
                             title = file.title,
                             pageCountHint = file.pageCount,
+                            customCoverBytes = remoteThumbBytes,
                             onProgress = { done, _ -> emitProgress(done, "流式加密写入本机私密漫画库") }
                         )
                     }
@@ -833,12 +1199,22 @@ class RemoteWorkerRepository(
                         return outLen
                     }
                 }
-                val saved = vaultRepository.ingestDecryptedComicStreamDirectly(
-                    plaintextStream = decryptingStream,
-                    plaintextLength = hdr.plaintextLength,
-                    title = comic.title,
-                    pageCountHint = comic.pageCount
-                )
+                val remotePlainCover = if (comic.hasThumbnail) {
+                    client.fetchVaultThumbnail(s.normalizedBaseUrl(), s.token, comic.id).getOrNull()?.let { encThumb ->
+                        runCatching { VaultCipher.decryptGcm(encThumb, remoteKey) }.getOrNull()
+                    }
+                } else null
+                val saved = try {
+                    vaultRepository.ingestDecryptedComicStreamDirectly(
+                        plaintextStream = decryptingStream,
+                        plaintextLength = hdr.plaintextLength,
+                        title = comic.title,
+                        pageCountHint = comic.pageCount,
+                        customCoverBytes = remotePlainCover
+                    )
+                } finally {
+                    remotePlainCover?.fill(0)
+                }
                 Result.success(saved)
             }
         } catch (ce: CancellationException) {
@@ -1131,13 +1507,23 @@ class RemoteWorkerRepository(
                         return outLen
                     }
                 }
-                val saved = vaultRepository.ingestDecryptedStreamDirectly(
-                    plaintextStream = decryptingStream,
-                    plaintextLength = hdr.plaintextLength,
-                    title = video.title,
-                    durationMs = video.durationMs,
-                    resolutionLabel = video.resolutionLabel
-                )
+                val remotePlainThumb = if (video.hasThumbnail) {
+                    client.fetchVaultThumbnail(s.normalizedBaseUrl(), s.token, video.id).getOrNull()?.let { encThumb ->
+                        runCatching { VaultCipher.decryptGcm(encThumb, remoteKey) }.getOrNull()
+                    }
+                } else null
+                val saved = try {
+                    vaultRepository.ingestDecryptedStreamDirectly(
+                        plaintextStream = decryptingStream,
+                        plaintextLength = hdr.plaintextLength,
+                        title = video.title,
+                        durationMs = video.durationMs,
+                        resolutionLabel = video.resolutionLabel,
+                        preExtractedThumbBytes = remotePlainThumb
+                    )
+                } finally {
+                    remotePlainThumb?.fill(0)
+                }
                 Result.success(saved)
             }
         } catch (ce: CancellationException) {
@@ -1322,6 +1708,7 @@ class RemoteWorkerRepository(
         scope.launch {
             val res = client.deleteFile(s.normalizedBaseUrl(), s.token, fileId)
             if (res.isSuccess) {
+                invalidatePublicThumbCache(fileId)
                 refreshFiles()
             }
             onResult(res)

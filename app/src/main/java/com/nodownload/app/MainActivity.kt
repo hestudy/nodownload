@@ -60,6 +60,7 @@ class MainActivity : FragmentActivity() {
                     downloadManager = app.downloadManager,
                     settingsStore = app.settingsStore,
                     thumbnailCache = app.thumbnailCache,
+                    comicCoverStore = app.comicCoverStore,
                     previewEngine = app.previewEngine,
                     vaultRepository = app.vaultRepository,
                     appUpdateManager = app.appUpdateManager,

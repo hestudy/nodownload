@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	Version              = "1.9.2"
+	Version              = "1.9.3"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -1043,8 +1043,12 @@ func (m *Manager) registerCompletedComicFile(title, outputPath string, pageCount
 			pageCount = summary.PageCount
 		}
 		if len(summary.CoverBytes) > 0 {
+			thumbBytes := comic.MakeCoverThumbnail(summary.CoverBytes, 480, 640, 82)
+			if len(thumbBytes) == 0 {
+				thumbBytes = summary.CoverBytes
+			}
 			_ = os.MkdirAll(m.thumbsDir, 0o755)
-			if os.WriteFile(m.ThumbnailPath(fileID), summary.CoverBytes, 0o644) == nil {
+			if os.WriteFile(m.ThumbnailPath(fileID), thumbBytes, 0o644) == nil {
 				hasThumb = true
 			}
 		}
@@ -1248,6 +1252,27 @@ func (m *Manager) RefreshLibrary() []*RemoteFile {
 		fullPath := filepath.Join(m.cfg.OutputDir, name)
 		existing, ok := m.files[id]
 		if ok && existing.SizeBytes == info.Size() && existing.FilePath == fullPath && (!isComic || existing.MediaKind == "comic") {
+			_, thumbErr := os.Stat(m.ThumbnailPath(id))
+			hasThumb := thumbErr == nil
+			if isComic && !hasThumb {
+				if summary, sErr := comic.InspectCbz(fullPath, true); sErr == nil {
+					if summary.PageCount > 0 && existing.PageCount <= 0 {
+						existing.PageCount = summary.PageCount
+						existing.ResolutionLabel = fmt.Sprintf("%dP CBZ", summary.PageCount)
+					}
+					if len(summary.CoverBytes) > 0 {
+						thumbBytes := comic.MakeCoverThumbnail(summary.CoverBytes, 480, 640, 82)
+						if len(thumbBytes) == 0 {
+							thumbBytes = summary.CoverBytes
+						}
+						_ = os.MkdirAll(m.thumbsDir, 0o755)
+						if os.WriteFile(m.ThumbnailPath(id), thumbBytes, 0o644) == nil {
+							hasThumb = true
+						}
+					}
+				}
+			}
+			existing.HasThumbnail = hasThumb
 			continue
 		}
 		title := strings.TrimSuffix(name, filepath.Ext(name))
@@ -1360,6 +1385,109 @@ func (m *Manager) DeleteFile(id string) error {
 
 func (m *Manager) ThumbnailPath(fileID string) string {
 	return filepath.Join(m.thumbsDir, fileID+".jpg")
+}
+
+// EnsurePublicThumbnail returns the cached thumbnail path for fileID, generating it on demand
+// for comics (extracting page 0) or videos (when ffmpeg is installed) if missing.
+func (m *Manager) EnsurePublicThumbnail(ctx context.Context, fileID string) (string, error) {
+	rf := m.GetFile(fileID)
+	if rf == nil {
+		m.RefreshLibrary()
+		rf = m.GetFile(fileID)
+	}
+	if rf == nil {
+		return "", os.ErrNotExist
+	}
+	thumbPath := m.ThumbnailPath(rf.ID)
+	if fi, err := os.Stat(thumbPath); err == nil && fi.Size() > 0 {
+		return thumbPath, nil
+	}
+
+	isComic := rf.MediaKind == "comic" || strings.HasSuffix(strings.ToLower(rf.FileName), ".cbz")
+	if isComic {
+		summary, err := comic.InspectCbz(rf.FilePath, true)
+		if err != nil || len(summary.CoverBytes) == 0 {
+			return "", os.ErrNotExist
+		}
+		thumbBytes := comic.MakeCoverThumbnail(summary.CoverBytes, 480, 640, 82)
+		if len(thumbBytes) == 0 {
+			thumbBytes = summary.CoverBytes
+		}
+		if err := m.writeThumbAtomic(thumbPath, thumbBytes); err != nil {
+			return "", err
+		}
+		m.markFileHasThumbnail(rf.ID, true)
+		return thumbPath, nil
+	}
+
+	if m.remuxer.HasFFmpeg() {
+		if err := m.remuxer.ExtractThumbnail(ctx, rf.FilePath, thumbPath); err == nil {
+			m.markFileHasThumbnail(rf.ID, true)
+			return thumbPath, nil
+		}
+	}
+	return "", os.ErrNotExist
+}
+
+// SavePublicThumbnail validates and atomically persists a client-uploaded cover/thumbnail
+// (used for custom comic covers and client-extracted video thumbnails on ffmpeg-less routers).
+func (m *Manager) SavePublicThumbnail(fileID string, raw []byte) (int64, error) {
+	if len(raw) == 0 {
+		return 0, errors.New("thumbnail payload is empty")
+	}
+	if len(raw) > 4*1024*1024 {
+		return 0, errors.New("thumbnail payload exceeds 4 MiB limit")
+	}
+	if !comic.IsValidImageHeader(raw) {
+		return 0, errors.New("thumbnail must be a valid JPEG, PNG, WebP, GIF, or BMP image")
+	}
+	rf := m.GetFile(fileID)
+	if rf == nil {
+		m.RefreshLibrary()
+		rf = m.GetFile(fileID)
+	}
+	if rf == nil {
+		return 0, os.ErrNotExist
+	}
+
+	outBytes := comic.MakeCoverThumbnail(raw, 640, 960, 84)
+	if len(outBytes) == 0 {
+		if len(raw) <= 2*1024*1024 {
+			outBytes = raw
+		} else {
+			return 0, errors.New("failed to process thumbnail image")
+		}
+	}
+	thumbPath := m.ThumbnailPath(rf.ID)
+	if err := m.writeThumbAtomic(thumbPath, outBytes); err != nil {
+		return 0, err
+	}
+	m.markFileHasThumbnail(rf.ID, true)
+	return int64(len(outBytes)), nil
+}
+
+func (m *Manager) writeThumbAtomic(thumbPath string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(thumbPath), 0o755); err != nil {
+		return err
+	}
+	tmp := thumbPath + ".tmp." + newID()[:6]
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, thumbPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) markFileHasThumbnail(fileID string, hasThumb bool) {
+	m.mu.Lock()
+	if f, ok := m.files[fileID]; ok && f.HasThumbnail != hasThumb {
+		f.HasThumbnail = hasThumb
+		m.persistFilesLocked()
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) allocateOutputFileName(title string) string {

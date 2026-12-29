@@ -243,6 +243,11 @@ func (s *Server) handleFileByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "thumb" && r.Method == http.MethodPut {
+		s.handleUploadPublicThumbnail(w, r, id)
+		return
+	}
+
 	if len(parts) == 2 && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		switch parts[1] {
 		case "stream":
@@ -315,12 +320,11 @@ func (s *Server) serveFileStream(w http.ResponseWriter, r *http.Request, id stri
 }
 
 func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request, id string) {
-	rf := s.manager.GetFile(id)
-	if rf == nil {
+	thumbPath, err := s.manager.EnsurePublicThumbnail(r.Context(), id)
+	if err != nil {
 		writeError(w, http.StatusNotFound, "thumbnail unavailable")
 		return
 	}
-	thumbPath := s.manager.ThumbnailPath(rf.ID)
 	f, err := os.Open(thumbPath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "thumbnail unavailable")
@@ -333,8 +337,35 @@ func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request, id strin
 		return
 	}
 	w.Header().Set("Content-Type", detectThumbContentType(f))
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("ETag", fmt.Sprintf(`"th-%s-%d-%d"`, id, fi.Size(), fi.ModTime().UnixNano()))
+	w.Header().Set("Cache-Control", "public, max-age=300, must-revalidate")
 	http.ServeContent(w, r, id+".jpg", fi.ModTime(), f)
+}
+
+func (s *Server) handleUploadPublicThumbnail(w http.ResponseWriter, r *http.Request, id string) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read thumbnail body")
+		return
+	}
+	if len(raw) > 4*1024*1024 {
+		writeError(w, http.StatusRequestEntityTooLarge, "thumbnail exceeds 4 MiB limit")
+		return
+	}
+	written, err := s.manager.SavePublicThumbnail(id, raw)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           id,
+		"hasThumbnail": true,
+		"sizeBytes":    written,
+	})
 }
 
 func detectThumbContentType(f *os.File) string {
@@ -555,6 +586,11 @@ func (s *Server) handleVaultFileByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "thumb" && r.Method == http.MethodPut {
+		s.handleUploadVaultThumbnail(w, r, id)
+		return
+	}
+
 	if len(parts) == 2 && parts[1] == "thumb" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		thumbPath, err := s.manager.GetVaultThumbPath(id)
 		if err != nil {
@@ -574,12 +610,37 @@ func (s *Server) handleVaultFileByID(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("ETag", fmt.Sprintf(`"vt-%s-%d"`, id, fi.Size()))
+		w.Header().Set("ETag", fmt.Sprintf(`"vt-%s-%d-%d"`, id, fi.Size(), fi.ModTime().UnixNano()))
 		http.ServeContent(w, r, id+".tenc", fi.ModTime(), f)
 		return
 	}
 
 	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleUploadVaultThumbnail(w http.ResponseWriter, r *http.Request, id string) {
+	encBytes, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read encrypted thumbnail body")
+		return
+	}
+	if len(encBytes) > 4*1024*1024 {
+		writeError(w, http.StatusRequestEntityTooLarge, "encrypted thumbnail exceeds 4 MiB limit")
+		return
+	}
+	if err := s.manager.SaveVaultThumbnail(id, encBytes); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "vault file not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           id,
+		"hasThumbnail": true,
+		"encSizeBytes": len(encBytes),
+	})
 }
 
 func (s *Server) handleVaultUpload(w http.ResponseWriter, r *http.Request) {

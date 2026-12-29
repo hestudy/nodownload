@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -184,6 +185,44 @@ func (m *Manager) GetVaultThumbPath(id string) (string, error) {
 	return p, nil
 }
 
+// SaveVaultThumbnail atomically persists a client-side AES-256-GCM encrypted thumbnail blob
+// (.tenc) for an existing encrypted vault item (zero plaintext touches the router).
+func (m *Manager) SaveVaultThumbnail(id string, encBytes []byte) error {
+	if !validVaultIDRegex.MatchString(id) {
+		return os.ErrNotExist
+	}
+	if len(encBytes) < 28 {
+		return errors.New("encrypted thumbnail must be a valid AES-GCM blob (>= 28 bytes)")
+	}
+	if len(encBytes) > 4*1024*1024 {
+		return errors.New("encrypted thumbnail exceeds 4 MiB limit")
+	}
+	if err := verifyExternalMount(m.cfg.RequireMount); err != nil {
+		return err
+	}
+	m.vaultMu.Lock()
+	defer m.vaultMu.Unlock()
+
+	blobsDir := m.vaultBlobsDir()
+	encPath := filepath.Join(blobsDir, id+".enc")
+	if _, err := os.Stat(encPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	thumbPath := filepath.Join(blobsDir, id+".tenc")
+	tmpThumb := thumbPath + ".tmp." + newID()[:6]
+	if err := os.WriteFile(tmpThumb, encBytes, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpThumb, thumbPath); err != nil {
+		_ = os.Remove(tmpThumb)
+		return err
+	}
+	return nil
+}
+
 func (m *Manager) DeleteVaultFile(id string) error {
 	if !validVaultIDRegex.MatchString(id) {
 		return os.ErrNotExist
@@ -210,6 +249,15 @@ func (m *Manager) EncryptMp4ToVaultWithProgress(
 	key []byte,
 	onProgress func(done, total int64),
 ) (*VaultEncryptedFile, error) {
+	return m.encryptMp4ToVaultInternal(plainMp4Path, title, key, nil, onProgress)
+}
+
+func (m *Manager) encryptMp4ToVaultInternal(
+	plainMp4Path, title string,
+	key []byte,
+	preExtractedThumb []byte,
+	onProgress func(done, total int64),
+) (*VaultEncryptedFile, error) {
 	if len(key) != 32 {
 		return nil, errors.New("invalid vault key length")
 	}
@@ -227,12 +275,22 @@ func (m *Manager) EncryptMp4ToVaultWithProgress(
 	}
 	meta := remux.ProbeMP4(plainMp4Path)
 
+	// Best-effort in-memory poster extraction (zero plaintext thumbnail written to disk)
+	thumbBytes := preExtractedThumb
+	if len(thumbBytes) == 0 && m.remuxer.HasFFmpeg() {
+		if extracted, tErr := m.remuxer.ExtractThumbnailBytes(context.Background(), plainMp4Path); tErr == nil && len(extracted) > 0 {
+			thumbBytes = extracted
+		}
+	}
+
 	id := newID()
 	encPath := filepath.Join(blobsDir, id+".enc")
 	metaPath := filepath.Join(blobsDir, id+".meta.enc")
+	thumbPath := filepath.Join(blobsDir, id+".tenc")
 
 	encSize, err := vaultcrypto.EncryptFileToVaultWithProgress(plainMp4Path, encPath, key, onProgress)
 	if err != nil {
+		vaultcrypto.Wipe(thumbBytes)
 		return nil, fmt.Errorf("encrypt video to vault: %w", err)
 	}
 
@@ -249,23 +307,40 @@ func (m *Manager) EncryptMp4ToVaultWithProgress(
 	}
 	metaJSON, err := json.Marshal(plainMeta)
 	if err != nil {
+		vaultcrypto.Wipe(thumbBytes)
 		_ = os.Remove(encPath)
 		return nil, err
 	}
 	encMeta, err := vaultcrypto.EncryptBytesGCM(metaJSON, key)
 	if err != nil {
+		vaultcrypto.Wipe(thumbBytes)
 		_ = os.Remove(encPath)
 		return nil, fmt.Errorf("encrypt vault metadata: %w", err)
 	}
 	tmpMeta := metaPath + ".tmp"
 	if err := os.WriteFile(tmpMeta, encMeta, 0o600); err != nil {
+		vaultcrypto.Wipe(thumbBytes)
 		_ = os.Remove(encPath)
 		return nil, err
 	}
 	if err := os.Rename(tmpMeta, metaPath); err != nil {
+		vaultcrypto.Wipe(thumbBytes)
 		_ = os.Remove(tmpMeta)
 		_ = os.Remove(encPath)
 		return nil, err
+	}
+
+	hasThumb := false
+	if len(thumbBytes) > 0 {
+		if encThumb, tErr := vaultcrypto.EncryptBytesGCM(thumbBytes, key); tErr == nil {
+			tmpThumb := thumbPath + ".tmp"
+			if os.WriteFile(tmpThumb, encThumb, 0o600) == nil && os.Rename(tmpThumb, thumbPath) == nil {
+				hasThumb = true
+			} else {
+				_ = os.Remove(tmpThumb)
+			}
+		}
+		vaultcrypto.Wipe(thumbBytes)
 	}
 
 	// Immediately remove plaintext source
@@ -275,6 +350,7 @@ func (m *Manager) EncryptMp4ToVaultWithProgress(
 		ID:           id,
 		EncSizeBytes: encSize,
 		MetaEncB64:   base64.StdEncoding.EncodeToString(encMeta),
+		HasThumbnail: hasThumb,
 		AddedAt:      now,
 	}, nil
 }
@@ -283,6 +359,16 @@ func (m *Manager) EncryptCbzToVaultWithProgress(
 	plainCbzPath, title string,
 	pageCount int,
 	key []byte,
+	onProgress func(done, total int64),
+) (*VaultEncryptedFile, error) {
+	return m.encryptCbzToVaultInternal(plainCbzPath, title, pageCount, key, nil, onProgress)
+}
+
+func (m *Manager) encryptCbzToVaultInternal(
+	plainCbzPath, title string,
+	pageCount int,
+	key []byte,
+	customCoverBytes []byte,
 	onProgress func(done, total int64),
 ) (*VaultEncryptedFile, error) {
 	if len(key) != 32 {
@@ -301,11 +387,17 @@ func (m *Manager) EncryptCbzToVaultWithProgress(
 		return nil, err
 	}
 	var coverBytes []byte
-	if summary, sErr := comic.InspectCbz(plainCbzPath, true); sErr == nil {
+	if len(customCoverBytes) > 0 {
+		coverBytes = comic.MakeCoverThumbnail(customCoverBytes, 480, 640, 82)
+		if len(coverBytes) == 0 {
+			coverBytes = customCoverBytes
+		}
+	}
+	if summary, sErr := comic.InspectCbz(plainCbzPath, len(coverBytes) == 0); sErr == nil {
 		if pageCount <= 0 {
 			pageCount = summary.PageCount
 		}
-		if len(summary.CoverBytes) > 0 {
+		if len(coverBytes) == 0 && len(summary.CoverBytes) > 0 {
 			coverBytes = comic.MakeCoverThumbnail(summary.CoverBytes, 480, 640, 80)
 		}
 	}
@@ -544,15 +636,22 @@ func (m *Manager) ImportPublicFileToVault(fileID string, key []byte) (*VaultEncr
 		m.mu.Unlock()
 	}
 
+	// Preserve any existing public thumbnail (e.g., custom comic cover or client-backfilled video poster)
+	var existingPublicThumb []byte
+	if b, rErr := os.ReadFile(m.ThumbnailPath(fileID)); rErr == nil && len(b) > 0 {
+		existingPublicThumb = b
+	}
+
 	var (
 		vf  *VaultEncryptedFile
 		err error
 	)
 	if rf.MediaKind == "comic" || strings.HasSuffix(strings.ToLower(rf.FileName), ".cbz") {
-		vf, err = m.EncryptCbzToVaultWithProgress(rf.FilePath, rf.Title, rf.PageCount, key, progressCb)
+		vf, err = m.encryptCbzToVaultInternal(rf.FilePath, rf.Title, rf.PageCount, key, existingPublicThumb, progressCb)
 	} else {
-		vf, err = m.EncryptMp4ToVaultWithProgress(rf.FilePath, rf.Title, key, progressCb)
+		vf, err = m.encryptMp4ToVaultInternal(rf.FilePath, rf.Title, key, existingPublicThumb, progressCb)
 	}
+	vaultcrypto.Wipe(existingPublicThumb)
 	if err != nil {
 		return nil, err
 	}

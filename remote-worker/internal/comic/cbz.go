@@ -468,8 +468,32 @@ func readCbzPageFallback(cbzPath string, index int) ([]byte, string, error) {
 	return data, ContentTypeForName(target.Name), nil
 }
 
+// IsValidImageHeader reports whether data starts with a recognized JPEG, PNG, GIF, WebP, or BMP signature.
+func IsValidImageHeader(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return true
+	}
+	if data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 {
+		return true
+	}
+	if data[0] == 'G' && data[1] == 'I' && data[2] == 'F' {
+		return true
+	}
+	if data[0] == 'B' && data[1] == 'M' {
+		return true
+	}
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return true
+	}
+	return false
+}
+
 // MakeCoverThumbnail scales down a cover image to JPEG within maxWidth x maxHeight.
-// If decoding fails (e.g. WebP or tiny synthetic fixtures), returns raw unchanged when <= 256 KiB.
+// If Go stdlib decoding fails (e.g. WebP or synthetic test fixtures), returns raw unchanged
+// when <= 2 MiB so Android/browsers can still decode WebP covers seamlessly.
 func MakeCoverThumbnail(raw []byte, maxWidth, maxHeight, quality int) []byte {
 	if len(raw) == 0 {
 		return nil
@@ -479,6 +503,9 @@ func MakeCoverThumbnail(raw []byte, maxWidth, maxHeight, quality int) []byte {
 	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
+		if len(raw) <= 2*1024*1024 && IsValidImageHeader(raw) {
+			return raw
+		}
 		if len(raw) <= 256*1024 {
 			return raw
 		}

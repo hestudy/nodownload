@@ -163,7 +163,26 @@ class RemoteWorkerClient(
         vaultKeyB64: String? = null,
         onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
         onCallCreated: ((Call) -> Unit)? = null
-    ): Result<Unit> = uploadComicCbzBody(
+    ): Result<Unit> = uploadComicCbzBodyWithId(
+        baseUrl = baseUrl,
+        token = token,
+        body = CountingFileRequestBody(cbzFile, CBZ_MEDIA_TYPE, onProgress),
+        title = title,
+        isPrivate = isPrivate,
+        vaultKeyB64 = vaultKeyB64,
+        onCallCreated = onCallCreated
+    ).map { Unit }
+
+    suspend fun uploadComicCbzWithId(
+        baseUrl: String,
+        token: String,
+        cbzFile: File,
+        title: String,
+        isPrivate: Boolean = false,
+        vaultKeyB64: String? = null,
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): Result<String?> = uploadComicCbzBodyWithId(
         baseUrl = baseUrl,
         token = token,
         body = CountingFileRequestBody(cbzFile, CBZ_MEDIA_TYPE, onProgress),
@@ -181,7 +200,25 @@ class RemoteWorkerClient(
         isPrivate: Boolean = false,
         vaultKeyB64: String? = null,
         onCallCreated: ((Call) -> Unit)? = null
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<Unit> = uploadComicCbzBodyWithId(
+        baseUrl = baseUrl,
+        token = token,
+        body = body,
+        title = title,
+        isPrivate = isPrivate,
+        vaultKeyB64 = vaultKeyB64,
+        onCallCreated = onCallCreated
+    ).map { Unit }
+
+    suspend fun uploadComicCbzBodyWithId(
+        baseUrl: String,
+        token: String,
+        body: RequestBody,
+        title: String,
+        isPrivate: Boolean = false,
+        vaultKeyB64: String? = null,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
             val url = "${normalizeUrl(baseUrl)}/api/v1/comics/upload"
             val encodedTitle = URLEncoder.encode(title.ifBlank { "未命名漫画" }, "UTF-8").replace("+", "%20")
@@ -194,8 +231,12 @@ class RemoteWorkerClient(
                     reqBuilder.header("X-Vault-Key-B64", vaultKeyB64)
                 }
             }
-            executeJson(reqBuilder.build(), httpClient = longOpClient, onCallCreated = onCallCreated)
-            Unit
+            val obj = executeJson(reqBuilder.build(), httpClient = longOpClient, onCallCreated = onCallCreated)
+            if (isPrivate) {
+                obj.optJSONObject("vaultFile")?.optString("id")?.takeIf { it.isNotBlank() }
+            } else {
+                obj.optJSONObject("file")?.optString("id")?.takeIf { it.isNotBlank() }
+            }
         }.recoverCatching { err ->
             if (err is RemoteApiException) throw err
             throw IOException(formatFriendlyError(err), err)
@@ -238,6 +279,59 @@ class RemoteWorkerClient(
         }
     }
 
+    suspend fun fetchPublicThumbnail(
+        baseUrl: String,
+        token: String,
+        fileId: String
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/files/$fileId/thumb"
+            client.newCall(newRequest(url, token).get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw RemoteApiException(resp.code, "获取远端封面失败 (HTTP ${resp.code})")
+                }
+                resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+                    ?: throw IOException("远端封面为空")
+            }
+        }
+    }
+
+    suspend fun uploadPublicThumbnail(
+        baseUrl: String,
+        token: String,
+        fileId: String,
+        imageBytes: ByteArray,
+        contentType: String = "image/jpeg"
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/files/$fileId/thumb"
+            val body = imageBytes.toRequestBody(contentType.toMediaType())
+            executeJson(newRequest(url, token).put(body).build())
+            Unit
+        }.recoverCatching { err ->
+            if (err is RemoteApiException) throw err
+            throw IOException(formatFriendlyError(err), err)
+        }
+    }
+
+    suspend fun fetchPublicComicPage(
+        baseUrl: String,
+        token: String,
+        fileId: String,
+        pageIndex: Int
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/files/$fileId/pages/$pageIndex"
+            client.newCall(newRequest(url, token).header("Accept-Encoding", "identity").get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw RemoteApiException(resp.code, "拉取远端漫画第 ${pageIndex + 1} 页失败 (HTTP ${resp.code})")
+                }
+                resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+                    ?: throw IOException("远端漫画页面为空")
+            }
+        }
+    }
+
     suspend fun fetchVaultThumbnail(
         baseUrl: String,
         token: String,
@@ -251,6 +345,23 @@ class RemoteWorkerClient(
                 }
                 resp.body?.bytes() ?: throw IOException("远端私密封面为空")
             }
+        }
+    }
+
+    suspend fun uploadVaultThumbnail(
+        baseUrl: String,
+        token: String,
+        fileId: String,
+        encryptedThumbBytes: ByteArray
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/vault/files/$fileId/thumb"
+            val body = encryptedThumbBytes.toRequestBody("application/octet-stream".toMediaType())
+            executeJson(newRequest(url, token).put(body).build())
+            Unit
+        }.recoverCatching { err ->
+            if (err is RemoteApiException) throw err
+            throw IOException(formatFriendlyError(err), err)
         }
     }
 

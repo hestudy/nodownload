@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Base64
 import com.nodownload.app.comic.CbzArchive
+import com.nodownload.app.comic.CoverImageEncoder
 import com.nodownload.app.comic.LibraryComic
 import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.LibraryVideo
@@ -97,6 +98,9 @@ class VaultRepository(
 
     private val _cryptoTasks = MutableStateFlow<Map<String, VaultCryptoTaskProgress>>(emptyMap())
     val cryptoTasks: StateFlow<Map<String, VaultCryptoTaskProgress>> = _cryptoTasks.asStateFlow()
+
+    private val _coverRevision = MutableStateFlow(0L)
+    val coverRevision: StateFlow<Long> = _coverRevision.asStateFlow()
 
     fun isCryptoInProgress(id: String): Boolean = _cryptoTasks.value.containsKey(id)
 
@@ -289,10 +293,12 @@ class VaultRepository(
         plaintextLength: Long,
         title: String,
         durationMs: Long,
-        resolutionLabel: String
+        resolutionLabel: String,
+        preExtractedThumbBytes: ByteArray? = null
     ): VaultVideo = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString()
         val encVideoFile = File(mediaDir, "$id.enc")
+        val encThumbFile = File(thumbsDir, "$id.tenc")
         val key = dataKey()
 
         try {
@@ -304,11 +310,17 @@ class VaultRepository(
             throw t
         }
 
+        val thumbSaved = if (preExtractedThumbBytes != null && preExtractedThumbBytes.isNotEmpty()) {
+            encryptCoverBytes(preExtractedThumbBytes, encThumbFile, key)
+        } else {
+            extractAndEncryptEncryptedVideoThumbnail(encVideoFile, durationMs, encThumbFile, key)
+        }
+
         val entry = VaultVideo(
             id = id,
             title = title,
             encryptedFilePath = encVideoFile.absolutePath,
-            encryptedThumbPath = null,
+            encryptedThumbPath = if (thumbSaved) encThumbFile.absolutePath else null,
             sizeBytes = plaintextLength,
             durationMs = durationMs,
             resolutionLabel = resolutionLabel.ifBlank { "MP4" },
@@ -508,11 +520,27 @@ class VaultRepository(
     }
 
     suspend fun loadDecryptedThumbnail(video: VaultVideo): Bitmap? = withContext(Dispatchers.IO) {
-        val path = video.encryptedThumbPath ?: return@withContext null
-        val file = File(path)
-        if (!file.exists()) return@withContext null
+        val key = dataKey()
+        val path = video.encryptedThumbPath
+        if (path != null) {
+            val file = File(path)
+            if (file.exists()) {
+                val decoded = runCatching {
+                    val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), key)
+                    BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
+                }.getOrNull()
+                if (decoded != null) return@withContext decoded
+            }
+        }
+        // Lazy zero-plaintext backfill for legacy pulled vault videos missing encrypted thumbnails
+        val encVideoFile = File(video.encryptedFilePath)
+        if (!encVideoFile.exists()) return@withContext null
+        val encThumbFile = File(thumbsDir, "${video.id}.tenc")
+        val saved = extractAndEncryptEncryptedVideoThumbnail(encVideoFile, video.durationMs, encThumbFile, key)
+        if (!saved) return@withContext null
+        updateVideoThumbPathInIndex(video, encThumbFile.absolutePath)
         runCatching {
-            val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), dataKey())
+            val plainJpeg = VaultCipher.decryptGcm(encThumbFile.readBytes(), key)
             BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
         }.getOrNull()
     }
@@ -525,16 +553,20 @@ class VaultRepository(
         sourceCbz: File,
         title: String,
         pageCountHint: Int = 0,
+        customCoverBytes: ByteArray? = null,
         onProgress: ((bytesProcessed: Long, totalBytes: Long) -> Unit)? = null
     ): VaultComic = withContext(Dispatchers.IO) {
-        val summary = runCatching { CbzArchive.inspectCbz(sourceCbz, readCover = true) }.getOrNull()
+        val summary = runCatching {
+            CbzArchive.inspectCbz(sourceCbz, readCover = customCoverBytes == null)
+        }.getOrNull()
         val pageCount = summary?.pageCount?.takeIf { it > 0 } ?: pageCountHint
         val id = UUID.randomUUID().toString()
         val encCbzFile = File(mediaDir, "$id.cenc")
         val encThumbFile = File(thumbsDir, "$id.ctenc")
         val key = dataKey()
 
-        val thumbSaved = summary?.coverBytes?.let { coverRaw ->
+        val coverSource = customCoverBytes?.takeIf { it.isNotEmpty() } ?: summary?.coverBytes
+        val thumbSaved = coverSource?.let { coverRaw ->
             encryptCoverBytes(coverRaw, encThumbFile, key)
         } ?: false
 
@@ -580,6 +612,7 @@ class VaultRepository(
         plaintextLength: Long,
         title: String,
         pageCountHint: Int = 0,
+        customCoverBytes: ByteArray? = null,
         onProgress: ((bytesProcessed: Long, totalBytes: Long) -> Unit)? = null
     ): VaultComic = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString()
@@ -597,13 +630,17 @@ class VaultRepository(
         }
 
         var resolvedPageCount = pageCountHint
-        var thumbSaved = false
+        var thumbSaved = customCoverBytes?.takeIf { it.isNotEmpty() }?.let { raw ->
+            encryptCoverBytes(raw, encThumbFile, key)
+        } ?: false
         runCatching {
             CbzArchive.openEncrypted(encCbzFile, key).use { src ->
                 if (src.pageCount > 0) {
                     resolvedPageCount = src.pageCount
-                    val coverBytes = src.readPageBytes(0)
-                    thumbSaved = encryptCoverBytes(coverBytes, encThumbFile, key)
+                    if (!thumbSaved) {
+                        val coverBytes = src.readPageBytes(0)
+                        thumbSaved = encryptCoverBytes(coverBytes, encThumbFile, key)
+                    }
                 }
             }
         }
@@ -626,13 +663,17 @@ class VaultRepository(
         entry
     }
 
-    suspend fun hideExistingLibraryComic(comic: LibraryComic): VaultComic = withContext(Dispatchers.IO) {
+    suspend fun hideExistingLibraryComic(
+        comic: LibraryComic,
+        customCoverBytes: ByteArray? = null
+    ): VaultComic = withContext(Dispatchers.IO) {
         val srcFile = File(comic.filePath)
         require(srcFile.exists()) { "原漫画文件不存在" }
         val entry = ingestCbzDirectly(
             sourceCbz = srcFile,
             title = comic.title,
-            pageCountHint = comic.pageCount
+            pageCountHint = comic.pageCount,
+            customCoverBytes = customCoverBytes
         )
         srcFile.delete()
         comic.publicUri?.let { uriStr ->
@@ -671,31 +712,164 @@ class VaultRepository(
     }
 
     suspend fun loadDecryptedComicCover(comic: VaultComic): Bitmap? = withContext(Dispatchers.IO) {
-        val path = comic.encryptedThumbPath ?: return@withContext null
-        val file = File(path)
-        if (!file.exists()) return@withContext null
-        runCatching {
-            val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), dataKey())
-            BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
+        val key = dataKey()
+        val path = comic.encryptedThumbPath
+        if (path != null) {
+            val file = File(path)
+            if (file.exists()) {
+                val decoded = runCatching {
+                    val plainJpeg = VaultCipher.decryptGcm(file.readBytes(), key)
+                    BitmapFactory.decodeByteArray(plainJpeg, 0, plainJpeg.size)
+                }.getOrNull()
+                if (decoded != null) return@withContext decoded
+            }
+        }
+        // Lazy zero-plaintext backfill from page 0 of encrypted .cenc archive
+        val encFile = File(comic.encryptedFilePath)
+        if (!encFile.exists()) return@withContext null
+        val encThumbFile = File(thumbsDir, "${comic.id}.ctenc")
+        val extracted = runCatching {
+            CbzArchive.openEncrypted(encFile, key).use { src ->
+                if (src.pageCount <= 0) return@use null
+                val rawPage0 = src.readPageBytes(0)
+                val encoded = CoverImageEncoder.encodeToJpeg(rawPage0, maxWidth = 480, maxHeight = 640, quality = 82)
+                    ?: return@use null
+                val (bmp, jpegBytes) = encoded
+                val enc = VaultCipher.encryptGcm(jpegBytes, key)
+                writeFileAtomic(encThumbFile, enc)
+                updateComicThumbPathInIndex(comic, encThumbFile.absolutePath)
+                bmp
+            }
         }.getOrNull()
+        extracted
+    }
+
+    /**
+     * Replaces a local private vault comic's cover strictly in RAM and persists only the
+     * AES-256-GCM encrypted `.ctenc` thumbnail (zero plaintext written to disk).
+     */
+    suspend fun updateVaultComicCover(comic: VaultComic, imageBytes: ByteArray): Result<Bitmap> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val encoded = CoverImageEncoder.encodeToJpeg(
+                    rawBytes = imageBytes,
+                    maxWidth = 640,
+                    maxHeight = 960,
+                    quality = 85
+                ) ?: throw IllegalArgumentException("无法解析所选封面图片")
+                val (bmp, jpegBytes) = encoded
+                val key = dataKey()
+                val encThumbFile = File(thumbsDir, "${comic.id}.ctenc")
+                val enc = VaultCipher.encryptGcm(jpegBytes, key)
+                writeFileAtomic(encThumbFile, enc)
+                updateComicThumbPathInIndex(comic, encThumbFile.absolutePath)
+                _coverRevision.value += 1L
+                bmp
+            }
+        }
+
+    /**
+     * Resets a local private vault comic's cover back to page 0 strictly in RAM.
+     */
+    suspend fun resetVaultComicCover(comic: VaultComic): Result<Bitmap> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encFile = File(comic.encryptedFilePath)
+            require(encFile.exists()) { "加密漫画文件不存在" }
+            val key = dataKey()
+            val page0Bytes = CbzArchive.openEncrypted(encFile, key).use { src ->
+                require(src.pageCount > 0) { "漫画不含可用页面" }
+                src.readPageBytes(0)
+            }
+            updateVaultComicCover(comic, page0Bytes).getOrThrow()
+        }
+    }
+
+    private fun updateComicThumbPathInIndex(comic: VaultComic, thumbPath: String) {
+        val isDecoy = comic.isDecoySpace || _mode.value == VaultMode.DECOY
+        val current = loadComicIndex(isDecoy = isDecoy)
+        val updated = current.map { item ->
+            if (item.id == comic.id) item.copy(encryptedThumbPath = thumbPath) else item
+        }
+        saveComicIndex(updated, isDecoy = isDecoy)
+        if ((isDecoy && _mode.value == VaultMode.DECOY) || (!isDecoy && _mode.value == VaultMode.REAL)) {
+            _comics.value = updated
+        }
+    }
+
+    private fun updateVideoThumbPathInIndex(video: VaultVideo, thumbPath: String) {
+        val isDecoy = video.isDecoySpace || _mode.value == VaultMode.DECOY
+        val current = loadIndex(isDecoy = isDecoy)
+        val updated = current.map { item ->
+            if (item.id == video.id) item.copy(encryptedThumbPath = thumbPath) else item
+        }
+        saveIndex(updated, isDecoy = isDecoy)
+        if ((isDecoy && _mode.value == VaultMode.DECOY) || (!isDecoy && _mode.value == VaultMode.REAL)) {
+            _videos.value = updated
+        }
+    }
+
+    private fun writeFileAtomic(target: File, data: ByteArray) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeBytes(data)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    private fun extractAndEncryptEncryptedVideoThumbnail(
+        encVideoFile: File,
+        durationMs: Long,
+        targetEncThumb: File,
+        key: ByteArray
+    ): Boolean {
+        val retriever = MediaMetadataRetriever()
+        var encSrc: EncryptedMediaDataSource? = null
+        return try {
+            encSrc = EncryptedMediaDataSource(encVideoFile, key)
+            retriever.setDataSource(encSrc)
+            val resolvedDurationMs = if (durationMs > 0L) {
+                durationMs
+            } else {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: 0L
+            }
+            val sampleUs = when {
+                resolvedDurationMs > 10_000L -> minOf((resolvedDurationMs * 0.15).toLong(), 8_000L) * 1000L
+                resolvedDurationMs > 2_000L -> (resolvedDurationMs / 3L) * 1000L
+                else -> 500_000L
+            }
+            val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(sampleUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
+                    ?: retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
+            } else {
+                retriever.getFrameAtTime(sampleUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } ?: return false
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos)
+            bmp.recycle()
+            val enc = VaultCipher.encryptGcm(baos.toByteArray(), key)
+            writeFileAtomic(targetEncThumb, enc)
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { encSrc?.close() }
+        }
     }
 
     private fun encryptCoverBytes(rawImageBytes: ByteArray, targetEncThumb: File, key: ByteArray): Boolean {
         return runCatching {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, opts)
-            var sample = 1
-            while (opts.outWidth / sample > 480 || opts.outHeight / sample > 640) {
-                sample *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bmp = BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, decodeOpts)
+            val encoded = CoverImageEncoder.encodeToJpeg(rawImageBytes, maxWidth = 480, maxHeight = 640, quality = 82)
                 ?: return@runCatching false
-            val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            val (bmp, jpegBytes) = encoded
             bmp.recycle()
-            val enc = VaultCipher.encryptGcm(baos.toByteArray(), key)
-            targetEncThumb.writeBytes(enc)
+            val enc = VaultCipher.encryptGcm(jpegBytes, key)
+            writeFileAtomic(targetEncThumb, enc)
             true
         }.getOrDefault(false)
     }

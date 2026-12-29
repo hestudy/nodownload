@@ -143,6 +143,41 @@ func (r *Remuxer) ExtractThumbnail(ctx context.Context, videoPath, thumbPath str
 	return os.Rename(tmp, thumbPath)
 }
 
+// ExtractThumbnailBytes extracts a single JPEG poster frame strictly into memory via pipe:1
+// (never writing a plaintext thumbnail to disk, suitable for private vault encryption).
+func (r *Remuxer) ExtractThumbnailBytes(ctx context.Context, videoPath string) ([]byte, error) {
+	if !r.HasFFmpeg() {
+		return nil, errors.New("ffmpeg unavailable")
+	}
+	run := func(seek bool) ([]byte, error) {
+		args := []string{"-v", "error"}
+		if seek {
+			args = append(args, "-ss", "00:00:02")
+		}
+		args = append(args,
+			"-i", videoPath,
+			"-frames:v", "1",
+			"-vf", "scale=480:-1",
+			"-f", "image2pipe",
+			"-vcodec", "mjpeg",
+			"-q:v", "4",
+			"pipe:1",
+		)
+		out, err := exec.CommandContext(ctx, r.FFmpegPath, args...).Output()
+		if err != nil {
+			return nil, err
+		}
+		if len(out) < 32 {
+			return nil, errors.New("ffmpeg produced empty thumbnail")
+		}
+		return out, nil
+	}
+	if data, err := run(true); err == nil {
+		return data, nil
+	}
+	return run(false)
+}
+
 // tsClockNormalizer smooths PTS/DTS discontinuities (e.g. after #EXT-X-DISCONTINUITY or spliced streams)
 // and normalizes timestamps to start at 0ms while keeping monotonic DTS.
 type tsClockNormalizer struct {

@@ -2,6 +2,7 @@ package com.nodownload.app
 
 import android.app.Application
 import com.nodownload.app.comic.ComicBridge
+import com.nodownload.app.comic.ComicCoverStore
 import com.nodownload.app.download.DownloadManager
 import com.nodownload.app.download.DownloadSettingsStore
 import com.nodownload.app.download.MediaStoreExporter
@@ -15,6 +16,7 @@ import com.nodownload.app.vault.VaultRepository
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class NoDownloadApplication : Application() {
@@ -32,6 +34,9 @@ class NoDownloadApplication : Application() {
         private set
 
     lateinit var thumbnailCache: VideoThumbnailCache
+        private set
+
+    lateinit var comicCoverStore: ComicCoverStore
         private set
 
     lateinit var previewEngine: VideoFramePreviewEngine
@@ -71,13 +76,15 @@ class NoDownloadApplication : Application() {
         comicBridge = ComicBridge()
         settingsStore = DownloadSettingsStore(this)
         thumbnailCache = VideoThumbnailCache(this)
+        comicCoverStore = ComicCoverStore(this)
         previewEngine = VideoFramePreviewEngine(this)
         val exporter = MediaStoreExporter(this)
         vaultRepository = VaultRepository(this, exporter, thumbnailCache)
         remoteSettingsStore = RemoteSettingsStore(this)
         remoteWorkerRepository = RemoteWorkerRepository(
             settingsStore = remoteSettingsStore,
-            okHttpClient = okHttpClient
+            okHttpClient = okHttpClient,
+            publicThumbCacheDir = File(cacheDir, "remote_public_thumbs")
         )
         downloadManager = DownloadManager(
             context = this,
@@ -88,7 +95,8 @@ class NoDownloadApplication : Application() {
             comicBridge = comicBridge,
             remoteComicUploader = { cbzFile, title, isPrivate ->
                 remoteWorkerRepository.uploadComicCbz(cbzFile, title, isPrivate, vaultRepository)
-            }
+            },
+            comicCoverStore = comicCoverStore
         )
         appUpdateManager = AppUpdateManager(
             context = this,

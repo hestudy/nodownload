@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EnhancedEncryption
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
@@ -121,12 +122,16 @@ fun VaultScreen(
     onLock: () -> Unit,
     isDecoyMode: Boolean = false,
     comics: List<VaultComic> = emptyList(),
+    vaultCoverRevision: Long = 0L,
     onOpenVaultComic: ((VaultComic) -> Unit)? = null,
+    onChangeVaultComicCover: ((VaultComic) -> Unit)? = null,
     onUnhideVaultComic: ((VaultComic) -> Unit)? = null,
     onPushVaultComicToRemote: ((VaultComic) -> Unit)? = null,
     onDeleteVaultComic: ((VaultComic) -> Unit)? = null,
     remoteConfigured: Boolean = false,
     remoteVaultVideos: List<RemoteVaultVideo> = emptyList(),
+    remoteVaultCoverRevision: Long = 0L,
+    onChangeRemoteVaultComicCover: ((RemoteVaultVideo) -> Unit)? = null,
     remoteVaultTasks: List<RemoteTask> = emptyList(),
     remoteVaultError: String? = null,
     remoteVaultFreeBytes: Long? = null,
@@ -636,9 +641,11 @@ fun VaultScreen(
                             items(shownRemoteComics, key = { it.id }) { rc ->
                                 RemoteVaultComicCard(
                                     comic = rc,
+                                    coverRevision = remoteVaultCoverRevision,
                                     coverLoader = remoteVaultCoverLoader,
                                     pullProgress = pullProgressByVideoId[rc.id],
                                     onOpen = { onPlayRemoteVault?.invoke(rc) },
+                                    onChangeCover = onChangeRemoteVaultComicCover?.let { cb -> { cb(rc) } },
                                     onPullToLocalVault = { onPullRemoteVaultToLocal?.invoke(rc) },
                                     onRequestDelete = { pendingDeleteRemoteVideo = rc },
                                     modifier = Modifier.animateItem()
@@ -670,6 +677,8 @@ fun VaultScreen(
                                 streamUrl = remoteVaultStreamUrlProvider?.invoke(rv),
                                 headers = remoteHeadersProvider?.invoke().orEmpty(),
                                 vaultKeyProvider = remoteVaultKeyProvider,
+                                coverRevision = remoteVaultCoverRevision,
+                                coverLoader = remoteVaultCoverLoader,
                                 isPreviewing = previewingRemoteId == rv.id,
                                 onTogglePreview = {
                                     previewingRemoteId = if (previewingRemoteId == rv.id) null else rv.id
@@ -778,8 +787,10 @@ fun VaultScreen(
                             VaultComicCard(
                                 comic = comic,
                                 vaultRepository = vaultRepository,
+                                coverRevision = vaultCoverRevision,
                                 transferProgress = transferProgressById[comic.id],
                                 onOpen = { onOpenVaultComic?.invoke(comic) },
+                                onChangeCover = onChangeVaultComicCover?.let { cb -> { cb(comic) } },
                                 onUnhide = { onUnhideVaultComic?.invoke(comic) },
                                 onPushToRemote = if (remoteConfigured && onPushVaultComicToRemote != null) {
                                     { onPushVaultComicToRemote(comic) }
@@ -870,8 +881,10 @@ fun VaultScreen(
 private fun VaultComicCard(
     comic: VaultComic,
     vaultRepository: VaultRepository,
+    coverRevision: Long = 0L,
     transferProgress: RemoteComicTransferProgress? = null,
     onOpen: () -> Unit,
+    onChangeCover: (() -> Unit)? = null,
     onUnhide: () -> Unit,
     onPushToRemote: (() -> Unit)? = null,
     onRequestDelete: () -> Unit,
@@ -879,7 +892,7 @@ private fun VaultComicCard(
 ) {
     var menuExpanded by remember(comic.id) { mutableStateOf(false) }
     val transferPct = transferProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
-    val cover by produceState<Bitmap?>(initialValue = null, comic.id) {
+    val cover by produceState<Bitmap?>(initialValue = null, comic.id, comic.encryptedThumbPath, coverRevision) {
         value = vaultRepository.loadDecryptedComicCover(comic)
     }
 
@@ -1002,6 +1015,16 @@ private fun VaultComicCard(
                     containerColor = ObsidianColors.SheetSurface,
                     border = BorderStroke(1.dp, ObsidianColors.BorderBright)
                 ) {
+                    if (onChangeCover != null) {
+                        DropdownMenuItem(
+                            text = { Text("更换封面", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Rounded.Image, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onChangeCover()
+                            }
+                        )
+                    }
                     if (onPushToRemote != null) {
                         DropdownMenuItem(
                             text = {
@@ -1052,17 +1075,19 @@ private fun VaultComicCard(
 @Composable
 private fun RemoteVaultComicCard(
     comic: RemoteVaultVideo,
+    coverRevision: Long = 0L,
     coverLoader: (suspend (RemoteVaultVideo) -> Bitmap?)?,
     pullProgress: RemoteVaultPullProgress? = null,
     onOpen: () -> Unit,
+    onChangeCover: (() -> Unit)? = null,
     onPullToLocalVault: () -> Unit,
     onRequestDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember(comic.id) { mutableStateOf(false) }
     val pullPct = pullProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
-    val cover by produceState<Bitmap?>(initialValue = null, comic.id, comic.hasThumbnail) {
-        value = if (comic.hasThumbnail && coverLoader != null) {
+    val cover by produceState<Bitmap?>(initialValue = null, comic.id, comic.hasThumbnail, coverRevision) {
+        value = if (coverLoader != null) {
             runCatching { coverLoader(comic) }.getOrNull()
         } else null
     }
@@ -1200,6 +1225,16 @@ private fun RemoteVaultComicCard(
                             onOpen()
                         }
                     )
+                    if (onChangeCover != null) {
+                        DropdownMenuItem(
+                            text = { Text("更换封面", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Rounded.Image, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onChangeCover()
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -1567,6 +1602,8 @@ private fun RemoteVaultVideoCard(
     streamUrl: String?,
     headers: Map<String, String>,
     vaultKeyProvider: (() -> ByteArray?)?,
+    coverRevision: Long = 0L,
+    coverLoader: (suspend (RemoteVaultVideo) -> Bitmap?)? = null,
     isPreviewing: Boolean,
     onTogglePreview: () -> Unit,
     pullProgress: RemoteVaultPullProgress? = null,
@@ -1581,6 +1618,12 @@ private fun RemoteVaultVideoCard(
     var liveTimestampMs by remember(video.id) { mutableStateOf(0L) }
     var liveProgress by remember(video.id) { mutableStateOf(0f) }
     var previewFailed by remember(video.id) { mutableStateOf(false) }
+
+    val videoCover by produceState<Bitmap?>(initialValue = null, video.id, video.hasThumbnail, coverRevision) {
+        value = if (coverLoader != null) {
+            runCatching { coverLoader(video) }.getOrNull()
+        } else null
+    }
 
     LaunchedEffect(isPreviewing, video.id, streamUrl, video.isComic) {
         if (!isPreviewing || video.isComic) {
@@ -1671,20 +1714,28 @@ private fun RemoteVaultVideoCard(
                     modifier = Modifier.fillMaxSize()
                 )
             } else if (!isPreviewing) {
+                if (videoCover != null) {
+                    Image(
+                        bitmap = videoCover!!.asImageBitmap(),
+                        contentDescription = video.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(40.dp)
+                        .size(if (videoCover != null) 34.dp else 40.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.56f))
+                        .background(Color.Black.copy(alpha = if (videoCover != null) 0.44f else 0.56f))
                         .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.55f), CircleShape)
                 ) {
                     Icon(
                         imageVector = if (video.isComic) Icons.Rounded.AutoStories else Icons.Rounded.PlayArrow,
                         contentDescription = if (video.isComic) "流式解密阅读漫画" else "流式解密播放",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(if (videoCover != null) 19.dp else 22.dp)
                     )
                 }
             } else if (previewFailed) {

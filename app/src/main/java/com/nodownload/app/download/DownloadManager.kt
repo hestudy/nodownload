@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.nodownload.app.comic.CbzArchive
 import com.nodownload.app.comic.ComicBridge
+import com.nodownload.app.comic.ComicCoverStore
 import com.nodownload.app.comic.ComicDownloadSpec
 import com.nodownload.app.comic.ComicDownloader
 import com.nodownload.app.comic.LibraryComic
@@ -47,7 +48,8 @@ class DownloadManager(
     private val vaultRepository: VaultRepository,
     private val remuxer: VideoRemuxer = AndroidMediaMuxerRemuxer(),
     private val comicBridge: ComicBridge? = null,
-    private val remoteComicUploader: (suspend (cbzFile: File, title: String, isPrivate: Boolean) -> Result<Unit>)? = null
+    private val remoteComicUploader: (suspend (cbzFile: File, title: String, isPrivate: Boolean) -> Result<Unit>)? = null,
+    private val comicCoverStore: ComicCoverStore? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val exporter = MediaStoreExporter(context)
@@ -232,7 +234,9 @@ class DownloadManager(
     fun hideLibraryComicToVault(comic: LibraryComic, onComplete: (Result<Unit>) -> Unit = {}) {
         scope.launch {
             val res = runCatching {
-                vaultRepository.hideExistingLibraryComic(comic)
+                val customCover = comicCoverStore?.readCustomCoverBytes(comic.filePath)
+                vaultRepository.hideExistingLibraryComic(comic, customCoverBytes = customCover)
+                comicCoverStore?.invalidate(comic.filePath)
                 _libraryComics.update { it.filterNot { item -> item.id == comic.id } }
                 _tasks.update { it.filterNot { t -> t.outputFilePath == comic.filePath } }
                 persistTasks()
@@ -253,6 +257,7 @@ class DownloadManager(
 
     fun deleteLibraryComic(comic: LibraryComic) {
         File(comic.filePath).delete()
+        comicCoverStore?.invalidate(comic.filePath)
         _libraryComics.update { it.filterNot { c -> c.id == comic.id } }
     }
 

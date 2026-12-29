@@ -39,6 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.ViewDay
@@ -112,6 +113,7 @@ fun ComicReaderDialog(
     customPageSourceFactory: (suspend () -> CbzPageSource)? = null,
     smoothMode: Boolean = false,
     onToggleSmoothMode: (() -> Unit)? = null,
+    onSetPageAsCover: ((pageIndex: Int, pageBytes: ByteArray) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -124,6 +126,7 @@ fun ComicReaderDialog(
         customPageSourceFactory = customPageSourceFactory,
         smoothMode = smoothMode,
         onToggleSmoothMode = onToggleSmoothMode,
+        onSetPageAsCover = onSetPageAsCover,
         onDismiss = onDismiss
     )
 }
@@ -138,6 +141,7 @@ internal fun ComicReaderContent(
     customPageSourceFactory: (suspend () -> CbzPageSource)? = null,
     smoothMode: Boolean = false,
     onToggleSmoothMode: (() -> Unit)? = null,
+    onSetPageAsCover: ((pageIndex: Int, pageBytes: ByteArray) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -528,10 +532,57 @@ internal fun ComicReaderContent(
                         tint = if (currentPageIndex > 0) ObsidianColors.TextPrimary else ObsidianColors.TextMuted,
                         onClick = { jumpToPage(currentPageIndex - 1) }
                     )
-                    ObsidianBadge(
-                        text = "${currentPageIndex + 1} / $totalPages 页",
-                        color = if (isEncryptedVault) ObsidianColors.Amber else ObsidianColors.Cyan
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ObsidianBadge(
+                            text = "${currentPageIndex + 1} / $totalPages 页",
+                            color = if (isEncryptedVault) ObsidianColors.Amber else ObsidianColors.Cyan
+                        )
+                        if (onSetPageAsCover != null) {
+                            val coverAccent = if (isEncryptedVault) ObsidianColors.Amber else ObsidianColors.VioletSoft
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .liquidGlassSurface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        tier = LiquidGlassTier.DROPLET,
+                                        tint = coverAccent.copy(alpha = 0.18f),
+                                        accent = coverAccent,
+                                        borderWidth = 0.9.dp,
+                                        cornerRadiusHint = 14.dp
+                                    )
+                                    .tactileClickable(pressedScale = 0.94f, haptic = true) {
+                                        val src = pageSource ?: return@tactileClickable
+                                        val idx = currentPageIndex
+                                        scope.launch {
+                                            val bytes = withContext(Dispatchers.IO) {
+                                                runCatching { src.readPageBytes(idx) }.getOrNull()
+                                            }
+                                            if (bytes != null) {
+                                                onSetPageAsCover(idx, bytes)
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 4.5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = "设为封面",
+                                    tint = coverAccent,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "设为封面",
+                                    color = ObsidianColors.TextPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                     ObsidianIconButton(
                         icon = Icons.Rounded.ChevronRight,
                         contentDescription = "下一页",

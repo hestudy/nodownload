@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderSpecial
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Movie
@@ -148,7 +149,10 @@ fun LibraryScreen(
     onOpenVaultStealth: () -> Unit,
     onNavigateToBrowser: (() -> Unit)? = null,
     comics: List<LibraryComic> = emptyList(),
+    comicCoverRevision: Long = 0L,
+    comicCoverLoader: (suspend (LibraryComic) -> Bitmap?)? = null,
     onOpenComic: ((LibraryComic) -> Unit)? = null,
+    onChangeComicCover: ((LibraryComic) -> Unit)? = null,
     onHideComicToVault: ((LibraryComic) -> Unit)? = null,
     onPushComicToRemote: ((LibraryComic) -> Unit)? = null,
     onPushComicToRemoteVault: ((LibraryComic) -> Unit)? = null,
@@ -156,6 +160,9 @@ fun LibraryScreen(
     onDeleteComic: ((LibraryComic) -> Unit)? = null,
     remoteConfigured: Boolean = false,
     remoteFiles: List<RemoteFile> = emptyList(),
+    remoteCoverRevision: Long = 0L,
+    remoteCoverLoader: (suspend (RemoteFile) -> Bitmap?)? = null,
+    onChangeRemoteComicCover: ((RemoteFile) -> Unit)? = null,
     remoteError: String? = null,
     remoteFreeBytes: Long? = null,
     localCryptoTasks: List<VaultCryptoTaskProgress> = emptyList(),
@@ -601,6 +608,8 @@ fun LibraryScreen(
                             okHttpClient = okHttpClient,
                             streamUrl = remoteStreamUrlProvider?.invoke(file),
                             headers = remoteHeadersProvider?.invoke().orEmpty(),
+                            coverRevision = remoteCoverRevision,
+                            coverLoader = remoteCoverLoader,
                             cryptoProgress = remoteCryptoById[file.id],
                             transferProgress = comicTransferById[file.id],
                             isPreviewing = previewingRemoteFileId == file.id,
@@ -612,6 +621,9 @@ fun LibraryScreen(
                                 previewingRemoteFileId = null
                                 onPlayRemote?.invoke(file)
                             },
+                            onChangeCover = if (file.isComic && onChangeRemoteComicCover != null) {
+                                { onChangeRemoteComicCover(file) }
+                            } else null,
                             onPullToGallery = { onPullRemoteToLocal?.invoke(file, false) },
                             onPullToVault = { onPullRemoteToLocal?.invoke(file, true) },
                             onHideToRemoteVault = onHideRemoteToRemoteVault?.let { cb -> { cb(file) } },
@@ -718,8 +730,11 @@ fun LibraryScreen(
                         LibraryComicCard(
                             comic = comic,
                             coverBrush = CoverGradients[idx % CoverGradients.size],
+                            coverRevision = comicCoverRevision,
+                            coverLoader = comicCoverLoader,
                             transferProgress = comicTransferById[comic.id],
                             onOpen = { onOpenComic?.invoke(comic) },
+                            onChangeCover = onChangeComicCover?.let { cb -> { cb(comic) } },
                             onHideToVault = onHideComicToVault?.let { cb -> { cb(comic) } },
                             onPushToRemote = if (remoteConfigured && onPushComicToRemote != null) {
                                 { onPushComicToRemote(comic) }
@@ -979,8 +994,11 @@ fun LibraryScreen(
 private fun LibraryComicCard(
     comic: LibraryComic,
     coverBrush: Brush,
+    coverRevision: Long = 0L,
+    coverLoader: (suspend (LibraryComic) -> Bitmap?)? = null,
     transferProgress: RemoteComicTransferProgress? = null,
     onOpen: () -> Unit,
+    onChangeCover: (() -> Unit)? = null,
     onHideToVault: (() -> Unit)?,
     onPushToRemote: (() -> Unit)? = null,
     onPushToRemoteVault: (() -> Unit)? = null,
@@ -990,13 +1008,17 @@ private fun LibraryComicCard(
 ) {
     var menuExpanded by remember(comic.id) { mutableStateOf(false) }
     val transferPct = transferProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
-    val cover by produceState<Bitmap?>(initialValue = null, comic.filePath) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = CbzArchive.inspectCbz(File(comic.filePath), readCover = true).coverBytes
-                    ?: return@runCatching null
-                decodeSampledBitmap(bytes, maxWidth = 480, maxHeight = 640)
-            }.getOrNull()
+    val cover by produceState<Bitmap?>(initialValue = null, comic.id, comic.filePath, coverRevision) {
+        value = if (coverLoader != null) {
+            runCatching { coverLoader(comic) }.getOrNull()
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = CbzArchive.inspectCbz(File(comic.filePath), readCover = true).coverBytes
+                        ?: return@runCatching null
+                    decodeSampledBitmap(bytes, maxWidth = 480, maxHeight = 640)
+                }.getOrNull()
+            }
         }
     }
 
@@ -1101,6 +1123,16 @@ private fun LibraryComicCard(
                     containerColor = ObsidianColors.SheetSurface,
                     border = BorderStroke(1.dp, ObsidianColors.BorderBright)
                 ) {
+                    if (onChangeCover != null) {
+                        DropdownMenuItem(
+                            text = { Text("更换封面", color = ObsidianColors.VioletSoft, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Rounded.Image, null, tint = ObsidianColors.VioletSoft, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onChangeCover()
+                            }
+                        )
+                    }
                     if (onHideToVault != null) {
                         DropdownMenuItem(
                             text = { Text("隐藏至私密空间", color = ObsidianColors.Amber, fontSize = 13.sp) },
@@ -1191,12 +1223,15 @@ private fun RemoteLibraryCard(
     okHttpClient: OkHttpClient?,
     streamUrl: String?,
     headers: Map<String, String>,
+    coverRevision: Long = 0L,
+    coverLoader: (suspend (RemoteFile) -> Bitmap?)? = null,
     cryptoProgress: VaultCryptoTaskProgress? = null,
     transferProgress: RemoteComicTransferProgress? = null,
     isPreviewing: Boolean,
     onTogglePreview: () -> Unit,
     coverBrush: Brush,
     onPlay: () -> Unit,
+    onChangeCover: (() -> Unit)? = null,
     onPullToGallery: () -> Unit,
     onPullToVault: () -> Unit,
     onHideToRemoteVault: (() -> Unit)?,
@@ -1211,23 +1246,37 @@ private fun RemoteLibraryCard(
     val cryptoPct = cryptoProgress?.takeIf { !it.isIndeterminate }?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
     val transferPct = transferProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
 
-    val remoteComicCover by produceState<Bitmap?>(initialValue = null, file.id, file.isComic, streamUrl) {
-        if (!file.isComic || okHttpClient == null || streamUrl.isNullOrBlank()) return@produceState
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                val thumbUrl = streamUrl.replace("/stream", "/thumb")
-                val req = Request.Builder()
-                    .url(thumbUrl)
-                    .apply { headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) } }
-                    .get()
-                    .build()
-                okHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val bytes = resp.body?.bytes() ?: return@use null
-                    decodeSampledBitmap(bytes, maxWidth = 480, maxHeight = 640)
-                }
-            }.getOrNull()
-        }
+    val remoteCover by produceState<Bitmap?>(
+        initialValue = null,
+        file.id,
+        file.isComic,
+        file.hasThumbnail,
+        streamUrl,
+        coverRevision
+    ) {
+        value = if (coverLoader != null) {
+            runCatching { coverLoader(file) }.getOrNull()
+        } else if (okHttpClient != null && !streamUrl.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val thumbUrl = streamUrl.replace("/stream", "/thumb")
+                    val req = Request.Builder()
+                        .url(thumbUrl)
+                        .apply { headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) } }
+                        .get()
+                        .build()
+                    okHttpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val bytes = resp.body?.bytes() ?: return@use null
+                        decodeSampledBitmap(
+                            bytes,
+                            maxWidth = 480,
+                            maxHeight = if (file.isComic) 640 else 270
+                        )
+                    }
+                }.getOrNull()
+            }
+        } else null
     }
 
     LaunchedEffect(isPreviewing, file.id, streamUrl, file.isComic) {
@@ -1311,9 +1360,9 @@ private fun RemoteLibraryCard(
                 .background(coverBrush)
         ) {
             val activeLive = liveFrame
-            if (file.isComic && remoteComicCover != null) {
+            if (file.isComic && remoteCover != null) {
                 Image(
-                    bitmap = remoteComicCover!!.asImageBitmap(),
+                    bitmap = remoteCover!!.asImageBitmap(),
                     contentDescription = file.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -1343,20 +1392,28 @@ private fun RemoteLibraryCard(
                     modifier = Modifier.fillMaxSize()
                 )
             } else if (!isPreviewing) {
+                if (remoteCover != null) {
+                    Image(
+                        bitmap = remoteCover!!.asImageBitmap(),
+                        contentDescription = file.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(40.dp)
+                        .size(if (remoteCover != null) 34.dp else 40.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.56f))
+                        .background(Color.Black.copy(alpha = if (remoteCover != null) 0.44f else 0.56f))
                         .border(1.dp, ObsidianColors.Emerald.copy(alpha = 0.55f), CircleShape)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.PlayArrow,
                         contentDescription = "远程播放",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(if (remoteCover != null) 19.dp else 22.dp)
                     )
                 }
             } else if (previewFailed) {
@@ -1538,6 +1595,16 @@ private fun RemoteLibraryCard(
                             onPlay()
                         }
                     )
+                    if (onChangeCover != null) {
+                        DropdownMenuItem(
+                            text = { Text("更换封面", color = ObsidianColors.VioletSoft, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Rounded.Image, null, tint = ObsidianColors.VioletSoft, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onChangeCover()
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = {
                             Text(

@@ -73,8 +73,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nodownload.app.browser.BrowserController
+import com.nodownload.app.comic.CbzArchive
+import com.nodownload.app.comic.ComicCoverStore
+import com.nodownload.app.comic.LibraryComic
 import com.nodownload.app.comic.RemoteEncryptedCbzPageSource
 import com.nodownload.app.comic.RemotePublicCbzPageSource
+import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.DownloadManager
 import com.nodownload.app.download.DownloadSettingsStore
 import com.nodownload.app.download.LibraryVideo
@@ -83,6 +87,8 @@ import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
 import com.nodownload.app.download.m3u8.Variant
 import com.nodownload.app.remote.RemoteDownloadPolicy
+import com.nodownload.app.remote.RemoteFile
+import com.nodownload.app.remote.RemoteVaultVideo
 import com.nodownload.app.remote.RemoteWorkerRepository
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaRepository
@@ -132,13 +138,42 @@ private data class ReadingComic(
     val title: String,
     val filePath: String = "",
     val isEncryptedVault: Boolean = false,
+    val localComic: LibraryComic? = null,
+    val vaultComic: VaultComic? = null,
+    val remotePublicFile: RemoteFile? = null,
     val remotePublicFileId: String? = null,
+    val remoteVaultComic: RemoteVaultVideo? = null,
     val remoteVaultStreamUrl: String? = null,
     val remoteVaultCipherBytes: Long = -1L,
     val remoteHeaders: Map<String, String> = emptyMap(),
     val customVaultKeyBytes: ByteArray? = null,
     val subtitleHint: String? = null
 )
+
+private sealed interface ComicCoverEditTarget {
+    val title: String
+    val isEncryptedVault: Boolean
+
+    data class LocalPublic(val comic: LibraryComic) : ComicCoverEditTarget {
+        override val title: String get() = comic.title
+        override val isEncryptedVault: Boolean get() = false
+    }
+
+    data class LocalVault(val comic: VaultComic) : ComicCoverEditTarget {
+        override val title: String get() = comic.title
+        override val isEncryptedVault: Boolean get() = true
+    }
+
+    data class RemotePublic(val file: RemoteFile) : ComicCoverEditTarget {
+        override val title: String get() = file.title
+        override val isEncryptedVault: Boolean get() = false
+    }
+
+    data class RemoteVault(val comic: RemoteVaultVideo, val keyBytes: ByteArray) : ComicCoverEditTarget {
+        override val title: String get() = comic.title
+        override val isEncryptedVault: Boolean get() = true
+    }
+}
 
 @Composable
 fun NoDownloadApp(
@@ -147,6 +182,7 @@ fun NoDownloadApp(
     downloadManager: DownloadManager,
     settingsStore: DownloadSettingsStore,
     thumbnailCache: VideoThumbnailCache,
+    comicCoverStore: ComicCoverStore,
     previewEngine: VideoFramePreviewEngine,
     vaultRepository: VaultRepository,
     appUpdateManager: AppUpdateManager,
@@ -195,6 +231,9 @@ fun NoDownloadApp(
     val remoteVaultImportTasks = remember(remoteVaultImportTasksMap) { remoteVaultImportTasksMap.values.toList() }
     val comicTransferTasksMap by remoteWorkerRepository.comicTransferTasks.collectAsState()
     val comicTransferTasks = remember(comicTransferTasksMap) { comicTransferTasksMap.values.toList() }
+    val localComicCoverRev by comicCoverStore.coverRevision.collectAsState()
+    val vaultCoverRev by vaultRepository.coverRevision.collectAsState()
+    val remoteCoverRev by remoteWorkerRepository.coverRevision.collectAsState()
     var remoteComicSmoothMode by remember { mutableStateOf(false) }
 
     var destination by remember { mutableStateOf(AppDestination.BROWSER) }
@@ -208,6 +247,7 @@ fun NoDownloadApp(
     var streamPreviewRequest by remember { mutableStateOf<StreamPreviewRequest?>(null) }
     var playingMedia by remember { mutableStateOf<PlayingMedia?>(null) }
     var readingComic by remember { mutableStateOf<ReadingComic?>(null) }
+    var coverEditTarget by remember { mutableStateOf<ComicCoverEditTarget?>(null) }
     var playerLandscape by remember { mutableStateOf(false) }
     var lastPlayed by remember { mutableStateOf<LibraryVideo?>(null) }
 
@@ -218,7 +258,8 @@ fun NoDownloadApp(
         showVaultUnlockDialog ||
         browserState.isPrivateMode ||
         playingMedia?.isEncryptedVault == true ||
-        readingComic?.isEncryptedVault == true
+        readingComic?.isEncryptedVault == true ||
+        coverEditTarget?.isEncryptedVault == true
 
     val needKeepScreenOn = browserState.isWebFullscreen || playingMedia != null || readingComic != null
     val needImmersiveLandscape = browserState.isWebFullscreen || (playingMedia != null && playerLandscape)
@@ -258,6 +299,10 @@ fun NoDownloadApp(
                 }
                 if (readingComic?.isEncryptedVault == true) {
                     readingComic = null
+                }
+                if (coverEditTarget?.isEncryptedVault == true) {
+                    (coverEditTarget as? ComicCoverEditTarget.RemoteVault)?.keyBytes?.fill(0)
+                    coverEditTarget = null
                 }
                 previewEngine.clearVaultMemoryCache()
                 remoteWorkerRepository.clearRemoteVaultMemoryCache()
@@ -560,12 +605,18 @@ fun NoDownloadApp(
                             },
                             onNavigateToBrowser = { destination = AppDestination.BROWSER },
                             comics = libraryComics,
+                            comicCoverRevision = localComicCoverRev,
+                            comicCoverLoader = { comic -> comicCoverStore.getOrLoadCover(comic.filePath) },
                             onOpenComic = { comic ->
                                 readingComic = ReadingComic(
                                     title = comic.title,
                                     filePath = comic.filePath,
-                                    isEncryptedVault = false
+                                    isEncryptedVault = false,
+                                    localComic = comic
                                 )
+                            },
+                            onChangeComicCover = { comic ->
+                                coverEditTarget = ComicCoverEditTarget.LocalPublic(comic)
                             },
                             onHideComicToVault = { comic ->
                                 if (!vaultRepository.isConfigured) {
@@ -589,7 +640,8 @@ fun NoDownloadApp(
                                             title = comic.title,
                                             isPrivate = false,
                                             vaultRepository = vaultRepository,
-                                            transferId = comic.id
+                                            transferId = comic.id,
+                                            customCoverBytes = comicCoverStore.readCustomCoverBytes(comic.filePath)
                                         )
                                         val msg = if (res.isSuccess) "已上传至软路由库：${comic.title}" else "上传失败：${res.exceptionOrNull()?.message}"
                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -612,7 +664,8 @@ fun NoDownloadApp(
                                                 title = comic.title,
                                                 isPrivate = true,
                                                 vaultRepository = vaultRepository,
-                                                transferId = comic.id
+                                                transferId = comic.id,
+                                                customCoverBytes = comicCoverStore.readCustomCoverBytes(comic.filePath)
                                             )
                                             val msg = if (res.isSuccess) "已加密上传至软路由私密空间：${comic.title}" else "上传失败：${res.exceptionOrNull()?.message}"
                                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -642,6 +695,13 @@ fun NoDownloadApp(
                             onDeleteComic = { comic -> downloadManager.deleteLibraryComic(comic) },
                             remoteConfigured = remoteSettings.isConfigured,
                             remoteFiles = remoteFiles,
+                            remoteCoverRevision = remoteCoverRev,
+                            remoteCoverLoader = { rf ->
+                                remoteWorkerRepository.loadRemotePublicCover(rf, previewEngine)
+                            },
+                            onChangeRemoteComicCover = { rf ->
+                                coverEditTarget = ComicCoverEditTarget.RemotePublic(rf)
+                            },
                             remoteError = remoteError,
                             remoteFreeBytes = remoteHealth?.freeSpaceBytes,
                             localCryptoTasks = localVaultCryptoTasks.filter {
@@ -662,6 +722,7 @@ fun NoDownloadApp(
                                 if (rf.isComic) {
                                     readingComic = ReadingComic(
                                         title = rf.title,
+                                        remotePublicFile = rf,
                                         remotePublicFileId = rf.id,
                                         remoteHeaders = remoteWorkerRepository.authHeaders(),
                                         subtitleHint = "软路由按页远程阅读 · 不占手机空间"
@@ -807,18 +868,27 @@ fun NoDownloadApp(
                     scope.launch { vaultRepository.deleteVaultVideo(v) }
                 },
                 onLock = {
+                    if (coverEditTarget?.isEncryptedVault == true) {
+                        (coverEditTarget as? ComicCoverEditTarget.RemoteVault)?.keyBytes?.fill(0)
+                        coverEditTarget = null
+                    }
                     previewEngine.clearVaultMemoryCache()
                     remoteWorkerRepository.clearRemoteVaultMemoryCache()
                     vaultRepository.lock()
                 },
                 isDecoyMode = vaultMode == VaultMode.DECOY,
                 comics = vaultComics,
+                vaultCoverRevision = vaultCoverRev,
                 onOpenVaultComic = { vc ->
                     readingComic = ReadingComic(
                         title = vc.title,
                         filePath = vc.encryptedFilePath,
-                        isEncryptedVault = true
+                        isEncryptedVault = true,
+                        vaultComic = vc
                     )
+                },
+                onChangeVaultComicCover = { vc ->
+                    coverEditTarget = ComicCoverEditTarget.LocalVault(vc)
                 },
                 onUnhideVaultComic = { vc ->
                     downloadManager.unhideVaultComicToLibrary(vc) { res ->
@@ -853,6 +923,17 @@ fun NoDownloadApp(
                 },
                 remoteConfigured = remoteSettings.isConfigured,
                 remoteVaultVideos = remoteVaultVideos,
+                remoteVaultCoverRevision = remoteCoverRev,
+                onChangeRemoteVaultComicCover = { rc ->
+                    val rKey = remoteWorkerRepository.currentRemoteVaultKey()
+                    if (rKey == null) {
+                        Toast.makeText(context, "请先用 6 位 PIN 解锁一次以派生远端密钥", Toast.LENGTH_SHORT).show()
+                        vaultUnlockRequirePinOnly = true
+                        showVaultUnlockDialog = true
+                    } else {
+                        coverEditTarget = ComicCoverEditTarget.RemoteVault(rc, rKey)
+                    }
+                },
                 remoteVaultTasks = remoteVaultTasks,
                 remoteVaultError = remoteVaultError,
                 remoteVaultFreeBytes = remoteVaultFreeBytes,
@@ -877,7 +958,9 @@ fun NoDownloadApp(
                 remoteVaultStreamUrlProvider = { rv -> remoteWorkerRepository.vaultStreamUrlFor(rv.id) },
                 remoteHeadersProvider = { remoteWorkerRepository.authHeaders() },
                 remoteVaultKeyProvider = { remoteWorkerRepository.currentRemoteVaultKey() },
-                remoteVaultCoverLoader = { rv -> remoteWorkerRepository.loadDecryptedRemoteVaultCover(rv) },
+                remoteVaultCoverLoader = { rv ->
+                    remoteWorkerRepository.loadDecryptedRemoteVaultCover(rv, previewEngine)
+                },
                 onRefreshRemoteVault = {
                     scope.launch { remoteWorkerRepository.refreshRemoteVault(vaultRepository) }
                 },
@@ -891,6 +974,7 @@ fun NoDownloadApp(
                         readingComic = ReadingComic(
                             title = rv.title,
                             isEncryptedVault = true,
+                            remoteVaultComic = rv,
                             remoteVaultStreamUrl = remoteWorkerRepository.vaultStreamUrlFor(rv.id),
                             remoteVaultCipherBytes = if (rv.sizeBytes > 0L) rv.sizeBytes + com.nodownload.app.vault.VaultCipher.HEADER_SIZE else -1L,
                             remoteHeaders = remoteWorkerRepository.authHeaders(),
@@ -1058,7 +1142,121 @@ fun NoDownloadApp(
                 onToggleSmoothMode = if (isRemotePublic) {
                     { remoteComicSmoothMode = !remoteComicSmoothMode }
                 } else null,
+                onSetPageAsCover = { pageIdx, pageBytes ->
+                    scope.launch {
+                        val res: Result<Unit> = when {
+                            comic.remoteVaultComic != null ->
+                                remoteWorkerRepository.updateRemoteVaultComicCover(comic.remoteVaultComic, pageBytes).map { Unit }
+                            comic.vaultComic != null ->
+                                vaultRepository.updateVaultComicCover(comic.vaultComic, pageBytes).map { Unit }
+                            comic.remotePublicFile != null ->
+                                remoteWorkerRepository.updateRemotePublicComicCover(comic.remotePublicFile, pageBytes).map { Unit }
+                            !comic.remotePublicFileId.isNullOrBlank() -> {
+                                val target = remoteFiles.firstOrNull { it.id == comic.remotePublicFileId }
+                                    ?: RemoteFile(
+                                        id = comic.remotePublicFileId,
+                                        title = comic.title,
+                                        fileName = "${comic.title}.cbz",
+                                        sizeBytes = 0L,
+                                        durationMs = 0L,
+                                        mediaKind = "comic"
+                                    )
+                                remoteWorkerRepository.updateRemotePublicComicCover(target, pageBytes).map { Unit }
+                            }
+                            comic.filePath.isNotBlank() && !comic.isEncryptedVault ->
+                                comicCoverStore.setCustomCover(comic.filePath, pageBytes).map { Unit }
+                            else -> Result.failure(IllegalStateException("不支持设置该漫画封面"))
+                        }
+                        val msg = if (res.isSuccess) {
+                            "已将第 ${pageIdx + 1} 页设为漫画封面"
+                        } else {
+                            "设置封面失败：${res.exceptionOrNull()?.message}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                },
                 onDismiss = { readingComic = null }
+            )
+        }
+
+        coverEditTarget?.let { target ->
+            val pickerSourceFactory: suspend () -> com.nodownload.app.comic.CbzPageSource = remember(target) {
+                when (target) {
+                    is ComicCoverEditTarget.LocalPublic -> {
+                        { CbzArchive.openPlain(File(target.comic.filePath)) }
+                    }
+                    is ComicCoverEditTarget.LocalVault -> {
+                        { CbzArchive.openEncrypted(File(target.comic.encryptedFilePath), vaultRepository.dataKey()) }
+                    }
+                    is ComicCoverEditTarget.RemotePublic -> {
+                        {
+                            RemotePublicCbzPageSource(
+                                okHttpClient = okHttpClient,
+                                baseUrl = remoteWorkerRepository.baseUrl(),
+                                fileId = target.file.id,
+                                headers = remoteWorkerRepository.authHeaders(),
+                                smoothMaxWidth = 600,
+                                diskCacheDir = File(context.cacheDir, "remote_comic_cache")
+                            )
+                        }
+                    }
+                    is ComicCoverEditTarget.RemoteVault -> {
+                        {
+                            val cipherLen = if (target.comic.sizeBytes > 0L) {
+                                target.comic.sizeBytes + com.nodownload.app.vault.VaultCipher.HEADER_SIZE
+                            } else -1L
+                            RemoteEncryptedCbzPageSource(
+                                okHttpClient = okHttpClient,
+                                streamUrl = remoteWorkerRepository.vaultStreamUrlFor(target.comic.id),
+                                headers = remoteWorkerRepository.authHeaders(),
+                                keyBytes = target.keyBytes,
+                                knownTotalCipherBytes = cipherLen
+                            )
+                        }
+                    }
+                }
+            }
+
+            ComicCoverPickerSheet(
+                title = target.title,
+                isEncryptedVault = target.isEncryptedVault,
+                pageSourceFactory = pickerSourceFactory,
+                onApplyCoverBytes = { rawBytes ->
+                    val res = when (target) {
+                        is ComicCoverEditTarget.LocalPublic ->
+                            comicCoverStore.setCustomCover(target.comic.filePath, rawBytes).map { Unit }
+                        is ComicCoverEditTarget.LocalVault ->
+                            vaultRepository.updateVaultComicCover(target.comic, rawBytes).map { Unit }
+                        is ComicCoverEditTarget.RemotePublic ->
+                            remoteWorkerRepository.updateRemotePublicComicCover(target.file, rawBytes).map { Unit }
+                        is ComicCoverEditTarget.RemoteVault ->
+                            remoteWorkerRepository.updateRemoteVaultComicCover(target.comic, rawBytes).map { Unit }
+                    }
+                    if (res.isSuccess) {
+                        Toast.makeText(context, "漫画封面已更新", Toast.LENGTH_SHORT).show()
+                    }
+                    res
+                },
+                onResetDefaultCover = {
+                    val res = when (target) {
+                        is ComicCoverEditTarget.LocalPublic ->
+                            comicCoverStore.resetCustomCover(target.comic.filePath).map { Unit }
+                        is ComicCoverEditTarget.LocalVault ->
+                            vaultRepository.resetVaultComicCover(target.comic).map { Unit }
+                        is ComicCoverEditTarget.RemotePublic ->
+                            remoteWorkerRepository.resetRemotePublicComicCover(target.file).map { Unit }
+                        is ComicCoverEditTarget.RemoteVault ->
+                            remoteWorkerRepository.resetRemoteVaultComicCover(target.comic).map { Unit }
+                    }
+                    if (res.isSuccess) {
+                        Toast.makeText(context, "已恢复默认封面（第 1 页）", Toast.LENGTH_SHORT).show()
+                    }
+                    res
+                },
+                onDismiss = {
+                    (target as? ComicCoverEditTarget.RemoteVault)?.keyBytes?.fill(0)
+                    coverEditTarget = null
+                }
             )
         }
     }
