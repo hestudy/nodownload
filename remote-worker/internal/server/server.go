@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nodownload/remote-worker/internal/comic"
 	"github.com/nodownload/remote-worker/internal/worker"
 )
 
@@ -77,6 +78,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/vault/tasks", s.handleVaultTasks)
 	s.mux.HandleFunc("/api/v1/vault/files", s.handleVaultFiles)
 	s.mux.HandleFunc("/api/v1/vault/files/", s.handleVaultFileByID)
+	s.mux.HandleFunc("/api/v1/vault/upload", s.handleVaultUpload)
 	s.mux.HandleFunc("/api/v1/vault/import/", s.handleVaultImport)
 }
 
@@ -364,7 +366,16 @@ func (s *Server) serveComicPagesList(w http.ResponseWriter, r *http.Request, id 
 }
 
 func (s *Server) serveComicPage(w http.ResponseWriter, r *http.Request, id string, index int) {
-	data, contentType, err := s.manager.ReadComicPage(id, index)
+	maxWidth, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("maxWidth")))
+	quality, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("q")))
+	if maxWidth < 0 {
+		maxWidth = 0
+	}
+	if quality <= 0 || quality > 100 {
+		quality = 82
+	}
+
+	rc, contentType, contentLength, baseEtag, err := s.manager.OpenComicPageStream(id, index)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "comic page not found")
@@ -373,12 +384,48 @@ func (s *Server) serveComicPage(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	defer rc.Close()
+
+	etag := baseEtag
+	if maxWidth > 0 {
+		etag = fmt.Sprintf(`"%s-w%d-q%d"`, strings.Trim(baseEtag, `"`), maxWidth, quality)
+	}
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == etag {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	// Fast zero-copy streaming path (default original quality): avoids buffering whole pages in router RAM
+	if maxWidth == 0 {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		if contentLength > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, rc)
+		}
+		return
+	}
+
+	// Optional smooth-mode server transcode for slow remote links (public comics only)
+	raw, err := io.ReadAll(io.LimitReader(rc, 40*1024*1024))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	outBytes, outCT := comic.TranscodePageIfNeeded(raw, contentType, maxWidth, quality)
+	w.Header().Set("Content-Type", outCT)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+	w.Header().Set("Content-Length", strconv.Itoa(len(outBytes)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
+		_, _ = w.Write(outBytes)
 	}
 }
 
@@ -508,7 +555,66 @@ func (s *Server) handleVaultFileByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "thumb" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		thumbPath, err := s.manager.GetVaultThumbPath(id)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "vault thumbnail not found")
+			return
+		}
+		f, err := os.Open(thumbPath)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "vault thumbnail unavailable")
+			return
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("ETag", fmt.Sprintf(`"vt-%s-%d"`, id, fi.Size()))
+		http.ServeContent(w, r, id+".tenc", fi.ModTime(), f)
+		return
+	}
+
 	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleVaultUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	metaB64 := strings.TrimSpace(r.Header.Get("X-Vault-Meta-Enc-B64"))
+	if metaB64 == "" {
+		writeError(w, http.StatusBadRequest, "X-Vault-Meta-Enc-B64 header is required")
+		return
+	}
+	metaEnc, err := base64.StdEncoding.DecodeString(metaB64)
+	if err != nil || len(metaEnc) < 28 {
+		writeError(w, http.StatusBadRequest, "invalid X-Vault-Meta-Enc-B64")
+		return
+	}
+	var thumbEnc []byte
+	if rawThumb := strings.TrimSpace(r.Header.Get("X-Vault-Thumb-Enc-B64")); rawThumb != "" {
+		decoded, tErr := base64.StdEncoding.DecodeString(rawThumb)
+		if tErr != nil || len(decoded) < 28 {
+			writeError(w, http.StatusBadRequest, "invalid X-Vault-Thumb-Enc-B64")
+			return
+		}
+		thumbEnc = decoded
+	}
+
+	vf, err := s.manager.UploadEncryptedVaultBlob(r.Body, metaEnc, thumbEnc)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"vaultFile": vf,
+	})
 }
 
 func (s *Server) handleVaultImport(w http.ResponseWriter, r *http.Request) {

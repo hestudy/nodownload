@@ -134,6 +134,7 @@ private data class ReadingComic(
     val isEncryptedVault: Boolean = false,
     val remotePublicFileId: String? = null,
     val remoteVaultStreamUrl: String? = null,
+    val remoteVaultCipherBytes: Long = -1L,
     val remoteHeaders: Map<String, String> = emptyMap(),
     val customVaultKeyBytes: ByteArray? = null,
     val subtitleHint: String? = null
@@ -192,6 +193,9 @@ fun NoDownloadApp(
     val localVaultCryptoTasks = remember(localVaultCryptoTasksMap) { localVaultCryptoTasksMap.values.toList() }
     val remoteVaultImportTasksMap by remoteWorkerRepository.vaultImportTasks.collectAsState()
     val remoteVaultImportTasks = remember(remoteVaultImportTasksMap) { remoteVaultImportTasksMap.values.toList() }
+    val comicTransferTasksMap by remoteWorkerRepository.comicTransferTasks.collectAsState()
+    val comicTransferTasks = remember(comicTransferTasksMap) { comicTransferTasksMap.values.toList() }
+    var remoteComicSmoothMode by remember { mutableStateOf(false) }
 
     var destination by remember { mutableStateOf(AppDestination.BROWSER) }
     var showSnifferSheet by remember { mutableStateOf(false) }
@@ -478,6 +482,24 @@ fun NoDownloadApp(
                                     }
                                 }
                             },
+                            onSaveFailedComicLocally = { taskId ->
+                                val target = tasks.firstOrNull { it.id == taskId }
+                                if (target?.isPrivate == true && !vaultRepository.isConfigured) {
+                                    Toast.makeText(context, "请先设置私密空间密码", Toast.LENGTH_SHORT).show()
+                                    showVaultUnlockDialog = true
+                                } else {
+                                    downloadManager.saveFailedComicUploadToLocal(taskId) { res ->
+                                        scope.launch {
+                                            val msg = if (res.isSuccess) {
+                                                if (target?.isPrivate == true) "已加密保存到本机私密漫画库" else "已保存到本机离线漫画库"
+                                            } else {
+                                                "保存本机失败：${res.exceptionOrNull()?.message}"
+                                            }
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            },
                             isVideoPlaying = playingMedia != null
                         )
                     }
@@ -561,14 +583,43 @@ fun NoDownloadApp(
                             onPushComicToRemote = { comic ->
                                 Toast.makeText(context, "正在上传 CBZ 至软路由：${comic.title}", Toast.LENGTH_SHORT).show()
                                 scope.launch {
-                                    val res = remoteWorkerRepository.uploadComicCbz(
-                                        cbzFile = File(comic.filePath),
-                                        title = comic.title,
-                                        isPrivate = false,
-                                        vaultRepository = vaultRepository
-                                    )
-                                    val msg = if (res.isSuccess) "已上传至软路由库：${comic.title}" else "上传失败：${res.exceptionOrNull()?.message}"
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    try {
+                                        val res = remoteWorkerRepository.uploadComicCbz(
+                                            cbzFile = File(comic.filePath),
+                                            title = comic.title,
+                                            isPrivate = false,
+                                            vaultRepository = vaultRepository,
+                                            transferId = comic.id
+                                        )
+                                        val msg = if (res.isSuccess) "已上传至软路由库：${comic.title}" else "上传失败：${res.exceptionOrNull()?.message}"
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    } catch (_: CancellationException) {
+                                        Toast.makeText(context, "已取消上传：${comic.title}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onPushComicToRemoteVault = { comic ->
+                                if (!vaultRepository.isConfigured || !vaultRepository.hasRemoteVaultPinBinding) {
+                                    Toast.makeText(context, "请先设置或输入一次 6 位 PIN 以绑定远端私密密钥", Toast.LENGTH_SHORT).show()
+                                    vaultUnlockRequirePinOnly = true
+                                    showVaultUnlockDialog = true
+                                } else {
+                                    Toast.makeText(context, "正在加密上传至软路由私密空间：${comic.title}", Toast.LENGTH_SHORT).show()
+                                    scope.launch {
+                                        try {
+                                            val res = remoteWorkerRepository.uploadComicCbz(
+                                                cbzFile = File(comic.filePath),
+                                                title = comic.title,
+                                                isPrivate = true,
+                                                vaultRepository = vaultRepository,
+                                                transferId = comic.id
+                                            )
+                                            val msg = if (res.isSuccess) "已加密上传至软路由私密空间：${comic.title}" else "上传失败：${res.exceptionOrNull()?.message}"
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        } catch (_: CancellationException) {
+                                            Toast.makeText(context, "已取消上传：${comic.title}", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
                                 }
                             },
                             onShareComic = { comic ->
@@ -597,6 +648,8 @@ fun NoDownloadApp(
                                 it.operation == com.nodownload.app.vault.CryptoOperationType.ENCRYPT_TO_LOCAL_VAULT
                             },
                             remoteCryptoTasks = remoteVaultImportTasks,
+                            comicTransferTasks = comicTransferTasks.filterNot { it.isPrivate },
+                            onCancelComicTransfer = { id -> remoteWorkerRepository.cancelComicTransfer(id) },
                             okHttpClient = okHttpClient,
                             remoteStreamUrlProvider = { rf -> remoteWorkerRepository.streamUrlFor(rf.id) },
                             remoteHeadersProvider = { remoteWorkerRepository.authHeaders() },
@@ -634,21 +687,25 @@ fun NoDownloadApp(
                                         Toast.LENGTH_SHORT
                                     ).show()
                                     scope.launch {
-                                        val res = remoteWorkerRepository.pullRemoteComicToLocal(
-                                            file = rf,
-                                            isPrivate = isPrivate,
-                                            exporter = MediaStoreExporter(context),
-                                            vaultRepository = vaultRepository
-                                        )
-                                        if (res.isSuccess && !isPrivate) {
-                                            downloadManager.refreshComicLibrary()
+                                        try {
+                                            val res = remoteWorkerRepository.pullRemoteComicToLocal(
+                                                file = rf,
+                                                isPrivate = isPrivate,
+                                                exporter = MediaStoreExporter(context),
+                                                vaultRepository = vaultRepository
+                                            )
+                                            if (res.isSuccess && !isPrivate) {
+                                                downloadManager.refreshComicLibrary()
+                                            }
+                                            val msg = if (res.isSuccess) {
+                                                if (isPrivate) "已加密拉入本机私密漫画库：${rf.title}" else "已拉回本机离线漫画库：${rf.title}"
+                                            } else {
+                                                "拉回失败：${res.exceptionOrNull()?.message}"
+                                            }
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        } catch (_: CancellationException) {
+                                            Toast.makeText(context, "已取消拉回：${rf.title}", Toast.LENGTH_SHORT).show()
                                         }
-                                        val msg = if (res.isSuccess) {
-                                            if (isPrivate) "已加密拉入本机私密漫画库：${rf.title}" else "已拉回本机离线漫画库：${rf.title}"
-                                        } else {
-                                            "拉回失败：${res.exceptionOrNull()?.message}"
-                                        }
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     }
                                 } else {
                                     val pullMedia = RemoteDownloadPolicy.buildPullToLocalMedia(remoteSettings, rf)
@@ -771,6 +828,26 @@ fun NoDownloadApp(
                         }
                     }
                 },
+                onPushVaultComicToRemote = { vc ->
+                    if (!vaultRepository.hasRemoteVaultPinBinding) {
+                        Toast.makeText(context, "请先输入一次 6 位 PIN 以绑定远端派生密钥", Toast.LENGTH_SHORT).show()
+                        vaultUnlockRequirePinOnly = true
+                        showVaultUnlockDialog = true
+                    } else if (remoteWorkerRepository.isTransferringComic(vc.id)) {
+                        Toast.makeText(context, "该私密漫画正在加密上传至软路由", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "正在零明文转加密上传至软路由私密库：${vc.title}", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            try {
+                                val res = remoteWorkerRepository.uploadLocalVaultComicToRemoteVault(vc, vaultRepository)
+                                val msg = if (res.isSuccess) "已加密上传至软路由私密漫画库：${vc.title}" else "上传失败：${res.exceptionOrNull()?.message}"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            } catch (_: CancellationException) {
+                                Toast.makeText(context, "已取消上传：${vc.title}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                },
                 onDeleteVaultComic = { vc ->
                     scope.launch { vaultRepository.deleteVaultComic(vc) }
                 },
@@ -780,11 +857,27 @@ fun NoDownloadApp(
                 remoteVaultError = remoteVaultError,
                 remoteVaultFreeBytes = remoteVaultFreeBytes,
                 remoteVaultPullTasks = remoteVaultPullTasks,
+                comicTransferTasks = comicTransferTasks.filter { it.isPrivate },
+                onCancelComicTransfer = { id -> remoteWorkerRepository.cancelComicTransfer(id) },
+                failedLocalPrivateComicUploads = tasks.filter {
+                    it.isPrivate && it.isRemoteComicUpload && it.status == com.nodownload.app.download.DownloadStatus.FAILED
+                },
+                onRetryLocalPrivateComicUpload = { taskId -> downloadManager.startTask(taskId) },
+                onSaveFailedLocalPrivateComicLocally = { taskId ->
+                    downloadManager.saveFailedComicUploadToLocal(taskId) { res ->
+                        scope.launch {
+                            val msg = if (res.isSuccess) "已加密保存到本机私密漫画库" else "保存失败：${res.exceptionOrNull()?.message}"
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onDeleteLocalPrivateComicUpload = { taskId -> downloadManager.deleteTask(taskId) },
                 cryptoTasks = localVaultCryptoTasks,
                 okHttpClient = okHttpClient,
                 remoteVaultStreamUrlProvider = { rv -> remoteWorkerRepository.vaultStreamUrlFor(rv.id) },
                 remoteHeadersProvider = { remoteWorkerRepository.authHeaders() },
                 remoteVaultKeyProvider = { remoteWorkerRepository.currentRemoteVaultKey() },
+                remoteVaultCoverLoader = { rv -> remoteWorkerRepository.loadDecryptedRemoteVaultCover(rv) },
                 onRefreshRemoteVault = {
                     scope.launch { remoteWorkerRepository.refreshRemoteVault(vaultRepository) }
                 },
@@ -799,6 +892,7 @@ fun NoDownloadApp(
                             title = rv.title,
                             isEncryptedVault = true,
                             remoteVaultStreamUrl = remoteWorkerRepository.vaultStreamUrlFor(rv.id),
+                            remoteVaultCipherBytes = if (rv.sizeBytes > 0L) rv.sizeBytes + com.nodownload.app.vault.VaultCipher.HEADER_SIZE else -1L,
                             remoteHeaders = remoteWorkerRepository.authHeaders(),
                             customVaultKeyBytes = rKey,
                             subtitleHint = "软路由零明文 Range 流式解密 · 防截屏已开启"
@@ -817,15 +911,22 @@ fun NoDownloadApp(
                 },
                 onPullRemoteVaultToLocal = { rv ->
                     if (rv.isComic) {
-                        Toast.makeText(context, "正在加密拉回至本机私密漫画库：${rv.title}", Toast.LENGTH_SHORT).show()
-                        scope.launch {
-                            val res = remoteWorkerRepository.pullRemoteVaultComicToLocalVault(
-                                comic = rv,
-                                vaultRepository = vaultRepository,
-                                cacheDir = context.cacheDir
-                            )
-                            val msg = if (res.isSuccess) "已加密复制到本机私密漫画库：${rv.title}" else "拉回失败：${res.exceptionOrNull()?.message}"
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        if (remoteWorkerRepository.isPullingVaultVideo(rv.id)) {
+                            Toast.makeText(context, "该私密漫画正在加密拉回本机保险箱", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "正在零明文加密拉回至本机私密漫画库：${rv.title}", Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                try {
+                                    val res = remoteWorkerRepository.pullRemoteVaultComicToLocalVault(
+                                        comic = rv,
+                                        vaultRepository = vaultRepository
+                                    )
+                                    val msg = if (res.isSuccess) "已加密复制到本机私密漫画库：${rv.title}" else "拉回失败：${res.exceptionOrNull()?.message}"
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                } catch (_: CancellationException) {
+                                    Toast.makeText(context, "已取消拉回：${rv.title}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
                     } else if (remoteWorkerRepository.isPullingVaultVideo(rv.id)) {
                         Toast.makeText(context, "该视频正在加密拉回本机保险箱", Toast.LENGTH_SHORT).show()
@@ -910,19 +1011,24 @@ fun NoDownloadApp(
         }
 
         readingComic?.let { comic ->
+            val isRemotePublic = !comic.remotePublicFileId.isNullOrBlank()
             val customFactory: (suspend () -> com.nodownload.app.comic.CbzPageSource)? = remember(
                 comic.remotePublicFileId,
                 comic.remoteVaultStreamUrl,
-                comic.filePath
+                comic.remoteVaultCipherBytes,
+                comic.filePath,
+                remoteComicSmoothMode
             ) {
                 when {
-                    !comic.remotePublicFileId.isNullOrBlank() -> {
+                    isRemotePublic -> {
                         {
                             RemotePublicCbzPageSource(
                                 okHttpClient = okHttpClient,
                                 baseUrl = remoteWorkerRepository.baseUrl(),
-                                fileId = comic.remotePublicFileId,
-                                headers = comic.remoteHeaders
+                                fileId = comic.remotePublicFileId!!,
+                                headers = comic.remoteHeaders,
+                                smoothMaxWidth = if (remoteComicSmoothMode) 1440 else 0,
+                                diskCacheDir = File(context.cacheDir, "remote_comic_cache")
                             )
                         }
                     }
@@ -933,7 +1039,8 @@ fun NoDownloadApp(
                                 okHttpClient = okHttpClient,
                                 streamUrl = comic.remoteVaultStreamUrl,
                                 headers = comic.remoteHeaders,
-                                keyBytes = key
+                                keyBytes = key,
+                                knownTotalCipherBytes = comic.remoteVaultCipherBytes
                             )
                         }
                     }
@@ -947,6 +1054,10 @@ fun NoDownloadApp(
                 vaultKeyBytes = if (comic.isEncryptedVault) (comic.customVaultKeyBytes ?: vaultRepository.dataKey()) else null,
                 subtitleHint = comic.subtitleHint,
                 customPageSourceFactory = customFactory,
+                smoothMode = remoteComicSmoothMode,
+                onToggleSmoothMode = if (isRemotePublic) {
+                    { remoteComicSmoothMode = !remoteComicSmoothMode }
+                } else null,
                 onDismiss = { readingComic = null }
             )
         }

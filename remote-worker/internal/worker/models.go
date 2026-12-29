@@ -100,6 +100,7 @@ type VaultEncryptedFile struct {
 	ID           string `json:"id"`
 	EncSizeBytes int64  `json:"encSizeBytes"`
 	MetaEncB64   string `json:"metaEncB64"`
+	HasThumbnail bool   `json:"hasThumbnail,omitempty"`
 	AddedAt      int64  `json:"addedAt"`
 }
 

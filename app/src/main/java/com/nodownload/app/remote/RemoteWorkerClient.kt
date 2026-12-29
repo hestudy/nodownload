@@ -6,11 +6,14 @@ import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.sniffer.MediaType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import okio.source
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -157,12 +160,31 @@ class RemoteWorkerClient(
         cbzFile: File,
         title: String,
         isPrivate: Boolean = false,
-        vaultKeyB64: String? = null
+        vaultKeyB64: String? = null,
+        onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): Result<Unit> = uploadComicCbzBody(
+        baseUrl = baseUrl,
+        token = token,
+        body = CountingFileRequestBody(cbzFile, CBZ_MEDIA_TYPE, onProgress),
+        title = title,
+        isPrivate = isPrivate,
+        vaultKeyB64 = vaultKeyB64,
+        onCallCreated = onCallCreated
+    )
+
+    suspend fun uploadComicCbzBody(
+        baseUrl: String,
+        token: String,
+        body: RequestBody,
+        title: String,
+        isPrivate: Boolean = false,
+        vaultKeyB64: String? = null,
+        onCallCreated: ((Call) -> Unit)? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val url = "${normalizeUrl(baseUrl)}/api/v1/comics/upload"
             val encodedTitle = URLEncoder.encode(title.ifBlank { "未命名漫画" }, "UTF-8").replace("+", "%20")
-            val body = cbzFile.asRequestBody(CBZ_MEDIA_TYPE)
             val reqBuilder = newRequest(url, token)
                 .post(body)
                 .header("X-Comic-Title", encodedTitle)
@@ -172,11 +194,63 @@ class RemoteWorkerClient(
                     reqBuilder.header("X-Vault-Key-B64", vaultKeyB64)
                 }
             }
-            executeJson(reqBuilder.build(), httpClient = longOpClient)
+            executeJson(reqBuilder.build(), httpClient = longOpClient, onCallCreated = onCallCreated)
             Unit
         }.recoverCatching { err ->
             if (err is RemoteApiException) throw err
             throw IOException(formatFriendlyError(err), err)
+        }
+    }
+
+    /**
+     * Uploads an already client-side AES-256-CTR encrypted NDVLT001 blob directly into the
+     * router's `.nodownload_vault/` so zero plaintext ever leaves the phone.
+     */
+    suspend fun uploadEncryptedVaultBlob(
+        baseUrl: String,
+        token: String,
+        body: RequestBody,
+        metaEncB64: String,
+        thumbEncB64: String? = null,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): Result<RemoteVaultEncryptedFile> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/vault/upload"
+            val reqBuilder = newRequest(url, token)
+                .post(body)
+                .header("X-Vault-Meta-Enc-B64", metaEncB64)
+            if (!thumbEncB64.isNullOrBlank()) {
+                reqBuilder.header("X-Vault-Thumb-Enc-B64", thumbEncB64)
+            }
+            val obj = executeJson(reqBuilder.build(), httpClient = longOpClient, onCallCreated = onCallCreated)
+            val vf = obj.optJSONObject("vaultFile")
+                ?: throw IOException("远端响应缺少 vaultFile 字段")
+            RemoteVaultEncryptedFile(
+                id = vf.optString("id"),
+                encSizeBytes = vf.optLong("encSizeBytes", 0L),
+                metaEncB64 = vf.optString("metaEncB64", metaEncB64),
+                hasThumbnail = vf.optBoolean("hasThumbnail", !thumbEncB64.isNullOrBlank()),
+                addedAt = vf.optLong("addedAt", System.currentTimeMillis())
+            )
+        }.recoverCatching { err ->
+            if (err is RemoteApiException) throw err
+            throw IOException(formatFriendlyError(err), err)
+        }
+    }
+
+    suspend fun fetchVaultThumbnail(
+        baseUrl: String,
+        token: String,
+        fileId: String
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${normalizeUrl(baseUrl)}/api/v1/vault/files/$fileId/thumb"
+            client.newCall(newRequest(url, token).get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw RemoteApiException(resp.code, "获取远端私密封面失败 (HTTP ${resp.code})")
+                }
+                resp.body?.bytes() ?: throw IOException("远端私密封面为空")
+            }
         }
     }
 
@@ -295,6 +369,7 @@ class RemoteWorkerClient(
                                     id = o.optString("id"),
                                     encSizeBytes = o.optLong("encSizeBytes", 0L),
                                     metaEncB64 = o.optString("metaEncB64", ""),
+                                    hasThumbnail = o.optBoolean("hasThumbnail", false),
                                     addedAt = o.optLong("addedAt", 0L)
                                 )
                             )
@@ -377,8 +452,14 @@ class RemoteWorkerClient(
         return b
     }
 
-    private fun executeJson(request: Request, httpClient: OkHttpClient = client): JSONObject {
-        httpClient.newCall(request).execute().use { resp ->
+    private fun executeJson(
+        request: Request,
+        httpClient: OkHttpClient = client,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): JSONObject {
+        val call = httpClient.newCall(request)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val serverMsg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
@@ -478,6 +559,40 @@ class RemoteWorkerClient(
                 "软路由传输超时（$detail），请检查网络或软路由磁盘负载"
             }
             else -> err.message?.takeIf { it.isNotBlank() } ?: "连接软路由失败"
+        }
+    }
+}
+
+internal class CountingFileRequestBody(
+    private val file: File,
+    private val mediaType: okhttp3.MediaType,
+    private val onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null
+) : RequestBody() {
+
+    override fun contentType(): okhttp3.MediaType = mediaType
+
+    override fun contentLength(): Long = file.length()
+
+    override fun writeTo(sink: BufferedSink) {
+        val total = file.length()
+        var sent = 0L
+        var lastReportMs = 0L
+        onProgress?.invoke(0L, total)
+        file.source().use { source ->
+            val buf = okio.Buffer()
+            while (true) {
+                val read = source.read(buf, 64L * 1024L)
+                if (read == -1L) break
+                sink.write(buf, read)
+                sent += read
+                if (onProgress != null) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastReportMs >= 100L || sent >= total) {
+                        lastReportMs = now
+                        onProgress.invoke(sent, total)
+                    }
+                }
+            }
         }
     }
 }

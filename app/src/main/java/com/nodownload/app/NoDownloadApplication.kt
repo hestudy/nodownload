@@ -12,6 +12,8 @@ import com.nodownload.app.remote.RemoteWorkerRepository
 import com.nodownload.app.sniffer.MediaRepository
 import com.nodownload.app.update.AppUpdateManager
 import com.nodownload.app.vault.VaultRepository
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -52,7 +54,13 @@ class NoDownloadApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 8
+        }
         okHttpClient = OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)

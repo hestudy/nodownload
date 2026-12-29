@@ -77,10 +77,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.DownloadStatus
+import com.nodownload.app.download.DownloadTask
 import com.nodownload.app.download.Formatters
 import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.SpriteTileMath
 import com.nodownload.app.download.VideoFramePreviewEngine
+import com.nodownload.app.remote.ComicTransferDirection
+import com.nodownload.app.remote.RemoteComicTransferProgress
 import com.nodownload.app.remote.RemoteTask
 import com.nodownload.app.remote.RemoteVaultPullProgress
 import com.nodownload.app.remote.RemoteVaultVideo
@@ -120,6 +123,7 @@ fun VaultScreen(
     comics: List<VaultComic> = emptyList(),
     onOpenVaultComic: ((VaultComic) -> Unit)? = null,
     onUnhideVaultComic: ((VaultComic) -> Unit)? = null,
+    onPushVaultComicToRemote: ((VaultComic) -> Unit)? = null,
     onDeleteVaultComic: ((VaultComic) -> Unit)? = null,
     remoteConfigured: Boolean = false,
     remoteVaultVideos: List<RemoteVaultVideo> = emptyList(),
@@ -127,11 +131,18 @@ fun VaultScreen(
     remoteVaultError: String? = null,
     remoteVaultFreeBytes: Long? = null,
     remoteVaultPullTasks: List<RemoteVaultPullProgress> = emptyList(),
+    comicTransferTasks: List<RemoteComicTransferProgress> = emptyList(),
+    onCancelComicTransfer: ((String) -> Unit)? = null,
+    failedLocalPrivateComicUploads: List<DownloadTask> = emptyList(),
+    onRetryLocalPrivateComicUpload: ((String) -> Unit)? = null,
+    onSaveFailedLocalPrivateComicLocally: ((String) -> Unit)? = null,
+    onDeleteLocalPrivateComicUpload: ((String) -> Unit)? = null,
     cryptoTasks: List<VaultCryptoTaskProgress> = emptyList(),
     okHttpClient: OkHttpClient? = null,
     remoteVaultStreamUrlProvider: ((RemoteVaultVideo) -> String)? = null,
     remoteHeadersProvider: (() -> Map<String, String>)? = null,
     remoteVaultKeyProvider: (() -> ByteArray?)? = null,
+    remoteVaultCoverLoader: (suspend (RemoteVaultVideo) -> Bitmap?)? = null,
     onRefreshRemoteVault: (() -> Unit)? = null,
     onPlayRemoteVault: ((RemoteVaultVideo) -> Unit)? = null,
     onPullRemoteVaultToLocal: ((RemoteVaultVideo) -> Unit)? = null,
@@ -154,11 +165,15 @@ fun VaultScreen(
     val pullProgressByVideoId = remember(remoteVaultPullTasks) {
         remoteVaultPullTasks.associateBy { it.videoId }
     }
+    val transferProgressById = remember(comicTransferTasks) {
+        comicTransferTasks.associateBy { it.id }
+    }
     val cryptoProgressByVideoId = remember(cryptoTasks) {
         cryptoTasks.associateBy { it.id }
     }
     var vaultTab by remember { mutableIntStateOf(0) }
     var localMediaTab by remember { mutableIntStateOf(0) } // 0=加密视频, 1=加密漫画
+    var remoteMediaTab by remember { mutableIntStateOf(0) } // 0=加密视频, 1=加密漫画
     var previewingId by remember { mutableStateOf<String?>(null) }
     var previewingRemoteId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteVideo by remember { mutableStateOf<VaultVideo?>(null) }
@@ -282,8 +297,11 @@ fun VaultScreen(
             }
 
             if (remoteConfigured && vaultTab == 1) {
-                val shownRemoteVideos = if (isDecoyMode) emptyList() else remoteVaultVideos
+                val allShownRemoteItems = if (isDecoyMode) emptyList() else remoteVaultVideos
+                val shownRemoteVideos = remember(allShownRemoteItems) { allShownRemoteItems.filterNot { it.isComic } }
+                val shownRemoteComics = remember(allShownRemoteItems) { allShownRemoteItems.filter { it.isComic } }
                 val shownRemoteTasks = if (isDecoyMode) emptyList() else activeRemoteVaultTasks
+                val shownFailedLocalUploads = if (isDecoyMode) emptyList() else failedLocalPrivateComicUploads
 
                 ObsidianCard(
                     shape = RoundedCornerShape(18.dp),
@@ -302,7 +320,7 @@ fun VaultScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "${shownRemoteVideos.size} 个远端密文 · ${Formatters.formatBytes(remoteTotalBytes)}",
+                                    text = "${shownRemoteVideos.size} 视频 · ${shownRemoteComics.size} 漫画 · ${Formatters.formatBytes(remoteTotalBytes)}",
                                     style = ObsidianType.Telemetry,
                                     fontSize = 14.sp
                                 )
@@ -311,8 +329,8 @@ fun VaultScreen(
                                         isDecoyMode -> "软路由私密空间 · 零明文落盘"
                                         !remoteVaultError.isNullOrBlank() -> remoteVaultError
                                         remoteVaultFreeBytes != null && remoteVaultFreeBytes > 0L ->
-                                            "软路由可用 ${Formatters.formatBytes(remoteVaultFreeBytes)} · 长按播放密文实时帧"
-                                        else -> "PIN 派生密钥 · 软路由零密钥零明文 · 长按播放实时帧"
+                                            "软路由可用 ${Formatters.formatBytes(remoteVaultFreeBytes)} · 零明文流式解密"
+                                        else -> "PIN 派生密钥 · 软路由零密钥零明文 · 按需 Range 解密"
                                     },
                                     color = if (!isDecoyMode && !remoteVaultError.isNullOrBlank()) ObsidianColors.Danger else ObsidianColors.TextSecondary,
                                     fontSize = 11.sp,
@@ -355,6 +373,15 @@ fun VaultScreen(
                     }
                 }
 
+                // Active comic upload/pull progress
+                if (!isDecoyMode && comicTransferTasks.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    ComicTransferProgressList(
+                        tasks = comicTransferTasks,
+                        onCancel = onCancelComicTransfer
+                    )
+                }
+
                 // Active remote-to-local encrypted copy tasks
                 if (!isDecoyMode && remoteVaultPullTasks.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
@@ -362,6 +389,98 @@ fun VaultScreen(
                         tasks = remoteVaultPullTasks,
                         onCancel = onCancelRemoteVaultPull
                     )
+                }
+
+                // Failed local private comic remote uploads (e.g. Canvas packed locally then upload failed)
+                if (shownFailedLocalUploads.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        shownFailedLocalUploads.take(3).forEach { localTask ->
+                            ObsidianCard(
+                                shape = RoundedCornerShape(14.dp),
+                                accentBorder = ObsidianColors.Danger,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = localTask.title,
+                                            color = ObsidianColors.TextPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (onRetryLocalPrivateComicUpload != null) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Refresh,
+                                                    contentDescription = "重试上传私密漫画",
+                                                    tint = ObsidianColors.Cyan,
+                                                    modifier = Modifier
+                                                        .size(17.dp)
+                                                        .clickable { onRetryLocalPrivateComicUpload(localTask.id) }
+                                                )
+                                            }
+                                            if (onDeleteLocalPrivateComicUpload != null) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "删除失败任务",
+                                                    tint = ObsidianColors.TextMuted,
+                                                    modifier = Modifier
+                                                        .size(17.dp)
+                                                        .clickable { onDeleteLocalPrivateComicUpload(localTask.id) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = localTask.errorMessage ?: localTask.statusDetail,
+                                        color = ObsidianColors.Danger,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (onSaveFailedLocalPrivateComicLocally != null) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(ObsidianColors.Amber.copy(alpha = 0.16f))
+                                                .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.42f), RoundedCornerShape(8.dp))
+                                                .tactileClickable(pressedScale = 0.96f) {
+                                                    onSaveFailedLocalPrivateComicLocally(localTask.id)
+                                                }
+                                                .padding(vertical = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Lock,
+                                                contentDescription = null,
+                                                tint = ObsidianColors.Amber,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "  上传失败 · 加密保存到本机私密空间",
+                                                color = ObsidianColors.Amber,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Active encrypted remote download tasks
@@ -484,9 +603,50 @@ fun VaultScreen(
                     }
                 }
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
 
-                if (shownRemoteVideos.isEmpty()) {
+                ObsidianSegmentedControl(
+                    items = listOf(
+                        "加密视频 (${shownRemoteVideos.size})",
+                        "加密漫画 (${shownRemoteComics.size})"
+                    ),
+                    selectedIndex = remoteMediaTab,
+                    onSelect = { remoteMediaTab = it }
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                if (remoteMediaTab == 1) {
+                    if (shownRemoteComics.isEmpty()) {
+                        ObsidianEmptyState(
+                            icon = Icons.Rounded.AutoStories,
+                            title = "软路由私密库暂无加密漫画",
+                            subtitle = "在漫画抓取弹窗选择「推给软路由」并开启「软路由私密加密下载」，或从本机私密漫画库加密上传至软路由",
+                            accent = ObsidianColors.Amber,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(2),
+                            horizontalArrangement = Arrangement.spacedBy(11.dp),
+                            verticalArrangement = Arrangement.spacedBy(11.dp),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            items(shownRemoteComics, key = { it.id }) { rc ->
+                                RemoteVaultComicCard(
+                                    comic = rc,
+                                    coverLoader = remoteVaultCoverLoader,
+                                    pullProgress = pullProgressByVideoId[rc.id],
+                                    onOpen = { onPlayRemoteVault?.invoke(rc) },
+                                    onPullToLocalVault = { onPullRemoteVaultToLocal?.invoke(rc) },
+                                    onRequestDelete = { pendingDeleteRemoteVideo = rc },
+                                    modifier = Modifier.animateItem()
+                                )
+                            }
+                        }
+                    }
+                } else if (shownRemoteVideos.isEmpty()) {
                     ObsidianEmptyState(
                         icon = Icons.Rounded.Router,
                         title = "软路由私密库暂无加密视频",
@@ -579,6 +739,14 @@ fun VaultScreen(
                 )
             }
 
+            if (!isDecoyMode && comicTransferTasks.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                ComicTransferProgressList(
+                    tasks = comicTransferTasks,
+                    onCancel = onCancelComicTransfer
+                )
+            }
+
             Spacer(Modifier.height(12.dp))
 
             ObsidianSegmentedControl(
@@ -610,8 +778,12 @@ fun VaultScreen(
                             VaultComicCard(
                                 comic = comic,
                                 vaultRepository = vaultRepository,
+                                transferProgress = transferProgressById[comic.id],
                                 onOpen = { onOpenVaultComic?.invoke(comic) },
                                 onUnhide = { onUnhideVaultComic?.invoke(comic) },
+                                onPushToRemote = if (remoteConfigured && onPushVaultComicToRemote != null) {
+                                    { onPushVaultComicToRemote(comic) }
+                                } else null,
                                 onRequestDelete = { pendingDeleteComic = comic },
                                 modifier = Modifier.animateItem()
                             )
@@ -671,8 +843,12 @@ fun VaultScreen(
 
     pendingDeleteRemoteVideo?.let { target ->
         ObsidianConfirmDialog(
-            title = "彻底删除软路由密文？",
-            message = "将从软路由永久销毁加密视频「${target.title}」(${Formatters.formatBytes(target.sizeBytes)})，无法恢复。",
+            title = if (target.isComic) "彻底删除软路由密文漫画？" else "彻底删除软路由密文？",
+            message = if (target.isComic) {
+                "将从软路由永久销毁加密漫画「${target.title}」(${target.pageCount}P · ${Formatters.formatBytes(target.sizeBytes)})，无法恢复。"
+            } else {
+                "将从软路由永久销毁加密视频「${target.title}」(${Formatters.formatBytes(target.sizeBytes)})，无法恢复。"
+            },
             confirmText = "彻底删除",
             onConfirm = { onDeleteRemoteVault?.invoke(target) },
             onDismiss = { pendingDeleteRemoteVideo = null }
@@ -694,19 +870,22 @@ fun VaultScreen(
 private fun VaultComicCard(
     comic: VaultComic,
     vaultRepository: VaultRepository,
+    transferProgress: RemoteComicTransferProgress? = null,
     onOpen: () -> Unit,
     onUnhide: () -> Unit,
+    onPushToRemote: (() -> Unit)? = null,
     onRequestDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember(comic.id) { mutableStateOf(false) }
+    val transferPct = transferProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
     val cover by produceState<Bitmap?>(initialValue = null, comic.id) {
         value = vaultRepository.loadDecryptedComicCover(comic)
     }
 
     ObsidianCard(
         shape = RoundedCornerShape(16.dp),
-        accentBorder = ObsidianColors.Amber.copy(alpha = 0.45f),
+        accentBorder = if (transferProgress != null) ObsidianColors.Emerald else ObsidianColors.Amber.copy(alpha = 0.45f),
         modifier = modifier
             .fillMaxWidth()
             .tactileClickable(pressedScale = 0.965f, onClick = onOpen)
@@ -740,7 +919,12 @@ private fun VaultComicCard(
                     .align(Alignment.TopStart)
                     .padding(8.dp)
             ) {
-                ObsidianBadge(text = "AES-256", color = ObsidianColors.Amber, filled = true, icon = Icons.Rounded.Lock)
+                ObsidianBadge(
+                    text = if (transferPct != null) "上传中 $transferPct%" else "AES-256",
+                    color = if (transferPct != null) ObsidianColors.Emerald else ObsidianColors.Amber,
+                    filled = true,
+                    icon = if (transferPct != null) Icons.Rounded.Router else Icons.Rounded.Lock
+                )
             }
 
             Box(
@@ -757,6 +941,23 @@ private fun VaultComicCard(
                     color = Color.White,
                     fontSize = 10.5.sp
                 )
+            }
+
+            if (transferProgress != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(transferProgress.progress.coerceIn(0.02f, 1f))
+                            .height(3.dp)
+                            .background(ObsidianColors.Emerald)
+                    )
+                }
             }
         }
 
@@ -801,6 +1002,31 @@ private fun VaultComicCard(
                     containerColor = ObsidianColors.SheetSurface,
                     border = BorderStroke(1.dp, ObsidianColors.BorderBright)
                 ) {
+                    if (onPushToRemote != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (transferPct != null) "正在加密上传 ($transferPct%)…" else "加密上传至软路由",
+                                    color = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            enabled = transferPct == null,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Router,
+                                    null,
+                                    tint = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onPushToRemote()
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("移出并还原 CBZ", color = ObsidianColors.Emerald, fontSize = 13.sp) },
                         leadingIcon = { Icon(Icons.Rounded.LockOpen, null, tint = ObsidianColors.Emerald, modifier = Modifier.size(16.dp)) },
@@ -816,6 +1042,305 @@ private fun VaultComicCard(
                             menuExpanded = false
                             onRequestDelete()
                         }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteVaultComicCard(
+    comic: RemoteVaultVideo,
+    coverLoader: (suspend (RemoteVaultVideo) -> Bitmap?)?,
+    pullProgress: RemoteVaultPullProgress? = null,
+    onOpen: () -> Unit,
+    onPullToLocalVault: () -> Unit,
+    onRequestDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var menuExpanded by remember(comic.id) { mutableStateOf(false) }
+    val pullPct = pullProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
+    val cover by produceState<Bitmap?>(initialValue = null, comic.id, comic.hasThumbnail) {
+        value = if (comic.hasThumbnail && coverLoader != null) {
+            runCatching { coverLoader(comic) }.getOrNull()
+        } else null
+    }
+
+    ObsidianCard(
+        shape = RoundedCornerShape(16.dp),
+        accentBorder = if (pullProgress != null) ObsidianColors.Cyan else ObsidianColors.Amber.copy(alpha = 0.45f),
+        modifier = modifier
+            .fillMaxWidth()
+            .tactileClickable(pressedScale = 0.965f, onClick = onOpen)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 4f)
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0xFF451A03), Color(0xFF78350F), Color(0xFF1E293B))
+                    )
+                )
+        ) {
+            if (cover != null) {
+                Image(
+                    bitmap = cover!!.asImageBitmap(),
+                    contentDescription = comic.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.AutoStories,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .align(Alignment.Center)
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+            ) {
+                ObsidianBadge(
+                    text = if (pullPct != null) "拉回中 $pullPct%" else "密文 CBZ",
+                    color = if (pullPct != null) ObsidianColors.Cyan else ObsidianColors.Amber,
+                    filled = true,
+                    icon = if (pullPct != null) Icons.Rounded.Download else Icons.Rounded.Lock
+                )
+            }
+
+            if (comic.pageCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xB8050811))
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = "${comic.pageCount}P",
+                        style = ObsidianType.TelemetrySmall,
+                        color = Color.White,
+                        fontSize = 10.5.sp
+                    )
+                }
+            }
+
+            if (pullProgress != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(pullProgress.progress.coerceIn(0.02f, 1f))
+                            .height(3.dp)
+                            .background(ObsidianColors.Cyan)
+                    )
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = comic.title,
+                    color = ObsidianColors.TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = Formatters.formatBytes(comic.sizeBytes),
+                    style = ObsidianType.TelemetrySmall,
+                    color = ObsidianColors.TextMuted,
+                    fontSize = 10.5.sp
+                )
+            }
+            Box {
+                ObsidianIconButton(
+                    icon = Icons.Rounded.MoreVert,
+                    contentDescription = "远端密文漫画选项",
+                    size = 30.dp,
+                    iconSize = 16.dp,
+                    tint = ObsidianColors.TextSecondary,
+                    onClick = { menuExpanded = true }
+                )
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = ObsidianColors.SheetSurface,
+                    border = BorderStroke(1.dp, ObsidianColors.BorderBright)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("流式解密阅读", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Rounded.AutoStories, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onOpen()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (pullPct != null) "正在加密拉回 ($pullPct%)…" else "加密拉回本机私密空间",
+                                color = if (pullPct != null) ObsidianColors.TextMuted else ObsidianColors.Cyan,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        },
+                        enabled = pullPct == null,
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Download,
+                                null,
+                                tint = if (pullPct != null) ObsidianColors.TextMuted else ObsidianColors.Cyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onPullToLocalVault()
+                        }
+                    )
+                    HorizontalDivider(color = ObsidianColors.BorderHairline, modifier = Modifier.padding(vertical = 2.dp))
+                    DropdownMenuItem(
+                        text = { Text("永久删除远端密文", color = ObsidianColors.Danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Danger, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onRequestDelete()
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ComicTransferProgressList(
+    tasks: List<RemoteComicTransferProgress>,
+    onCancel: ((String) -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        tasks.forEach { task ->
+            val pct = (task.progress * 100f).toInt().coerceIn(0, 100)
+            val isUpload = task.direction == ComicTransferDirection.UPLOAD_TO_REMOTE
+            val accent = when {
+                task.isPrivate -> ObsidianColors.Amber
+                isUpload -> ObsidianColors.Emerald
+                else -> ObsidianColors.Cyan
+            }
+            val brush = when {
+                task.isPrivate -> ObsidianColors.AmberGradient
+                isUpload -> ObsidianColors.EmeraldGradient
+                else -> ObsidianColors.PrimaryGradient
+            }
+
+            ObsidianCard(
+                shape = RoundedCornerShape(14.dp),
+                accentBorder = accent,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (isUpload) Icons.Rounded.Router else Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = task.title,
+                                color = ObsidianColors.TextPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "$pct%",
+                                style = ObsidianType.TelemetrySmall,
+                                color = accent,
+                                fontSize = 11.sp
+                            )
+                            if (onCancel != null) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "取消漫画传输",
+                                    tint = ObsidianColors.TextMuted,
+                                    modifier = Modifier
+                                        .size(17.dp)
+                                        .clickable { onCancel(task.id) }
+                                )
+                            }
+                        }
+                    }
+                    ObsidianProgressTrack(
+                        progress = task.progress,
+                        brush = brush,
+                        height = 4.dp
+                    )
+                    val detail = buildList {
+                        add(task.stageLabel.ifBlank { if (isUpload) "上传漫画至软路由" else "拉回漫画至本机" })
+                        if (task.totalBytes > 0L) {
+                            add("${Formatters.formatBytes(task.bytesTransferred)} / ${Formatters.formatBytes(task.totalBytes)}")
+                        } else if (task.bytesTransferred > 0L) {
+                            add(Formatters.formatBytes(task.bytesTransferred))
+                        }
+                        if (task.speedBytesPerSec > 0L) {
+                            add(Formatters.formatSpeed(task.speedBytesPerSec))
+                        }
+                    }.joinToString(" · ")
+                    Text(
+                        text = detail,
+                        style = ObsidianType.TelemetrySmall,
+                        color = ObsidianColors.TextSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

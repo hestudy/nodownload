@@ -44,6 +44,11 @@ data class DownloadTask(
             status == DownloadStatus.DOWNLOADING ||
             status == DownloadStatus.REMUXING
 
+    val isRemoteComicUpload: Boolean
+        get() = type == MediaType.COMIC &&
+            !comicSpecJson.isNullOrBlank() &&
+            comicSpecJson.contains("\"uploadToRemoteAfterPack\":true")
+
     val etaSeconds: Long?
         get() {
             if (status != DownloadStatus.DOWNLOADING || speedBytesPerSec <= 0L) return null

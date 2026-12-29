@@ -137,6 +137,7 @@ data class RemoteVaultEncryptedFile(
     val id: String,
     val encSizeBytes: Long,
     val metaEncB64: String,
+    val hasThumbnail: Boolean = false,
     val addedAt: Long
 )
 
@@ -150,10 +151,30 @@ data class RemoteVaultVideo(
     val resolutionLabel: String = "",
     val addedAt: Long = 0L,
     val mediaKind: String = "video",
-    val pageCount: Int = 0
+    val pageCount: Int = 0,
+    val hasThumbnail: Boolean = false
 ) {
     val isComic: Boolean
         get() = mediaKind.equals("comic", ignoreCase = true)
+}
+
+enum class ComicTransferDirection {
+    UPLOAD_TO_REMOTE,
+    PULL_TO_LOCAL
+}
+
+data class RemoteComicTransferProgress(
+    val id: String,
+    val title: String,
+    val direction: ComicTransferDirection,
+    val isPrivate: Boolean,
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long = 0L,
+    val stageLabel: String = ""
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (bytesTransferred.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
 data class RemoteVaultImportProgressResponse(

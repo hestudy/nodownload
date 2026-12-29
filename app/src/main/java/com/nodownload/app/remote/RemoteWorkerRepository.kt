@@ -1,7 +1,11 @@
 package com.nodownload.app.remote
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Base64
+import android.util.LruCache
 import com.nodownload.app.comic.ComicDownloadSpec
+import com.nodownload.app.comic.VaultComic
 import com.nodownload.app.download.MediaStoreExporter
 import com.nodownload.app.sniffer.DetectedMedia
 import com.nodownload.app.vault.CryptoOperationType
@@ -24,12 +28,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
+import okio.BufferedSink
 import org.json.JSONObject
+import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 data class LocalFallbackPayload(
     val media: DetectedMedia,
@@ -73,8 +86,17 @@ class RemoteWorkerRepository(
     private val _vaultImportTasks = MutableStateFlow<Map<String, VaultCryptoTaskProgress>>(emptyMap())
     val vaultImportTasks: StateFlow<Map<String, VaultCryptoTaskProgress>> = _vaultImportTasks.asStateFlow()
 
+    private val _comicTransferTasks = MutableStateFlow<Map<String, RemoteComicTransferProgress>>(emptyMap())
+    val comicTransferTasks: StateFlow<Map<String, RemoteComicTransferProgress>> = _comicTransferTasks.asStateFlow()
+
     private val activeVaultPullJobs = ConcurrentHashMap<String, Job>()
+    private val activeComicTransferJobs = ConcurrentHashMap<String, Job>()
     private val activeVaultImportIds = ConcurrentHashMap<String, Boolean>()
+
+    // RAM-only decrypted thumbnail cache for remote private vault comics (cleared on lock/background)
+    private val remoteVaultThumbCache = object : LruCache<String, Bitmap>(6 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
 
     @Volatile
     private var cachedVaultSalt: Pair<String, ByteArray>? = null
@@ -122,11 +144,19 @@ class RemoteWorkerRepository(
         activeVaultPullJobs.values.forEach { it.cancel() }
         activeVaultPullJobs.clear()
         _vaultPullTasks.value = emptyMap()
+        activeComicTransferJobs.entries.filter { _comicTransferTasks.value[it.key]?.isPrivate == true }
+            .forEach { (k, job) ->
+                job.cancel()
+                activeComicTransferJobs.remove(k)
+            }
+        _comicTransferTasks.update { cur -> cur.filterValues { !it.isPrivate } }
         synchronized(remoteKeyLock) {
             unlockedRemoteVaultKey?.fill(0)
             unlockedRemoteVaultKey = null
             unlockedRemoteVaultKeyBase = null
         }
+        remoteVaultThumbCache.evictAll()
+        com.nodownload.app.comic.RemoteComicMemoryCache.clearVaultCaches()
         RemotePrefixCache.clear()
         _vaultVideos.value = emptyList()
         _vaultTasks.value = emptyList()
@@ -138,6 +168,33 @@ class RemoteWorkerRepository(
     fun cancelVaultPull(videoId: String) {
         activeVaultPullJobs.remove(videoId)?.cancel()
         _vaultPullTasks.update { it - videoId }
+    }
+
+    fun isTransferringComic(id: String): Boolean = _comicTransferTasks.value.containsKey(id)
+
+    fun cancelComicTransfer(id: String) {
+        activeComicTransferJobs.remove(id)?.cancel()
+        _comicTransferTasks.update { it - id }
+    }
+
+    suspend fun loadDecryptedRemoteVaultCover(comic: RemoteVaultVideo): Bitmap? = withContext(Dispatchers.IO) {
+        if (!comic.isComic || !comic.hasThumbnail) return@withContext null
+        remoteVaultThumbCache.get(comic.id)?.let { return@withContext it }
+        val s = settings.value
+        if (!s.isConfigured) return@withContext null
+        val key = currentRemoteVaultKey() ?: return@withContext null
+        try {
+            val encBytes = client.fetchVaultThumbnail(s.normalizedBaseUrl(), s.token, comic.id)
+                .getOrNull() ?: return@withContext null
+            val plainBytes = VaultCipher.decryptGcm(encBytes, key)
+            val bmp = BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size) ?: return@withContext null
+            remoteVaultThumbCache.put(comic.id, bmp)
+            bmp
+        } catch (_: Throwable) {
+            null
+        } finally {
+            key.fill(0)
+        }
     }
 
     fun authHeaders(): Map<String, String> = settings.value.authHeaders()
@@ -267,11 +324,15 @@ class RemoteWorkerRepository(
         cbzFile: java.io.File,
         title: String,
         isPrivate: Boolean,
-        vaultRepository: VaultRepository? = null
+        vaultRepository: VaultRepository? = null,
+        transferId: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val s = settings.value
         if (!s.isConfigured) {
             return@withContext Result.failure(IllegalStateException("尚未配置软路由地址"))
+        }
+        if (transferId != null && _comicTransferTasks.value.containsKey(transferId)) {
+            return@withContext Result.failure(IllegalStateException("该漫画正在传输中"))
         }
         var keyBytes: ByteArray? = null
         var keyB64: String? = null
@@ -283,6 +344,29 @@ class RemoteWorkerRepository(
             keyBytes = derived
             keyB64 = Base64.encodeToString(derived, Base64.NO_WRAP)
         }
+        val job = currentCoroutineContext()[Job]
+        if (transferId != null && job != null) {
+            activeComicTransferJobs[transferId] = job
+            _comicTransferTasks.update {
+                it + (
+                    transferId to RemoteComicTransferProgress(
+                        id = transferId,
+                        title = title,
+                        direction = ComicTransferDirection.UPLOAD_TO_REMOTE,
+                        isPrivate = isPrivate,
+                        bytesTransferred = 0L,
+                        totalBytes = cbzFile.length().coerceAtLeast(0L),
+                        stageLabel = if (isPrivate) "正在加密上传至软路由私密空间" else "正在上传 CBZ 至软路由"
+                    )
+                )
+            }
+        }
+        var activeCall: okhttp3.Call? = null
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) activeCall?.cancel()
+        }
+        var lastReportMs = System.currentTimeMillis()
+        var lastReportBytes = 0L
         return@withContext try {
             val res = client.uploadComicCbz(
                 baseUrl = s.normalizedBaseUrl(),
@@ -290,7 +374,34 @@ class RemoteWorkerRepository(
                 cbzFile = cbzFile,
                 title = title,
                 isPrivate = isPrivate,
-                vaultKeyB64 = keyB64
+                vaultKeyB64 = keyB64,
+                onProgress = if (transferId != null) { sent, total ->
+                    val now = System.currentTimeMillis()
+                    val elapsed = (now - lastReportMs).coerceAtLeast(1L)
+                    val speed = if (elapsed >= 120L) {
+                        val spd = ((sent - lastReportBytes).coerceAtLeast(0L) * 1000L) / elapsed
+                        lastReportMs = now
+                        lastReportBytes = sent
+                        spd
+                    } else {
+                        _comicTransferTasks.value[transferId]?.speedBytesPerSec ?: 0L
+                    }
+                    _comicTransferTasks.update { cur ->
+                        if (!cur.containsKey(transferId)) cur else cur + (
+                            transferId to RemoteComicTransferProgress(
+                                id = transferId,
+                                title = title,
+                                direction = ComicTransferDirection.UPLOAD_TO_REMOTE,
+                                isPrivate = isPrivate,
+                                bytesTransferred = sent,
+                                totalBytes = total.coerceAtLeast(cbzFile.length()),
+                                speedBytesPerSec = speed,
+                                stageLabel = if (isPrivate) "上传并加密至软路由私密空间" else "上传 CBZ 至软路由"
+                            )
+                        )
+                    }
+                } else null,
+                onCallCreated = { activeCall = it }
             )
             if (res.isSuccess) {
                 if (isPrivate && vaultRepository != null && vaultRepository.mode.value == VaultMode.REAL) {
@@ -300,8 +411,195 @@ class RemoteWorkerRepository(
                 }
             }
             res
+        } catch (ce: CancellationException) {
+            throw ce
         } finally {
+            cancelHandle?.dispose()
+            if (transferId != null) {
+                activeComicTransferJobs.remove(transferId)
+                _comicTransferTasks.update { it - transferId }
+            }
             keyBytes?.fill(0)
+        }
+    }
+
+    /**
+     * Uploads an encrypted local VaultComic (`.cenc`) straight into the router's encrypted
+     * `.nodownload_vault/` by streaming `localKey CTR decrypt -> remoteKey CTR re-encrypt` in RAM.
+     * Zero plaintext touches phone storage, network, or router storage. Falls back seamlessly to
+     * `/api/v1/comics/upload` (still zero plaintext on phone disk) if talking to an older router.
+     */
+    suspend fun uploadLocalVaultComicToRemoteVault(
+        comic: VaultComic,
+        vaultRepository: VaultRepository
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val s = settings.value
+        if (!s.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("尚未配置软路由地址"))
+        }
+        if (_comicTransferTasks.value.containsKey(comic.id)) {
+            return@withContext Result.failure(IllegalStateException("该私密漫画正在上传至软路由"))
+        }
+        val encFile = File(comic.encryptedFilePath)
+        if (!encFile.exists() || encFile.length() < VaultCipher.HEADER_SIZE) {
+            return@withContext Result.failure(IllegalStateException("本地加密漫画文件不存在或已损坏"))
+        }
+        val remoteKey = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = true)
+            .getOrElse { return@withContext Result.failure(it) }
+        val localKey = vaultRepository.dataKey().copyOf()
+
+        val job = currentCoroutineContext()[Job]
+        if (job != null) {
+            activeComicTransferJobs[comic.id] = job
+        }
+        val localHeaderBytes = ByteArray(VaultCipher.HEADER_SIZE)
+        val localHeader = try {
+            encFile.inputStream().use { inp ->
+                var filled = 0
+                while (filled < VaultCipher.HEADER_SIZE) {
+                    val n = inp.read(localHeaderBytes, filled, VaultCipher.HEADER_SIZE - filled)
+                    if (n <= 0) throw IOException("本地加密漫画文件头损坏")
+                    filled += n
+                }
+            }
+            VaultCipher.parseHeader(localHeaderBytes)
+        } catch (t: Throwable) {
+            remoteKey.fill(0)
+            localKey.fill(0)
+            activeComicTransferJobs.remove(comic.id)
+            return@withContext Result.failure(t)
+        }
+
+        val plainLen = localHeader.plaintextLength
+        _comicTransferTasks.update {
+            it + (
+                comic.id to RemoteComicTransferProgress(
+                    id = comic.id,
+                    title = comic.title,
+                    direction = ComicTransferDirection.UPLOAD_TO_REMOTE,
+                    isPrivate = true,
+                    bytesTransferred = 0L,
+                    totalBytes = plainLen,
+                    stageLabel = "端到端零明文转加密上传至软路由"
+                )
+            )
+        }
+
+        var activeCall: okhttp3.Call? = null
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) activeCall?.cancel()
+        }
+        var lastReportMs = System.currentTimeMillis()
+        var lastReportBytes = 0L
+        fun reportProgress(done: Long, total: Long, stage: String) {
+            val now = System.currentTimeMillis()
+            val elapsed = (now - lastReportMs).coerceAtLeast(1L)
+            val speed = if (elapsed >= 120L) {
+                val spd = ((done - lastReportBytes).coerceAtLeast(0L) * 1000L) / elapsed
+                lastReportMs = now
+                lastReportBytes = done
+                spd
+            } else {
+                _comicTransferTasks.value[comic.id]?.speedBytesPerSec ?: 0L
+            }
+            _comicTransferTasks.update { cur ->
+                if (!cur.containsKey(comic.id)) cur else cur + (
+                    comic.id to RemoteComicTransferProgress(
+                        id = comic.id,
+                        title = comic.title,
+                        direction = ComicTransferDirection.UPLOAD_TO_REMOTE,
+                        isPrivate = true,
+                        bytesTransferred = done,
+                        totalBytes = total.coerceAtLeast(1L),
+                        speedBytesPerSec = speed,
+                        stageLabel = stage
+                    )
+                )
+            }
+        }
+
+        return@withContext try {
+            val metaJson = JSONObject().apply {
+                put("title", comic.title)
+                put("mediaKind", "comic")
+                put("pageCount", comic.pageCount)
+                put("sizeBytes", plainLen)
+                put("resolutionLabel", "${comic.pageCount}P CBZ")
+                put("addedAt", System.currentTimeMillis())
+            }.toString()
+            val metaEncB64 = Base64.encodeToString(
+                VaultCipher.encryptGcm(metaJson.toByteArray(Charsets.UTF_8), remoteKey),
+                Base64.NO_WRAP
+            )
+            // Re-encrypt local cover thumbnail in RAM if present (zero plaintext disk writes)
+            val thumbEncB64 = comic.encryptedThumbPath?.let { path ->
+                runCatching {
+                    val tf = File(path)
+                    if (!tf.exists()) null else {
+                        val plainThumb = VaultCipher.decryptGcm(tf.readBytes(), localKey)
+                        Base64.encodeToString(VaultCipher.encryptGcm(plainThumb, remoteKey), Base64.NO_WRAP)
+                    }
+                }.getOrNull()
+            }
+
+            val reEncryptBody = ReEncryptingVaultRequestBody(
+                sourceEncFile = encFile,
+                localHeader = localHeader,
+                localKey = localKey,
+                remoteKey = remoteKey,
+                onProgress = { done, total -> reportProgress(done, total, "端到端密文直传软路由私密库") }
+            )
+
+            val directRes = client.uploadEncryptedVaultBlob(
+                baseUrl = s.normalizedBaseUrl(),
+                token = s.token,
+                body = reEncryptBody,
+                metaEncB64 = metaEncB64,
+                thumbEncB64 = thumbEncB64,
+                onCallCreated = { activeCall = it }
+            )
+
+            val finalRes: Result<Unit> = if (directRes.isSuccess) {
+                Result.success(Unit)
+            } else {
+                val err = directRes.exceptionOrNull()
+                if (err is RemoteApiException && err.statusCode == 404) {
+                    // Graceful compatibility fallback for older routers without /api/v1/vault/upload
+                    lastReportMs = System.currentTimeMillis()
+                    lastReportBytes = 0L
+                    val decryptBody = StreamingDecryptingRequestBody(
+                        sourceEncFile = encFile,
+                        localHeader = localHeader,
+                        localKey = localKey,
+                        onProgress = { done, total -> reportProgress(done, total, "兼容模式上传至软路由私密库") }
+                    )
+                    val remoteKeyB64 = Base64.encodeToString(remoteKey, Base64.NO_WRAP)
+                    client.uploadComicCbzBody(
+                        baseUrl = s.normalizedBaseUrl(),
+                        token = s.token,
+                        body = decryptBody,
+                        title = comic.title,
+                        isPrivate = true,
+                        vaultKeyB64 = remoteKeyB64,
+                        onCallCreated = { activeCall = it }
+                    )
+                } else {
+                    Result.failure(err ?: IOException("上传私密漫画失败"))
+                }
+            }
+
+            if (finalRes.isSuccess && vaultRepository.mode.value == VaultMode.REAL) {
+                refreshRemoteVault(vaultRepository)
+            }
+            finalRes
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            cancelHandle?.dispose()
+            activeComicTransferJobs.remove(comic.id)
+            _comicTransferTasks.update { it - comic.id }
+            remoteKey.fill(0)
+            localKey.fill(0)
         }
     }
 
@@ -313,62 +611,244 @@ class RemoteWorkerRepository(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val s = settings.value
         if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
-        val tempCbz = java.io.File(exporter.localComicsDir, "pull_${file.id}.cbz.tmp")
+        if (_comicTransferTasks.value.containsKey(file.id)) {
+            return@withContext Result.failure(IllegalStateException("该漫画正在拉回本机"))
+        }
+        val job = currentCoroutineContext()[Job]
+        if (job != null) {
+            activeComicTransferJobs[file.id] = job
+        }
+        val expectedTotal = file.sizeBytes.coerceAtLeast(0L)
+        _comicTransferTasks.update {
+            it + (
+                file.id to RemoteComicTransferProgress(
+                    id = file.id,
+                    title = file.title,
+                    direction = ComicTransferDirection.PULL_TO_LOCAL,
+                    isPrivate = isPrivate,
+                    bytesTransferred = 0L,
+                    totalBytes = expectedTotal,
+                    stageLabel = if (isPrivate) "流式加密拉入本机私密漫画库" else "拉回本机离线漫画库"
+                )
+            )
+        }
+        var activeCall: okhttp3.Call? = null
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) activeCall?.cancel()
+        }
+        val tempCbz = if (isPrivate) null else java.io.File(exporter.localComicsDir, "pull_${file.id}.cbz.tmp")
         return@withContext try {
             val req = Request.Builder()
                 .url(streamUrlFor(file.id))
+                .header("Accept-Encoding", "identity")
                 .apply { s.authHeaders().forEach { (k, v) -> header(k, v) } }
                 .get()
                 .build()
-            okHttpClient.newCall(req).execute().use { resp ->
+            val call = okHttpClient.newCall(req)
+            activeCall = call
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("拉取远端漫画失败 (HTTP ${resp.code})")
                 val body = resp.body ?: throw IOException("空响应体")
-                tempCbz.outputStream().buffered(256 * 1024).use { out ->
-                    body.byteStream().copyTo(out)
+                val totalLen = body.contentLength().takeIf { it > 0L } ?: expectedTotal
+                var lastReportMs = System.currentTimeMillis()
+                var lastReportBytes = 0L
+                fun emitProgress(done: Long, stage: String) {
+                    val now = System.currentTimeMillis()
+                    val elapsed = (now - lastReportMs).coerceAtLeast(1L)
+                    if (elapsed >= 120L || (totalLen > 0L && done >= totalLen)) {
+                        val speed = ((done - lastReportBytes).coerceAtLeast(0L) * 1000L) / elapsed
+                        lastReportMs = now
+                        lastReportBytes = done
+                        _comicTransferTasks.update { cur ->
+                            if (!cur.containsKey(file.id)) cur else cur + (
+                                file.id to RemoteComicTransferProgress(
+                                    id = file.id,
+                                    title = file.title,
+                                    direction = ComicTransferDirection.PULL_TO_LOCAL,
+                                    isPrivate = isPrivate,
+                                    bytesTransferred = done,
+                                    totalBytes = totalLen.coerceAtLeast(done),
+                                    speedBytesPerSec = speed,
+                                    stageLabel = stage
+                                )
+                            )
+                        }
+                    }
+                }
+
+                if (isPrivate) {
+                    // Zero-plaintext streaming ingest directly into local encrypted vault
+                    if (totalLen > 0L) {
+                        vaultRepository.ingestDecryptedComicStreamDirectly(
+                            plaintextStream = body.byteStream(),
+                            plaintextLength = totalLen,
+                            title = file.title,
+                            pageCountHint = file.pageCount,
+                            onProgress = { done, _ -> emitProgress(done, "流式加密写入本机私密漫画库") }
+                        )
+                    } else {
+                        // Fallback if server omitted Content-Length
+                        val bufStream = java.io.ByteArrayOutputStream()
+                        body.byteStream().copyTo(bufStream)
+                        val raw = bufStream.toByteArray()
+                        vaultRepository.ingestDecryptedComicStreamDirectly(
+                            plaintextStream = raw.inputStream(),
+                            plaintextLength = raw.size.toLong(),
+                            title = file.title,
+                            pageCountHint = file.pageCount,
+                            onProgress = { done, _ -> emitProgress(done, "流式加密写入本机私密漫画库") }
+                        )
+                    }
+                } else {
+                    val target = tempCbz!!
+                    val buf = ByteArray(64 * 1024)
+                    var copied = 0L
+                    target.outputStream().buffered(256 * 1024).use { out ->
+                        body.byteStream().use { inp ->
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                copied += n
+                                emitProgress(copied, "拉回本机离线漫画库")
+                            }
+                        }
+                    }
+                    exporter.exportComicToDownloads(target, file.title)
                 }
             }
-            if (isPrivate) {
-                vaultRepository.ingestCbzDirectly(tempCbz, file.title, file.pageCount)
-            } else {
-                exporter.exportComicToDownloads(tempCbz, file.title)
-            }
             Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
-            tempCbz.delete()
+            cancelHandle?.dispose()
+            tempCbz?.delete()
+            activeComicTransferJobs.remove(file.id)
+            _comicTransferTasks.update { it - file.id }
         }
     }
 
+    /**
+     * Copies an encrypted remote vault comic straight into the phone's local encrypted Vault
+     * via zero-plaintext streaming `remoteKey CTR decrypt -> localKey CTR re-encrypt` with
+     * full progress tracking and cancellation (preserving the remote copy).
+     */
     suspend fun pullRemoteVaultComicToLocalVault(
         comic: RemoteVaultVideo,
         vaultRepository: VaultRepository,
-        cacheDir: java.io.File
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+        @Suppress("UNUSED_PARAMETER") cacheDir: java.io.File? = null
+    ): Result<VaultComic> = withContext(Dispatchers.IO) {
         val s = settings.value
         if (!s.isConfigured) return@withContext Result.failure(IllegalStateException("未配置软路由"))
+        if (_vaultPullTasks.value.containsKey(comic.id)) {
+            return@withContext Result.failure(IllegalStateException("该私密漫画正在拉回本机保险箱"))
+        }
         val remoteKey = resolveRemoteVaultKey(vaultRepository, requireRealUnlocked = true)
             .getOrElse { return@withContext Result.failure(it) }
-        val tempPlain = java.io.File(cacheDir, "pull_vcomic_${comic.id}.cbz.tmp")
-        return@withContext try {
-            val req = Request.Builder()
+        val job = currentCoroutineContext()[Job]
+        if (job != null) {
+            activeVaultPullJobs[comic.id] = job
+        }
+        _vaultPullTasks.update { current ->
+            current + (
+                comic.id to RemoteVaultPullProgress(
+                    videoId = comic.id,
+                    title = comic.title,
+                    bytesCopied = 0L,
+                    totalBytes = comic.sizeBytes.coerceAtLeast(0L)
+                )
+            )
+        }
+        var call: okhttp3.Call? = null
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) call?.cancel()
+        }
+        try {
+            val reqBuilder = Request.Builder()
                 .url(vaultStreamUrlFor(comic.id))
-                .apply { s.authHeaders().forEach { (k, v) -> header(k, v) } }
-                .get()
-                .build()
-            okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("拉取远端私密漫画失败 (HTTP ${resp.code})")
-                val body = resp.body ?: throw IOException("空响应体")
-                tempPlain.outputStream().buffered(256 * 1024).use { out ->
-                    VaultCipher.decryptFileToStream(body.byteStream(), out, remoteKey)
+                .header("Accept-Encoding", "identity")
+            s.authHeaders().forEach { (k, v) -> reqBuilder.header(k, v) }
+            val activeCall = okHttpClient.newCall(reqBuilder.build())
+            call = activeCall
+            activeCall.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IOException("拉取远端私密漫画失败 (HTTP ${resp.code})"))
                 }
+                val bodyStream = resp.body?.byteStream()
+                    ?: return@withContext Result.failure(IOException("远端密文响应为空"))
+                val hdrBytes = ByteArray(VaultCipher.HEADER_SIZE)
+                var readOff = 0
+                while (readOff < VaultCipher.HEADER_SIZE) {
+                    val n = bodyStream.read(hdrBytes, readOff, VaultCipher.HEADER_SIZE - readOff)
+                    if (n <= 0) return@withContext Result.failure(IOException("远端密文头部损坏"))
+                    readOff += n
+                }
+                val hdr = VaultCipher.parseHeader(hdrBytes)
+                val expectedTotal = hdr.plaintextLength.takeIf { it > 0L } ?: comic.sizeBytes.coerceAtLeast(0L)
+                _vaultPullTasks.update { current ->
+                    current + (
+                        comic.id to RemoteVaultPullProgress(
+                            videoId = comic.id,
+                            title = comic.title,
+                            bytesCopied = 0L,
+                            totalBytes = expectedTotal
+                        )
+                    )
+                }
+                val ctrCipher = VaultCipher.createCtrCipherAtOffset(remoteKey, hdr.baseIv, 0L)
+                val decryptingStream = object : FilterInputStream(bodyStream) {
+                    private var scratch = ByteArray(64 * 1024)
+                    private var totalCopied = 0L
+                    private var lastReportTimeMs = System.currentTimeMillis()
+                    private var lastReportBytes = 0L
+
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (len == 0) return 0
+                        if (scratch.size < len) scratch = ByteArray(len)
+                        val n = `in`.read(scratch, 0, len)
+                        if (n <= 0) return n
+                        val outLen = ctrCipher.update(scratch, 0, n, b, off)
+                        totalCopied += outLen
+                        val now = System.currentTimeMillis()
+                        val elapsedMs = now - lastReportTimeMs
+                        if (elapsedMs >= 150L || (expectedTotal > 0L && totalCopied >= expectedTotal)) {
+                            val deltaBytes = (totalCopied - lastReportBytes).coerceAtLeast(0L)
+                            val speed = if (elapsedMs > 0L) (deltaBytes * 1000L) / elapsedMs else 0L
+                            lastReportTimeMs = now
+                            lastReportBytes = totalCopied
+                            _vaultPullTasks.update { current ->
+                                current + (
+                                    comic.id to RemoteVaultPullProgress(
+                                        videoId = comic.id,
+                                        title = comic.title,
+                                        bytesCopied = totalCopied,
+                                        totalBytes = expectedTotal,
+                                        speedBytesPerSec = speed
+                                    )
+                                )
+                            }
+                        }
+                        return outLen
+                    }
+                }
+                val saved = vaultRepository.ingestDecryptedComicStreamDirectly(
+                    plaintextStream = decryptingStream,
+                    plaintextLength = hdr.plaintextLength,
+                    title = comic.title,
+                    pageCountHint = comic.pageCount
+                )
+                Result.success(saved)
             }
-            vaultRepository.ingestCbzDirectly(tempPlain, comic.title, comic.pageCount)
-            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
-            tempPlain.delete()
+            cancelHandle?.dispose()
+            activeVaultPullJobs.remove(comic.id)
+            _vaultPullTasks.update { it - comic.id }
             remoteKey.fill(0)
         }
     }
@@ -689,7 +1169,8 @@ class RemoteWorkerRepository(
             width = obj.optInt("width", 0),
             height = obj.optInt("height", 0),
             resolutionLabel = obj.optString("resolutionLabel", ""),
-            addedAt = obj.optLong("addedAt", enc.addedAt)
+            addedAt = obj.optLong("addedAt", enc.addedAt),
+            hasThumbnail = enc.hasThumbnail
         )
     }.getOrNull()
 
@@ -845,5 +1326,138 @@ class RemoteWorkerRepository(
             }
             onResult(res)
         }
+    }
+}
+
+/**
+ * Streams a locally encrypted `.cenc` file (`localKey` AES-256-CTR) into a freshly encrypted
+ * `NDVLT001` (`remoteKey` AES-256-CTR) HTTP request body strictly in RAM.
+ */
+internal class ReEncryptingVaultRequestBody(
+    private val sourceEncFile: File,
+    private val localHeader: VaultCipher.EncryptedFileHeader,
+    private val localKey: ByteArray,
+    private val remoteKey: ByteArray,
+    private val onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null
+) : RequestBody() {
+
+    override fun contentType() = "application/octet-stream".toMediaType()
+
+    override fun contentLength(): Long = VaultCipher.HEADER_SIZE.toLong() + localHeader.plaintextLength
+
+    override fun writeTo(sink: BufferedSink) {
+        val plainLen = localHeader.plaintextLength
+        val remoteIv = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val remoteHeader = ByteBuffer.allocate(VaultCipher.HEADER_SIZE)
+            .put(VaultCipher.MAGIC)
+            .put(remoteIv)
+            .putLong(plainLen)
+            .array()
+        sink.write(remoteHeader)
+
+        val decryptCipher = VaultCipher.createCtrCipherAtOffset(localKey, localHeader.baseIv, 0L)
+        val encryptCipher = Cipher.getInstance("AES/CTR/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(remoteKey, "AES"), IvParameterSpec(remoteIv))
+        }
+
+        val inBuf = ByteArray(64 * 1024)
+        val plainBuf = ByteArray(64 * 1024 + 32)
+        val outBuf = ByteArray(64 * 1024 + 32)
+        var remaining = plainLen
+        var processed = 0L
+        var lastReportMs = 0L
+        onProgress?.invoke(0L, plainLen)
+
+        sourceEncFile.inputStream().buffered(256 * 1024).use { inp ->
+            var skipped = 0L
+            while (skipped < VaultCipher.HEADER_SIZE) {
+                val n = inp.skip(VaultCipher.HEADER_SIZE - skipped)
+                if (n <= 0L) {
+                    if (inp.read() == -1) throw IOException("本地加密文件头截断")
+                    skipped += 1L
+                } else {
+                    skipped += n
+                }
+            }
+            while (remaining > 0L) {
+                val toRead = minOf(inBuf.size.toLong(), remaining).toInt()
+                val read = inp.read(inBuf, 0, toRead)
+                if (read <= 0) throw IOException("本地加密文件提前结束（缺 $remaining 字节）")
+                val decLen = decryptCipher.update(inBuf, 0, read, plainBuf, 0)
+                val encLen = encryptCipher.update(plainBuf, 0, decLen, outBuf, 0)
+                if (encLen > 0) {
+                    sink.write(outBuf, 0, encLen)
+                }
+                remaining -= read
+                processed += read
+                if (onProgress != null) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastReportMs >= 100L || remaining == 0L) {
+                        lastReportMs = now
+                        onProgress(processed, plainLen)
+                    }
+                }
+            }
+        }
+        plainBuf.fill(0)
+    }
+}
+
+/**
+ * Compatibility fallback RequestBody for older routers lacking `/api/v1/vault/upload`:
+ * decrypts locally encrypted `.cenc` on the fly in RAM without writing plaintext temp files.
+ */
+internal class StreamingDecryptingRequestBody(
+    private val sourceEncFile: File,
+    private val localHeader: VaultCipher.EncryptedFileHeader,
+    private val localKey: ByteArray,
+    private val onProgress: ((bytesSent: Long, totalBytes: Long) -> Unit)? = null
+) : RequestBody() {
+
+    override fun contentType() = "application/vnd.comicbook+zip".toMediaType()
+
+    override fun contentLength(): Long = localHeader.plaintextLength
+
+    override fun writeTo(sink: BufferedSink) {
+        val plainLen = localHeader.plaintextLength
+        val decryptCipher = VaultCipher.createCtrCipherAtOffset(localKey, localHeader.baseIv, 0L)
+        val inBuf = ByteArray(64 * 1024)
+        val plainBuf = ByteArray(64 * 1024 + 32)
+        var remaining = plainLen
+        var processed = 0L
+        var lastReportMs = 0L
+        onProgress?.invoke(0L, plainLen)
+
+        sourceEncFile.inputStream().buffered(256 * 1024).use { inp ->
+            var skipped = 0L
+            while (skipped < VaultCipher.HEADER_SIZE) {
+                val n = inp.skip(VaultCipher.HEADER_SIZE - skipped)
+                if (n <= 0L) {
+                    if (inp.read() == -1) throw IOException("本地加密文件头截断")
+                    skipped += 1L
+                } else {
+                    skipped += n
+                }
+            }
+            while (remaining > 0L) {
+                val toRead = minOf(inBuf.size.toLong(), remaining).toInt()
+                val read = inp.read(inBuf, 0, toRead)
+                if (read <= 0) throw IOException("本地加密文件提前结束（缺 $remaining 字节）")
+                val decLen = decryptCipher.update(inBuf, 0, read, plainBuf, 0)
+                if (decLen > 0) {
+                    sink.write(plainBuf, 0, decLen)
+                }
+                remaining -= read
+                processed += read
+                if (onProgress != null) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastReportMs >= 100L || remaining == 0L) {
+                        lastReportMs = now
+                        onProgress(processed, plainLen)
+                    }
+                }
+            }
+        }
+        plainBuf.fill(0)
     }
 }

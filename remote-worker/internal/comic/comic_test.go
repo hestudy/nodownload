@@ -1,8 +1,14 @@
 package comic
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nodownload/remote-worker/internal/m3u8"
 )
@@ -320,5 +327,134 @@ func TestGalleryPreferOriginalImageWithFallback(t *testing.T) {
 	got1, ct1, err := ReadCbzPage(outCbz, 1)
 	if err != nil || ct1 != "image/jpeg" || !bytes.Equal(got1, stdP2) {
 		t.Fatalf("page 1 expected fallback JPEG, got ct=%s err=%v", ct1, err)
+	}
+}
+
+func TestCbzIndexCacheStreamingAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	p0 := fakeJPEG(101)
+	p1 := fakePNG(102)
+	cbzPath := filepath.Join(dir, "cached.cbz")
+
+	// Write a CBZ containing 1 STORED entry and 1 DEFLATED entry
+	f, err := os.Create(cbzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w0, err := zw.CreateHeader(&zip.FileHeader{Name: "0001.jpg", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w0.Write(p0)
+	w1, err := zw.CreateHeader(&zip.FileHeader{Name: "0002.png", Method: zip.Deflate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w1.Write(p1)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	idx1, err := GetCbzPageIndex(cbzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx2, err := GetCbzPageIndex(cbzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx1 != idx2 {
+		t.Fatal("expected second GetCbzPageIndex call to hit in-memory LRU cache")
+	}
+
+	// Stream both STORED and DEFLATED pages via OpenCbzPage
+	for i, want := range [][]byte{p0, p1} {
+		rc, _, _, etag, err := OpenCbzPage(cbzPath, i)
+		if err != nil {
+			t.Fatalf("OpenCbzPage(%d): %v", i, err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("streamed page %d mismatch: err=%v", i, err)
+		}
+		if etag == "" {
+			t.Fatalf("expected non-empty ETag for page %d", i)
+		}
+	}
+
+	// Overwrite file with 1 page and bump mtime -> cache must invalidate
+	pNew := fakeJPEG(205)
+	f2, err := os.Create(cbzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw2 := zip.NewWriter(f2)
+	wn, _ := zw2.CreateHeader(&zip.FileHeader{Name: "0001.jpg", Method: zip.Store})
+	_, _ = wn.Write(pNew)
+	_ = zw2.Close()
+	_ = f2.Close()
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(cbzPath, future, future)
+
+	idx3, err := GetCbzPageIndex(cbzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idx3.Pages) != 1 {
+		t.Fatalf("expected cache invalidation to see 1 page, got %d", len(idx3.Pages))
+	}
+}
+
+func TestTranscodePageIfNeededAndCoverThumbnail(t *testing.T) {
+	// Generate a realistic 1800x1200 textured PNG so PNG is heavy while resized JPEG is much smaller
+	rng := rand.New(rand.NewSource(42))
+	img := image.NewRGBA(image.Rect(0, 0, 1800, 1200))
+	for y := 0; y < 1200; y++ {
+		for x := 0; x < 1800; x++ {
+			baseR := (x * 255) / 1800
+			baseG := (y * 255) / 1200
+			noise := rng.Intn(24)
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((baseR + noise) & 0xFF),
+				G: uint8((baseG + noise) & 0xFF),
+				B: uint8(((baseR + baseG)/2 + rng.Intn(24)) & 0xFF),
+				A: 255,
+			})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	rawPng := pngBuf.Bytes()
+
+	scaled, ct := TranscodePageIfNeeded(rawPng, "image/png", 900, 82)
+	if ct != "image/jpeg" {
+		t.Fatalf("expected image/jpeg after smooth-mode transcode, got %s", ct)
+	}
+	if len(scaled) >= len(rawPng) {
+		t.Fatalf("expected smaller transcoded JPEG: raw=%d scaled=%d", len(rawPng), len(scaled))
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(scaled))
+	if err != nil {
+		t.Fatalf("decode transcoded JPEG: %v", err)
+	}
+	if cfg.Width != 900 || cfg.Height != 600 {
+		t.Fatalf("expected 900x600, got %dx%d", cfg.Width, cfg.Height)
+	}
+
+	thumb := MakeCoverThumbnail(rawPng, 480, 640, 80)
+	if len(thumb) == 0 {
+		t.Fatal("expected non-empty cover thumbnail")
+	}
+	tCfg, _, err := image.DecodeConfig(bytes.NewReader(thumb))
+	if err != nil {
+		t.Fatalf("decode cover thumbnail: %v", err)
+	}
+	if tCfg.Width > 480 || tCfg.Height > 640 {
+		t.Fatalf("thumbnail exceeded bounds: %dx%d", tCfg.Width, tCfg.Height)
 	}
 }

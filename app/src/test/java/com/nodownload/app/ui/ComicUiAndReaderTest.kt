@@ -9,6 +9,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import com.nodownload.app.comic.CbzArchive
+import com.nodownload.app.comic.CbzPageSource
 import com.nodownload.app.comic.ComicCandidateImage
 import com.nodownload.app.comic.ComicDownloadSpec
 import com.nodownload.app.comic.ComicExtractionMode
@@ -16,9 +17,14 @@ import com.nodownload.app.comic.ComicScanResult
 import com.nodownload.app.comic.GalleryIndexInfo
 import com.nodownload.app.comic.LibraryComic
 import com.nodownload.app.comic.VaultComic
+import com.nodownload.app.download.DownloadStatus
+import com.nodownload.app.download.DownloadTask
 import com.nodownload.app.download.MediaStoreExporter
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
+import com.nodownload.app.remote.RemoteFile
+import com.nodownload.app.remote.RemoteVaultVideo
+import com.nodownload.app.sniffer.MediaType
 import com.nodownload.app.ui.theme.NoDownloadTheme
 import com.nodownload.app.vault.VaultCipher
 import com.nodownload.app.vault.VaultRepository
@@ -36,7 +42,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33])
+@Config(sdk = [33], qualifiers = "w412dp-h915dp-xxhdpi")
 class ComicUiAndReaderTest {
 
     @get:Rule
@@ -417,5 +423,239 @@ class ComicUiAndReaderTest {
         composeRule.onNodeWithText("开始下载并打包 CBZ").performScrollTo().performClick()
         assertNotNull(gallerySpec)
         assertEquals(true, gallerySpec!!.preferOriginalImage)
+    }
+
+    @Test
+    fun vaultScreenSplitsRemotePrivateComicsAndSupportsBidirectionalTransferAndFailedSave() {
+        val context = RuntimeEnvironment.getApplication()
+        val vault = VaultRepository(
+            context,
+            MediaStoreExporter(context),
+            VideoThumbnailCache(context),
+            customKeyProvider = { VaultCipher.generateRandomKeyBytes() }
+        )
+
+        var pushedLocalVaultComic: VaultComic? = null
+        var openedRemoteComic: RemoteVaultVideo? = null
+        var pulledRemoteComic: RemoteVaultVideo? = null
+        var savedFailedPrivateTaskId: String? = null
+
+        val localComic = VaultComic(
+            id = "lvc-1",
+            title = "本机加密漫画A",
+            encryptedFilePath = File(tempFolder.root, "lvc1.cenc").absolutePath,
+            encryptedThumbPath = null,
+            sizeBytes = 4096L,
+            pageCount = 10,
+            addedAt = System.currentTimeMillis()
+        )
+        val remoteVideo = RemoteVaultVideo(
+            id = "rvv-1",
+            title = "远端私密视频V",
+            sizeBytes = 8192L,
+            durationMs = 60_000L,
+            mediaKind = "video"
+        )
+        val remoteComic = RemoteVaultVideo(
+            id = "rvc-1",
+            title = "远端私密漫画C",
+            sizeBytes = 6144L,
+            durationMs = 0L,
+            mediaKind = "comic",
+            pageCount = 22
+        )
+        val failedPrivateUpload = DownloadTask(
+            id = "fail-priv-1",
+            title = "上传失败私密漫",
+            url = "https://comic.example/p/1",
+            type = MediaType.COMIC,
+            comicSpecJson = ComicDownloadSpec(
+                mode = ComicExtractionMode.CANVAS,
+                pageUrl = "https://comic.example/p/1",
+                uploadToRemoteAfterPack = true
+            ).toJson(),
+            status = DownloadStatus.FAILED,
+            isPrivate = true,
+            errorMessage = "软路由连接超时"
+        )
+
+        composeRule.setContent {
+            NoDownloadTheme {
+                VaultScreen(
+                    videos = emptyList(),
+                    vaultRepository = vault,
+                    previewEngine = VideoFramePreviewEngine(context),
+                    onPlay = {},
+                    onUnhideToGallery = {},
+                    onDelete = {},
+                    onLock = {},
+                    comics = listOf(localComic),
+                    onPushVaultComicToRemote = { pushedLocalVaultComic = it },
+                    remoteConfigured = true,
+                    remoteVaultVideos = listOf(remoteVideo, remoteComic),
+                    failedLocalPrivateComicUploads = listOf(failedPrivateUpload),
+                    onSaveFailedLocalPrivateComicLocally = { savedFailedPrivateTaskId = it },
+                    onPlayRemoteVault = { openedRemoteComic = it },
+                    onPullRemoteVaultToLocal = { pulledRemoteComic = it }
+                )
+            }
+        }
+
+        // 1. Local vault comic -> upload to remote vault
+        composeRule.onNodeWithText("加密漫画 (1)").performClick()
+        composeRule.onNodeWithContentDescription("加密漫画选项").performClick()
+        composeRule.onNodeWithText("加密上传至软路由").performClick()
+        assertEquals("lvc-1", pushedLocalVaultComic?.id)
+
+        // 2. Switch to Remote Private Vault -> verify sub-tabs & failed upload fallback
+        composeRule.onNodeWithText("软路由私密库 (2)").performClick()
+        composeRule.onNodeWithText("加密视频 (1)").assertIsDisplayed()
+        composeRule.onNodeWithText("加密漫画 (1)").assertIsDisplayed()
+        composeRule.onNodeWithText("  上传失败 · 加密保存到本机私密空间").assertIsDisplayed().performClick()
+        assertEquals("fail-priv-1", savedFailedPrivateTaskId)
+
+        // 3. Switch to Remote Private Comics sub-tab -> open & pull back to local vault
+        composeRule.onNodeWithText("加密漫画 (1)").performClick()
+        composeRule.onNodeWithText("远端私密漫画C").assertIsDisplayed().performClick()
+        assertEquals("rvc-1", openedRemoteComic?.id)
+
+        composeRule.onNodeWithContentDescription("远端密文漫画选项").performClick()
+        composeRule.onNodeWithText("加密拉回本机私密空间").performClick()
+        assertEquals("rvc-1", pulledRemoteComic?.id)
+    }
+
+    @Test
+    fun downloadsScreenShowsSaveLocallyOptionForFailedRemoteComicUploads() {
+        var savedTaskId: String? = null
+        val failedPublicUpload = DownloadTask(
+            id = "fail-pub-1",
+            title = "上传失败条漫",
+            url = "https://comic.example/pub",
+            type = MediaType.COMIC,
+            comicSpecJson = ComicDownloadSpec(
+                mode = ComicExtractionMode.CANVAS,
+                pageUrl = "https://comic.example/pub",
+                uploadToRemoteAfterPack = true
+            ).toJson(),
+            status = DownloadStatus.FAILED,
+            isPrivate = false,
+            errorMessage = "上传超时"
+        )
+
+        composeRule.setContent {
+            NoDownloadTheme {
+                DownloadsScreen(
+                    tasks = listOf(failedPublicUpload),
+                    concurrencyLabel = "智能推荐",
+                    onOpenConcurrencySettings = {},
+                    onPause = {},
+                    onResume = {},
+                    onDelete = {},
+                    onPlayCompleted = {},
+                    onSaveFailedComicLocally = { savedTaskId = it }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("  上传失败 · 保存到本机漫画库").assertIsDisplayed().performClick()
+        assertEquals("fail-pub-1", savedTaskId)
+    }
+
+    @Test
+    fun libraryScreenShowsComicSpecificRemotePullAndPrivateUploadOptions() {
+        val context = RuntimeEnvironment.getApplication()
+        val cbz = makeSampleCbz("lib_push_comic", pages = 2)
+        var pushedToRemoteVault: LibraryComic? = null
+        var pulledRemoteComic: Pair<RemoteFile, Boolean>? = null
+
+        val localComic = LibraryComic(
+            id = "lc-up-1",
+            title = "本地漫上传测试",
+            filePath = cbz.absolutePath,
+            sizeBytes = cbz.length(),
+            pageCount = 2,
+            addedAt = System.currentTimeMillis()
+        )
+        val remoteComic = RemoteFile(
+            id = "rf-c-1",
+            title = "软路由公有漫",
+            fileName = "软路由公有漫.cbz",
+            sizeBytes = 9999L,
+            durationMs = 0L,
+            mediaKind = "comic",
+            pageCount = 15
+        )
+
+        composeRule.setContent {
+            NoDownloadTheme {
+                LibraryScreen(
+                    videos = emptyList(),
+                    thumbnailCache = VideoThumbnailCache(context),
+                    previewEngine = VideoFramePreviewEngine(context),
+                    lastPlayedVideo = null,
+                    onPlay = {},
+                    onHideToVault = {},
+                    onShare = {},
+                    onDelete = {},
+                    onOpenVaultStealth = {},
+                    comics = listOf(localComic),
+                    onPushComicToRemote = {},
+                    onPushComicToRemoteVault = { pushedToRemoteVault = it },
+                    remoteConfigured = true,
+                    remoteFiles = listOf(remoteComic),
+                    onPullRemoteToLocal = { rf, priv -> pulledRemoteComic = rf to priv }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("离线漫画 (1)").performClick()
+        composeRule.onNodeWithContentDescription("漫画选项").performClick()
+        composeRule.onNodeWithText("加密上传至软路由私密空间").performClick()
+        assertEquals("lc-up-1", pushedToRemoteVault?.id)
+
+        composeRule.onNodeWithText("软路由库 (1)").performClick()
+        composeRule.onNodeWithContentDescription("远端视频操作").performClick()
+        composeRule.onNodeWithText("远程按页阅读").assertIsDisplayed()
+        composeRule.onNodeWithText("拉回本机漫画库").performClick()
+        assertEquals("rf-c-1", pulledRemoteComic?.first?.id)
+        assertEquals(false, pulledRemoteComic?.second)
+    }
+
+    @Test
+    fun comicReaderPrefetchesLookaheadPagesAndTogglesSmoothMode() {
+        val cbz = makeSampleCbz("prefetch_comic", pages = 5)
+        val delegate = com.nodownload.app.comic.PlainCbzPageSource(cbz)
+        val prefetched = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        var toggledSmooth = false
+
+        val trackingSource = object : CbzPageSource {
+            override val pageCount: Int get() = delegate.pageCount
+            override val pageNames: List<String> get() = delegate.pageNames
+            override fun readPageBytes(index: Int): ByteArray = delegate.readPageBytes(index)
+            override fun prefetchPages(indices: List<Int>) {
+                prefetched.addAll(indices)
+            }
+            override fun close() = delegate.close()
+        }
+
+        composeRule.setContent {
+            NoDownloadTheme {
+                ComicReaderContent(
+                    title = "预取加速测试",
+                    filePath = "remote://prefetch-1",
+                    isEncryptedVault = false,
+                    customPageSourceFactory = { trackingSource },
+                    smoothMode = false,
+                    onToggleSmoothMode = { toggledSmooth = true },
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            prefetched.contains(1) && prefetched.contains(2)
+        }
+        composeRule.onNodeWithText("原图").assertIsDisplayed().performClick()
+        assertTrue(toggledSmooth)
     }
 }

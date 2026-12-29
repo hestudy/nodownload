@@ -122,6 +122,7 @@ fun DownloadsScreen(
     onDeleteRemote: ((String) -> Unit)? = null,
     onPlayRemoteFile: ((fileId: String, title: String) -> Unit)? = null,
     onFallbackRemoteToLocal: ((RemoteTask) -> Unit)? = null,
+    onSaveFailedComicLocally: ((String) -> Unit)? = null,
     isVideoPlaying: Boolean = false
 ) {
     val context = LocalContext.current
@@ -491,6 +492,13 @@ fun DownloadsScreen(
                                 onResume = { onResume(task.id) },
                                 onRequestDelete = { pendingDeleteTask = task },
                                 onPlay = { task.outputFilePath?.let(onPlayCompleted) },
+                                onSaveFailedComicLocally = if (
+                                    task.status == DownloadStatus.FAILED &&
+                                    task.isRemoteComicUpload &&
+                                    onSaveFailedComicLocally != null
+                                ) {
+                                    { onSaveFailedComicLocally(task.id) }
+                                } else null,
                                 modifier = Modifier.animateItem()
                             )
                         }
@@ -854,6 +862,7 @@ private fun DownloadTaskCard(
     onResume: () -> Unit,
     onRequestDelete: () -> Unit,
     onPlay: () -> Unit,
+    onSaveFailedComicLocally: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val badgeBrush: Brush
@@ -1139,6 +1148,34 @@ private fun DownloadTaskCard(
                         },
                         fontSize = 11.sp,
                         fontWeight = if (task.status == DownloadStatus.DOWNLOADING) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+
+            if (task.status == DownloadStatus.FAILED && onSaveFailedComicLocally != null) {
+                val accent = if (task.isPrivate) ObsidianColors.Amber else ObsidianColors.Cyan
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+                        .tactileClickable(pressedScale = 0.96f, onClick = onSaveFailedComicLocally)
+                ) {
+                    Icon(
+                        imageVector = if (task.isPrivate) Icons.Rounded.Lock else Icons.Rounded.Smartphone,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = if (task.isPrivate) "  上传失败 · 加密保存到本机私密空间" else "  上传失败 · 保存到本机漫画库",
+                        color = accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }

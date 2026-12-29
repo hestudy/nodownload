@@ -570,6 +570,62 @@ class VaultRepository(
         entry
     }
 
+    /**
+     * Streams plaintext CBZ bytes straight into an AES-256-CTR encrypted `.cenc` vault archive
+     * without writing any plaintext CBZ temp file to disk, then extracts and encrypts the cover
+     * thumbnail strictly in RAM via [CbzArchive.openEncrypted].
+     */
+    suspend fun ingestDecryptedComicStreamDirectly(
+        plaintextStream: java.io.InputStream,
+        plaintextLength: Long,
+        title: String,
+        pageCountHint: Int = 0,
+        onProgress: ((bytesProcessed: Long, totalBytes: Long) -> Unit)? = null
+    ): VaultComic = withContext(Dispatchers.IO) {
+        val id = UUID.randomUUID().toString()
+        val encCbzFile = File(mediaDir, "$id.cenc")
+        val encThumbFile = File(thumbsDir, "$id.ctenc")
+        val key = dataKey()
+
+        try {
+            encCbzFile.outputStream().buffered(256 * 1024).use { output ->
+                VaultCipher.encryptStreamToFile(plaintextStream, plaintextLength, output, key, onProgress)
+            }
+        } catch (t: Throwable) {
+            encCbzFile.delete()
+            throw t
+        }
+
+        var resolvedPageCount = pageCountHint
+        var thumbSaved = false
+        runCatching {
+            CbzArchive.openEncrypted(encCbzFile, key).use { src ->
+                if (src.pageCount > 0) {
+                    resolvedPageCount = src.pageCount
+                    val coverBytes = src.readPageBytes(0)
+                    thumbSaved = encryptCoverBytes(coverBytes, encThumbFile, key)
+                }
+            }
+        }
+
+        val entry = VaultComic(
+            id = id,
+            title = title,
+            encryptedFilePath = encCbzFile.absolutePath,
+            encryptedThumbPath = if (thumbSaved) encThumbFile.absolutePath else null,
+            sizeBytes = plaintextLength,
+            pageCount = resolvedPageCount,
+            addedAt = System.currentTimeMillis(),
+            isDecoySpace = false
+        )
+        val updated = listOf(entry) + loadComicIndex(isDecoy = false)
+        saveComicIndex(updated, isDecoy = false)
+        if (_mode.value == VaultMode.REAL) {
+            _comics.value = updated
+        }
+        entry
+    }
+
     suspend fun hideExistingLibraryComic(comic: LibraryComic): VaultComic = withContext(Dispatchers.IO) {
         val srcFile = File(comic.filePath)
         require(srcFile.exists()) { "原漫画文件不存在" }

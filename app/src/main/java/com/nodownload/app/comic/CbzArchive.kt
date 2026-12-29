@@ -24,6 +24,7 @@ interface CbzPageSource : Closeable {
     val pageCount: Int
     val pageNames: List<String>
     fun readPageBytes(index: Int): ByteArray
+    fun prefetchPages(indices: List<Int>) {}
 }
 
 /**

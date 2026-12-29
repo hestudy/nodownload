@@ -91,6 +91,7 @@ import com.nodownload.app.download.SpriteSheet
 import com.nodownload.app.download.SpriteTileMath
 import com.nodownload.app.download.VideoFramePreviewEngine
 import com.nodownload.app.download.VideoThumbnailCache
+import com.nodownload.app.remote.RemoteComicTransferProgress
 import com.nodownload.app.remote.RemoteFile
 import com.nodownload.app.ui.components.LiquidAtmosphereMode
 import com.nodownload.app.ui.components.LiquidGlassBackdrop
@@ -150,6 +151,7 @@ fun LibraryScreen(
     onOpenComic: ((LibraryComic) -> Unit)? = null,
     onHideComicToVault: ((LibraryComic) -> Unit)? = null,
     onPushComicToRemote: ((LibraryComic) -> Unit)? = null,
+    onPushComicToRemoteVault: ((LibraryComic) -> Unit)? = null,
     onShareComic: ((LibraryComic) -> Unit)? = null,
     onDeleteComic: ((LibraryComic) -> Unit)? = null,
     remoteConfigured: Boolean = false,
@@ -158,6 +160,8 @@ fun LibraryScreen(
     remoteFreeBytes: Long? = null,
     localCryptoTasks: List<VaultCryptoTaskProgress> = emptyList(),
     remoteCryptoTasks: List<VaultCryptoTaskProgress> = emptyList(),
+    comicTransferTasks: List<RemoteComicTransferProgress> = emptyList(),
+    onCancelComicTransfer: ((String) -> Unit)? = null,
     okHttpClient: OkHttpClient? = null,
     remoteStreamUrlProvider: ((RemoteFile) -> String)? = null,
     remoteHeadersProvider: (() -> Map<String, String>)? = null,
@@ -173,6 +177,7 @@ fun LibraryScreen(
     val remoteTotalBytes = remember(remoteFiles) { remoteFiles.sumOf { it.sizeBytes } }
     val localCryptoById = remember(localCryptoTasks) { localCryptoTasks.associateBy { it.id } }
     val remoteCryptoById = remember(remoteCryptoTasks) { remoteCryptoTasks.associateBy { it.id } }
+    val comicTransferById = remember(comicTransferTasks) { comicTransferTasks.associateBy { it.id } }
     var tapCount by remember { mutableIntStateOf(0) }
     var lastTapMs by remember { mutableLongStateOf(0L) }
     var libraryTab by remember { mutableIntStateOf(0) } // 0=视频, 1=漫画, 2=软路由库
@@ -554,6 +559,14 @@ fun LibraryScreen(
                 VaultCryptoProgressList(tasks = remoteCryptoTasks)
             }
 
+            if (comicTransferTasks.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                ComicTransferProgressList(
+                    tasks = comicTransferTasks,
+                    onCancel = onCancelComicTransfer
+                )
+            }
+
             Spacer(Modifier.height(14.dp))
 
             if (displayedRemoteFiles.isEmpty()) {
@@ -589,6 +602,7 @@ fun LibraryScreen(
                             streamUrl = remoteStreamUrlProvider?.invoke(file),
                             headers = remoteHeadersProvider?.invoke().orEmpty(),
                             cryptoProgress = remoteCryptoById[file.id],
+                            transferProgress = comicTransferById[file.id],
                             isPreviewing = previewingRemoteFileId == file.id,
                             onTogglePreview = {
                                 previewingRemoteFileId = if (previewingRemoteFileId == file.id) null else file.id
@@ -660,6 +674,14 @@ fun LibraryScreen(
                 ObsidianBadge(text = "CBZ", color = ObsidianColors.VioletSoft)
             }
 
+            if (comicTransferTasks.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                ComicTransferProgressList(
+                    tasks = comicTransferTasks,
+                    onCancel = onCancelComicTransfer
+                )
+            }
+
             Spacer(Modifier.height(14.dp))
 
             if (displayedComics.isEmpty()) {
@@ -696,10 +718,14 @@ fun LibraryScreen(
                         LibraryComicCard(
                             comic = comic,
                             coverBrush = CoverGradients[idx % CoverGradients.size],
+                            transferProgress = comicTransferById[comic.id],
                             onOpen = { onOpenComic?.invoke(comic) },
                             onHideToVault = onHideComicToVault?.let { cb -> { cb(comic) } },
                             onPushToRemote = if (remoteConfigured && onPushComicToRemote != null) {
                                 { onPushComicToRemote(comic) }
+                            } else null,
+                            onPushToRemoteVault = if (remoteConfigured && onPushComicToRemoteVault != null) {
+                                { onPushComicToRemoteVault(comic) }
                             } else null,
                             onShare = onShareComic?.let { cb -> { cb(comic) } },
                             onRequestDelete = { pendingDeleteComic = comic },
@@ -953,14 +979,17 @@ fun LibraryScreen(
 private fun LibraryComicCard(
     comic: LibraryComic,
     coverBrush: Brush,
+    transferProgress: RemoteComicTransferProgress? = null,
     onOpen: () -> Unit,
     onHideToVault: (() -> Unit)?,
     onPushToRemote: (() -> Unit)? = null,
+    onPushToRemoteVault: (() -> Unit)? = null,
     onShare: (() -> Unit)?,
     onRequestDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember(comic.id) { mutableStateOf(false) }
+    val transferPct = transferProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
     val cover by produceState<Bitmap?>(initialValue = null, comic.filePath) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -1007,7 +1036,11 @@ private fun LibraryComicCard(
                     .align(Alignment.TopStart)
                     .padding(8.dp)
             ) {
-                ObsidianBadge(text = "CBZ", color = ObsidianColors.VioletSoft, filled = true)
+                ObsidianBadge(
+                    text = if (transferPct != null) "上传中 $transferPct%" else "CBZ",
+                    color = if (transferPct != null) ObsidianColors.Emerald else ObsidianColors.VioletSoft,
+                    filled = true
+                )
             }
 
             Box(
@@ -1080,11 +1113,49 @@ private fun LibraryComicCard(
                     }
                     if (onPushToRemote != null) {
                         DropdownMenuItem(
-                            text = { Text("上传至软路由", color = ObsidianColors.Emerald, fontSize = 13.sp) },
-                            leadingIcon = { Icon(Icons.Rounded.Router, null, tint = ObsidianColors.Emerald, modifier = Modifier.size(16.dp)) },
+                            text = {
+                                Text(
+                                    text = if (transferPct != null) "正在上传 ($transferPct%)…" else "上传至软路由",
+                                    color = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Emerald,
+                                    fontSize = 13.sp
+                                )
+                            },
+                            enabled = transferPct == null,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Router,
+                                    null,
+                                    tint = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Emerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
                             onClick = {
                                 menuExpanded = false
                                 onPushToRemote()
+                            }
+                        )
+                    }
+                    if (onPushToRemoteVault != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (transferPct != null) "正在上传 ($transferPct%)…" else "加密上传至软路由私密空间",
+                                    color = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                    fontSize = 13.sp
+                                )
+                            },
+                            enabled = transferPct == null,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Lock,
+                                    null,
+                                    tint = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onPushToRemoteVault()
                             }
                         )
                     }
@@ -1121,6 +1192,7 @@ private fun RemoteLibraryCard(
     streamUrl: String?,
     headers: Map<String, String>,
     cryptoProgress: VaultCryptoTaskProgress? = null,
+    transferProgress: RemoteComicTransferProgress? = null,
     isPreviewing: Boolean,
     onTogglePreview: () -> Unit,
     coverBrush: Brush,
@@ -1137,6 +1209,7 @@ private fun RemoteLibraryCard(
     var liveProgress by remember(file.id) { mutableStateOf(0f) }
     var previewFailed by remember(file.id) { mutableStateOf(false) }
     val cryptoPct = cryptoProgress?.takeIf { !it.isIndeterminate }?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
+    val transferPct = transferProgress?.let { (it.progress * 100f).toInt().coerceIn(0, 100) }
 
     val remoteComicCover by produceState<Bitmap?>(initialValue = null, file.id, file.isComic, streamUrl) {
         if (!file.isComic || okHttpClient == null || streamUrl.isNullOrBlank()) return@produceState
@@ -1318,6 +1391,7 @@ private fun RemoteLibraryCard(
 
             DarkPillTag(
                 text = when {
+                    transferPct != null -> "拉回中 $transferPct%"
                     cryptoPct != null -> "加密中 $cryptoPct%"
                     cryptoProgress != null -> "加密中…"
                     file.isComic -> "CBZ 漫画"
@@ -1326,6 +1400,7 @@ private fun RemoteLibraryCard(
                     else -> "软路由"
                 },
                 accent = when {
+                    transferPct != null -> ObsidianColors.Cyan
                     cryptoProgress != null -> ObsidianColors.Amber
                     file.isComic -> ObsidianColors.VioletSoft
                     else -> ObsidianColors.Emerald
@@ -1442,24 +1517,76 @@ private fun RemoteLibraryCard(
                     border = BorderStroke(1.dp, ObsidianColors.BorderBright)
                 ) {
                     DropdownMenuItem(
-                        text = { Text("远程串流播放", color = ObsidianColors.Emerald, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
-                        leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, tint = ObsidianColors.Emerald, modifier = Modifier.size(16.dp)) },
+                        text = {
+                            Text(
+                                text = if (file.isComic) "远程按页阅读" else "远程串流播放",
+                                color = ObsidianColors.Emerald,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                if (file.isComic) Icons.Rounded.AutoStories else Icons.Rounded.PlayArrow,
+                                null,
+                                tint = ObsidianColors.Emerald,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onPlay()
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("拉回本机相册", color = ObsidianColors.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
-                        leadingIcon = { Icon(Icons.Rounded.Download, null, tint = ObsidianColors.Cyan, modifier = Modifier.size(16.dp)) },
+                        text = {
+                            Text(
+                                text = when {
+                                    transferPct != null -> "正在拉回 ($transferPct%)…"
+                                    file.isComic -> "拉回本机漫画库"
+                                    else -> "拉回本机相册"
+                                },
+                                color = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Cyan,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        },
+                        enabled = transferPct == null,
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Download,
+                                null,
+                                tint = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Cyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onPullToGallery()
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("加密拉入本机私密空间", color = ObsidianColors.Amber, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
-                        leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp)) },
+                        text = {
+                            Text(
+                                text = when {
+                                    transferPct != null -> "正在加密拉入 ($transferPct%)…"
+                                    file.isComic -> "加密拉入本机私密漫画库"
+                                    else -> "加密拉入本机私密空间"
+                                },
+                                color = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        },
+                        enabled = transferPct == null,
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Lock,
+                                null,
+                                tint = if (transferPct != null) ObsidianColors.TextMuted else ObsidianColors.Amber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onPullToVault()

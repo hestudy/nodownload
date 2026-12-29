@@ -356,4 +356,159 @@ class RemoteComicTest {
             res.exceptionOrNull()?.message.orEmpty().contains("超时")
         )
     }
+
+    @Test
+    fun remoteEncryptedCbzParallelOpenCoalescedPrefetchAndL0L2CachesMinimizeRequests() {
+        RemoteComicMemoryCache.clearAll()
+        val pages = (1..6).map { idx ->
+            "%04d.jpg".format(idx) to makeFakeJpeg(idx * 23, 60 * 1024)
+        }
+        val plainCbz = makeZipWithMethod(pages, ZipEntry.STORED)
+        val key = VaultCipher.generateRandomKeyBytes()
+        val encFile = tempFolder.newFile("coalesced_enc_${System.nanoTime()}.enc")
+        plainCbz.inputStream().use { input ->
+            encFile.outputStream().use { output ->
+                VaultCipher.encryptStreamToFile(input, plainCbz.length(), output, key)
+            }
+        }
+        val encBytes = encFile.readBytes()
+        val httpRequestCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                httpRequestCount.incrementAndGet()
+                val rangeHdr = req.header("Range")!!
+                val match = Regex("""bytes=(\d+)-(\d+)""").find(rangeHdr)!!
+                val start = match.groupValues[1].toInt()
+                val end = match.groupValues[2].toInt().coerceAtMost(encBytes.size - 1)
+                val slice = encBytes.copyOfRange(start, end + 1)
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes $start-$end/${encBytes.size}")
+                    .body(slice.toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val url = "http://router.local:8080/api/v1/vault/files/vf-fast/stream"
+        val src = RemoteEncryptedCbzPageSource(
+            okHttpClient = client,
+            streamUrl = url,
+            headers = mapOf("Authorization" to "Bearer tok"),
+            keyBytes = key,
+            knownTotalCipherBytes = encBytes.size.toLong()
+        )
+        assertEquals(6, src.pageCount)
+        val openReqs = httpRequestCount.get()
+        assertEquals("Parallel open should issue exactly 2 Range calls (header + tail)", 2, openReqs)
+
+        // Coalesced batch prefetch for contiguous pages 1, 2, 3 -> ONE single HTTP Range request!
+        src.prefetchPages(listOf(1, 2, 3))
+        assertEquals(
+            "Expected 3 contiguous pages coalesced into 1 Range request",
+            openReqs + 1,
+            httpRequestCount.get()
+        )
+
+        // Reading pages 1, 2, 3 now hits L2 RAM cache with ZERO additional network calls
+        val beforeRead = httpRequestCount.get()
+        assertArrayEquals(pages[1].second, src.readPageBytes(1))
+        assertArrayEquals(pages[2].second, src.readPageBytes(2))
+        assertArrayEquals(pages[3].second, src.readPageBytes(3))
+        assertEquals("Expected 0 extra HTTP calls for prefetched L2 cached pages", beforeRead, httpRequestCount.get())
+        src.close()
+
+        // Reopening same remote encrypted comic hits L0 RAM index cache with ZERO HTTP calls
+        val beforeReopen = httpRequestCount.get()
+        val reopened = RemoteEncryptedCbzPageSource(
+            okHttpClient = client,
+            streamUrl = url,
+            headers = mapOf("Authorization" to "Bearer tok"),
+            keyBytes = key,
+            knownTotalCipherBytes = encBytes.size.toLong()
+        )
+        assertEquals(6, reopened.pageCount)
+        assertEquals("Expected 0 HTTP calls on L0 cached reopen", beforeReopen, httpRequestCount.get())
+        reopened.close()
+
+        // Clearing vault caches forces fresh index fetch on next open
+        RemoteComicMemoryCache.clearVaultCaches()
+        val afterClear = RemoteEncryptedCbzPageSource(
+            okHttpClient = client,
+            streamUrl = url,
+            headers = mapOf("Authorization" to "Bearer tok"),
+            keyBytes = key,
+            knownTotalCipherBytes = encBytes.size.toLong()
+        )
+        assertTrue(httpRequestCount.get() > beforeReopen)
+        afterClear.close()
+    }
+
+    @Test
+    fun remotePublicCbzUsesDiskCacheSmoothModeQueryAndL0IndexCache() {
+        RemoteComicMemoryCache.clearAll()
+        val page0 = makeFakeJpeg(55, 2048)
+        val page1 = makeFakeJpeg(56, 2048)
+        val networkCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val seenUrls = mutableListOf<String>()
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                networkCalls.incrementAndGet()
+                seenUrls.add(req.url.toString())
+                when (req.url.encodedPath) {
+                    "/api/v1/files/f-cache-1/pages" -> {
+                        val json = JSONObject().apply {
+                            put("pageCount", 2)
+                            put("pages", JSONArray(listOf("0001.jpg", "0002.jpg")))
+                        }.toString()
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .body(json.toResponseBody("application/json".toMediaType())).build()
+                    }
+                    "/api/v1/files/f-cache-1/pages/0" -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(page0.toResponseBody("image/jpeg".toMediaType())).build()
+                    "/api/v1/files/f-cache-1/pages/1" -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(page1.toResponseBody("image/jpeg".toMediaType())).build()
+                    else -> Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found")
+                        .body(ByteArray(0).toResponseBody(null)).build()
+                }
+            }
+            .build()
+
+        val diskCache = tempFolder.newFolder("comic_disk_cache")
+        val first = RemotePublicCbzPageSource(
+            okHttpClient = client,
+            baseUrl = "http://127.0.0.1:18080",
+            fileId = "f-cache-1",
+            headers = emptyMap(),
+            smoothMaxWidth = 1440,
+            diskCacheDir = diskCache
+        )
+        assertArrayEquals(page0, first.readPageBytes(0))
+        assertArrayEquals(page1, first.readPageBytes(1))
+        assertTrue(seenUrls.any { it.contains("maxWidth=1440") })
+        first.close()
+
+        // Reopen with same disk cache -> 0 network requests for both index (L0) and pages (disk L2)!
+        val callsBeforeReopen = networkCalls.get()
+        val second = RemotePublicCbzPageSource(
+            okHttpClient = client,
+            baseUrl = "http://127.0.0.1:18080",
+            fileId = "f-cache-1",
+            headers = emptyMap(),
+            smoothMaxWidth = 1440,
+            diskCacheDir = diskCache
+        )
+        assertArrayEquals(page0, second.readPageBytes(0))
+        assertArrayEquals(page1, second.readPageBytes(1))
+        assertEquals("Expected 0 network calls on disk+L0 cached reopen", callsBeforeReopen, networkCalls.get())
+        second.close()
+    }
 }

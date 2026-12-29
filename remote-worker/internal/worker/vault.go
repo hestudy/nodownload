@@ -147,10 +147,12 @@ func (m *Manager) ListVaultFiles() ([]*VaultEncryptedFile, error) {
 		if err != nil || len(metaBytes) == 0 {
 			continue
 		}
+		_, thumbErr := os.Stat(filepath.Join(blobsDir, id+".tenc"))
 		out = append(out, &VaultEncryptedFile{
 			ID:           id,
 			EncSizeBytes: fi.Size(),
 			MetaEncB64:   base64.StdEncoding.EncodeToString(metaBytes),
+			HasThumbnail: thumbErr == nil,
 			AddedAt:      fi.ModTime().UnixMilli(),
 		})
 	}
@@ -171,6 +173,17 @@ func (m *Manager) GetVaultBlobPath(id string) (string, error) {
 	return p, nil
 }
 
+func (m *Manager) GetVaultThumbPath(id string) (string, error) {
+	if !validVaultIDRegex.MatchString(id) {
+		return "", os.ErrNotExist
+	}
+	p := filepath.Join(m.vaultBlobsDir(), id+".tenc")
+	if _, err := os.Stat(p); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
 func (m *Manager) DeleteVaultFile(id string) error {
 	if !validVaultIDRegex.MatchString(id) {
 		return os.ErrNotExist
@@ -179,10 +192,12 @@ func (m *Manager) DeleteVaultFile(id string) error {
 	defer m.vaultMu.Unlock()
 	encPath := filepath.Join(m.vaultBlobsDir(), id+".enc")
 	metaPath := filepath.Join(m.vaultBlobsDir(), id+".meta.enc")
+	thumbPath := filepath.Join(m.vaultBlobsDir(), id+".tenc")
 	if _, err := os.Stat(encPath); errors.Is(err, os.ErrNotExist) {
 		return os.ErrNotExist
 	}
 	_ = os.Remove(metaPath)
+	_ = os.Remove(thumbPath)
 	return os.Remove(encPath)
 }
 
@@ -285,15 +300,20 @@ func (m *Manager) EncryptCbzToVaultWithProgress(
 	if err != nil {
 		return nil, err
 	}
-	if pageCount <= 0 {
-		if summary, sErr := comic.InspectCbz(plainCbzPath, false); sErr == nil {
+	var coverBytes []byte
+	if summary, sErr := comic.InspectCbz(plainCbzPath, true); sErr == nil {
+		if pageCount <= 0 {
 			pageCount = summary.PageCount
+		}
+		if len(summary.CoverBytes) > 0 {
+			coverBytes = comic.MakeCoverThumbnail(summary.CoverBytes, 480, 640, 80)
 		}
 	}
 
 	id := newID()
 	encPath := filepath.Join(blobsDir, id+".enc")
 	metaPath := filepath.Join(blobsDir, id+".meta.enc")
+	thumbPath := filepath.Join(blobsDir, id+".tenc")
 
 	encSize, err := vaultcrypto.EncryptFileToVaultWithProgress(plainCbzPath, encPath, key, onProgress)
 	if err != nil {
@@ -331,12 +351,124 @@ func (m *Manager) EncryptCbzToVaultWithProgress(
 		return nil, err
 	}
 
+	hasThumb := false
+	if len(coverBytes) > 0 {
+		if encThumb, tErr := vaultcrypto.EncryptBytesGCM(coverBytes, key); tErr == nil {
+			tmpThumb := thumbPath + ".tmp"
+			if os.WriteFile(tmpThumb, encThumb, 0o600) == nil && os.Rename(tmpThumb, thumbPath) == nil {
+				hasThumb = true
+			} else {
+				_ = os.Remove(tmpThumb)
+			}
+		}
+	}
+
 	_ = os.Remove(plainCbzPath)
 
 	return &VaultEncryptedFile{
 		ID:           id,
 		EncSizeBytes: encSize,
 		MetaEncB64:   base64.StdEncoding.EncodeToString(encMeta),
+		HasThumbnail: hasThumb,
+		AddedAt:      now,
+	}, nil
+}
+
+// UploadEncryptedVaultBlob stores an already client-side AES-256-CTR encrypted NDVLT001 blob
+// along with its client-encrypted GCM metadata (and optional GCM thumbnail) directly into
+// .nodownload_vault/blobs/ with zero plaintext ever touching network, router RAM, or disk.
+func (m *Manager) UploadEncryptedVaultBlob(body io.Reader, metaEnc []byte, thumbEnc []byte) (*VaultEncryptedFile, error) {
+	if err := verifyExternalMount(m.cfg.RequireMount); err != nil {
+		return nil, err
+	}
+	if len(metaEnc) < 28 {
+		return nil, errors.New("metaEnc is required and must be a valid AES-GCM blob")
+	}
+	if _, err := m.GetOrCreateVaultSalt(); err != nil {
+		return nil, err
+	}
+	blobsDir := m.vaultBlobsDir()
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		return nil, err
+	}
+
+	// Validate the 32-byte NDVLT001 header before streaming the remainder to disk
+	var hdrBuf [vaultcrypto.HeaderSize]byte
+	if _, err := io.ReadFull(body, hdrBuf[:]); err != nil {
+		return nil, fmt.Errorf("truncated encrypted vault stream header: %w", err)
+	}
+	hdr, err := vaultcrypto.ParseHeader(hdrBuf[:])
+	if err != nil {
+		return nil, err
+	}
+
+	id := newID()
+	encPath := filepath.Join(blobsDir, id+".enc")
+	tmpEnc := encPath + ".tmp"
+	metaPath := filepath.Join(blobsDir, id+".meta.enc")
+	thumbPath := filepath.Join(blobsDir, id+".tenc")
+
+	f, err := os.OpenFile(tmpEnc, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	cleanupEnc := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpEnc)
+	}
+	if _, err := f.Write(hdrBuf[:]); err != nil {
+		cleanupEnc()
+		return nil, err
+	}
+	copied, copyErr := io.Copy(f, io.LimitReader(body, 2*1024*1024*1024))
+	if copyErr != nil {
+		cleanupEnc()
+		return nil, copyErr
+	}
+	if uint64(copied) != hdr.PlaintextLength {
+		cleanupEnc()
+		return nil, fmt.Errorf("encrypted vault payload length mismatch: header=%d body=%d", hdr.PlaintextLength, copied)
+	}
+	if err := f.Sync(); err != nil {
+		cleanupEnc()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpEnc)
+		return nil, err
+	}
+	if err := os.Rename(tmpEnc, encPath); err != nil {
+		_ = os.Remove(tmpEnc)
+		return nil, err
+	}
+
+	tmpMeta := metaPath + ".tmp"
+	if err := os.WriteFile(tmpMeta, metaEnc, 0o600); err != nil {
+		_ = os.Remove(encPath)
+		return nil, err
+	}
+	if err := os.Rename(tmpMeta, metaPath); err != nil {
+		_ = os.Remove(tmpMeta)
+		_ = os.Remove(encPath)
+		return nil, err
+	}
+
+	hasThumb := false
+	if len(thumbEnc) >= 28 {
+		tmpThumb := thumbPath + ".tmp"
+		if os.WriteFile(tmpThumb, thumbEnc, 0o600) == nil && os.Rename(tmpThumb, thumbPath) == nil {
+			hasThumb = true
+		} else {
+			_ = os.Remove(tmpThumb)
+		}
+	}
+
+	now := time.Now().UnixMilli()
+	return &VaultEncryptedFile{
+		ID:           id,
+		EncSizeBytes: int64(vaultcrypto.HeaderSize) + copied,
+		MetaEncB64:   base64.StdEncoding.EncodeToString(metaEnc),
+		HasThumbnail: hasThumb,
 		AddedAt:      now,
 	}, nil
 }

@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	Version              = "1.9.1"
+	Version              = "1.9.2"
 	minDiskBufferBytes   = 64 * 1024 * 1024
 	minUnknownSpaceBytes = 128 * 1024 * 1024
 )
@@ -1153,7 +1153,18 @@ func (m *Manager) InspectComicPages(fileID string) (*comic.CbzSummary, error) {
 	if rf.MediaKind != "comic" && !strings.HasSuffix(strings.ToLower(rf.FileName), ".cbz") {
 		return nil, errors.New("file is not a CBZ comic")
 	}
-	return comic.InspectCbz(rf.FilePath, false)
+	idx, err := comic.GetCbzPageIndex(rf.FilePath)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(idx.Pages))
+	for i, p := range idx.Pages {
+		names[i] = p.Name
+	}
+	return &comic.CbzSummary{
+		PageCount: len(names),
+		PageNames: names,
+	}, nil
 }
 
 func (m *Manager) ReadComicPage(fileID string, pageIndex int) ([]byte, string, error) {
@@ -1169,6 +1180,21 @@ func (m *Manager) ReadComicPage(fileID string, pageIndex int) ([]byte, string, e
 		return nil, "", errors.New("file is not a CBZ comic")
 	}
 	return comic.ReadCbzPage(rf.FilePath, pageIndex)
+}
+
+func (m *Manager) OpenComicPageStream(fileID string, pageIndex int) (io.ReadCloser, string, int64, string, error) {
+	rf := m.GetFile(fileID)
+	if rf == nil {
+		m.RefreshLibrary()
+		rf = m.GetFile(fileID)
+	}
+	if rf == nil {
+		return nil, "", 0, "", os.ErrNotExist
+	}
+	if rf.MediaKind != "comic" && !strings.HasSuffix(strings.ToLower(rf.FileName), ".cbz") {
+		return nil, "", 0, "", errors.New("file is not a CBZ comic")
+	}
+	return comic.OpenCbzPage(rf.FilePath, pageIndex)
 }
 
 func copyFile(src, dst string) error {

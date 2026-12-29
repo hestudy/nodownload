@@ -256,6 +256,97 @@ class DownloadManager(
         _libraryComics.update { it.filterNot { c -> c.id == comic.id } }
     }
 
+    /**
+     * Saves a failed remote-upload comic task (e.g. Canvas capture whose CBZ was already packed
+     * locally before router upload failed) directly to the phone's local comic library or local
+     * encrypted Private Vault without re-capturing or re-downloading.
+     */
+    fun saveFailedComicUploadToLocal(
+        taskId: String,
+        onComplete: (Result<Unit>) -> Unit = {}
+    ) {
+        if (runningJobs[taskId]?.isActive == true) {
+            onComplete(Result.failure(IllegalStateException("任务正在执行中")))
+            return
+        }
+        val task = _tasks.value.firstOrNull { it.id == taskId }
+        if (task == null || task.type != MediaType.COMIC) {
+            onComplete(Result.failure(IllegalStateException("未找到对应的漫画任务")))
+            return
+        }
+        val rawSpec = task.comicSpecJson
+        if (rawSpec.isNullOrBlank()) {
+            onComplete(Result.failure(IllegalStateException("缺少漫画抓取参数")))
+            return
+        }
+        val updatedSpecJson = runCatching {
+            ComicDownloadSpec.fromJson(rawSpec).copy(uploadToRemoteAfterPack = false).toJson()
+        }.getOrElse {
+            onComplete(Result.failure(it))
+            return
+        }
+
+        _tasks.update { list ->
+            list.map { item ->
+                if (item.id == taskId) {
+                    item.copy(
+                        comicSpecJson = updatedSpecJson,
+                        errorMessage = null,
+                        statusDetail = if (item.isPrivate) "正在加密保存到本机私密漫画库..." else "正在保存到本机漫画库..."
+                    )
+                } else item
+            }
+        }
+        persistTasks()
+
+        val updatedTask = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        val workDir = File(workRoot, taskId)
+        val existingCbz = File(workDir, "comic.cbz")
+        val existingPages = if (existingCbz.isFile && existingCbz.length() > 22L) {
+            runCatching { CbzArchive.inspectCbz(existingCbz, readCover = false).pageCount }.getOrDefault(0)
+        } else 0
+
+        if (existingPages > 0) {
+            if (DownloadStateMachine.transition(updatedTask.status, DownloadEvent.START) == null) {
+                onComplete(Result.failure(IllegalStateException("当前任务状态不允许转存本机")))
+                return
+            }
+            val runGen = nextGeneration(taskId)
+            updateTaskByEvent(taskId, DownloadEvent.START, expectedGen = runGen) {
+                it.copy(errorMessage = null)
+            }
+            val job = scope.launch {
+                try {
+                    finalizeComicOutput(updatedTask, existingCbz, existingPages, false, workDir, runGen)
+                    onComplete(Result.success(Unit))
+                } catch (ce: CancellationException) {
+                    updateTaskByEvent(taskId, DownloadEvent.PAUSE, expectedGen = runGen) {
+                        it.copy(speedBytesPerSec = 0L, statusDetail = "已暂停（断点已保存）")
+                    }
+                    onComplete(Result.failure(ce))
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to save comic locally for ${updatedTask.title}", t)
+                    updateTaskByEvent(taskId, DownloadEvent.FAIL, expectedGen = runGen) {
+                        it.copy(
+                            speedBytesPerSec = 0L,
+                            errorMessage = t.message ?: "保存本机失败",
+                            statusDetail = "保存本机失败：${t.message ?: "存储异常"}"
+                        )
+                    }
+                    onComplete(Result.failure(t))
+                } finally {
+                    runningJobs.remove(taskId)
+                    persistTasks()
+                }
+            }
+            runningJobs[taskId] = job
+        } else {
+            // CBZ not packed yet; re-run task with local target
+            startTask(taskId)
+            onComplete(Result.success(Unit))
+        }
+    }
+
     fun refreshComicLibrary() {
         scope.launch {
             val files = exporter.localComicsDir
@@ -555,14 +646,14 @@ class DownloadManager(
         val spec = ComicDownloadSpec.fromJson(rawSpec)
         val workDir = File(workRoot, task.id).apply { mkdirs() }
 
-        // If a previous upload-to-remote attempt failed after packing, reuse the already-packed CBZ
+        // Reuse an already-packed CBZ (e.g. retrying upload or saving a failed upload locally)
         // instead of forcing a full Canvas re-capture from scratch.
         val existingCbz = File(workDir, "comic.cbz")
-        if (spec.uploadToRemoteAfterPack && existingCbz.isFile && existingCbz.length() > 22L) {
+        if (existingCbz.isFile && existingCbz.length() > 22L) {
             val existingPages = runCatching { CbzArchive.inspectCbz(existingCbz, readCover = false).pageCount }
                 .getOrDefault(0)
             if (existingPages > 0) {
-                finalizeComicOutput(task, existingCbz, existingPages, true, workDir, runGen)
+                finalizeComicOutput(task, existingCbz, existingPages, spec.uploadToRemoteAfterPack, workDir, runGen)
                 return
             }
         }

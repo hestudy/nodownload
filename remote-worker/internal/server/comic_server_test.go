@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -196,4 +200,185 @@ func TestRemoteComicTaskPagesAndPrivateUpload(t *testing.T) {
 	if len(hdrBytes) != 32 || !bytes.Equal(hdrBytes[:8], vaultcrypto.Magic) {
 		t.Fatalf("invalid NDVLT001 header from Range request")
 	}
+}
+
+func TestVaultDirectEncryptedUploadThumbnailAndComicSmoothMode(t *testing.T) {
+	outDir := filepath.Join(t.TempDir(), "output")
+	workDir := filepath.Join(t.TempDir(), "work")
+	mgr, err := worker.NewManager(worker.Config{
+		OutputDir: outDir,
+		WorkDir:   workDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	srv := httptest.NewServer(New(mgr, "tok-vault"))
+	defer srv.Close()
+
+	// 1. Create a realistic large PNG CBZ and upload to public library, then verify ETag 304 & ?maxWidth=600 smooth mode
+	rng := rand.New(rand.NewSource(99))
+	bigImg := image.NewRGBA(image.Rect(0, 0, 1200, 900))
+	for y := 0; y < 900; y++ {
+		for x := 0; x < 1200; x++ {
+			baseR := (x * 255) / 1200
+			baseG := (y * 255) / 900
+			noise := rng.Intn(28)
+			bigImg.SetRGBA(x, y, color.RGBA{
+				R: uint8((baseR + noise) & 0xFF),
+				G: uint8((baseG + noise) & 0xFF),
+				B: uint8(((baseR + baseG)/2 + rng.Intn(28)) & 0xFF),
+				A: 255,
+			})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, bigImg); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	pngPath := filepath.Join(tmpDir, "0.png")
+	if err := os.WriteFile(pngPath, pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pubCbzPath := filepath.Join(tmpDir, "big.cbz")
+	if err := comic.PackToCbz([]string{pngPath}, pubCbzPath, "高清漫画", nil); err != nil {
+		t.Fatal(err)
+	}
+	pubCbzBytes, _ := os.ReadFile(pubCbzPath)
+
+	pubUpReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/comics/upload", bytes.NewReader(pubCbzBytes))
+	pubUpReq.Header.Set("Authorization", "Bearer tok-vault")
+	pubUpReq.Header.Set("X-Comic-Title", url.PathEscape("高清漫画"))
+	pubUpResp, err := http.DefaultClient.Do(pubUpReq)
+	if err != nil || pubUpResp.StatusCode != http.StatusCreated {
+		t.Fatalf("public comic upload failed: err=%v status=%v", err, pubUpResp.StatusCode)
+	}
+	var pubOut struct {
+		File *worker.RemoteFile `json:"file"`
+	}
+	_ = json.NewDecoder(pubUpResp.Body).Decode(&pubOut)
+	_ = pubUpResp.Body.Close()
+
+	// Original streaming fetch returns ETag + exact PNG bytes
+	p0Req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/files/"+pubOut.File.ID+"/pages/0", nil)
+	p0Req.Header.Set("Authorization", "Bearer tok-vault")
+	p0Resp, err := http.DefaultClient.Do(p0Req)
+	if err != nil || p0Resp.StatusCode != http.StatusOK {
+		t.Fatalf("get page 0 failed: err=%v", err)
+	}
+	etag := p0Resp.Header.Get("ETag")
+	origData, _ := io.ReadAll(p0Resp.Body)
+	_ = p0Resp.Body.Close()
+	if etag == "" || !bytes.Equal(origData, pngBuf.Bytes()) {
+		t.Fatalf("expected exact original PNG with ETag, got etag=%q len=%d", etag, len(origData))
+	}
+
+	// Conditional GET with If-None-Match returns 304 Not Modified
+	p0CondReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/files/"+pubOut.File.ID+"/pages/0", nil)
+	p0CondReq.Header.Set("Authorization", "Bearer tok-vault")
+	p0CondReq.Header.Set("If-None-Match", etag)
+	p0CondResp, err := http.DefaultClient.Do(p0CondReq)
+	if err != nil || p0CondResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified on ETag match, got err=%v status=%v", err, p0CondResp.StatusCode)
+	}
+	_ = p0CondResp.Body.Close()
+
+	// Smooth mode (?maxWidth=600&q=80) returns smaller JPEG
+	smoothReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/files/"+pubOut.File.ID+"/pages/0?maxWidth=600&q=80", nil)
+	smoothReq.Header.Set("Authorization", "Bearer tok-vault")
+	smoothResp, err := http.DefaultClient.Do(smoothReq)
+	if err != nil || smoothResp.StatusCode != http.StatusOK {
+		t.Fatalf("smooth page request failed: err=%v status=%v", err, smoothResp.StatusCode)
+	}
+	smoothData, _ := io.ReadAll(smoothResp.Body)
+	_ = smoothResp.Body.Close()
+	if smoothResp.Header.Get("Content-Type") != "image/jpeg" || len(smoothData) >= len(origData) {
+		t.Fatalf("expected smaller image/jpeg in smooth mode, got ct=%s len=%d vs orig=%d",
+			smoothResp.Header.Get("Content-Type"), len(smoothData), len(origData))
+	}
+
+	// 2. End-to-end zero-plaintext direct vault upload (/api/v1/vault/upload) with encrypted thumbnail
+	vaultKey := bytes.Repeat([]byte{0x7C}, 32)
+	encBlobPath := filepath.Join(tmpDir, "client_encrypted.enc")
+	if _, err := vaultcrypto.EncryptFileToVault(pubCbzPath, encBlobPath, vaultKey); err != nil {
+		t.Fatal(err)
+	}
+	encBlobBytes, _ := os.ReadFile(encBlobPath)
+	metaJSON, _ := json.Marshal(map[string]any{
+		"title":           "零明文直传漫画",
+		"mediaKind":       "comic",
+		"pageCount":       1,
+		"sizeBytes":       len(pubCbzBytes),
+		"resolutionLabel": "1P CBZ",
+		"addedAt":         time.Now().UnixMilli(),
+	})
+	metaEnc, err := vaultcrypto.EncryptBytesGCM(metaJSON, vaultKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainThumb := comic.MakeCoverThumbnail(pngBuf.Bytes(), 320, 480, 80)
+	thumbEnc, err := vaultcrypto.EncryptBytesGCM(plainThumb, vaultKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	directReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/vault/upload", bytes.NewReader(encBlobBytes))
+	directReq.Header.Set("Authorization", "Bearer tok-vault")
+	directReq.Header.Set("X-Vault-Meta-Enc-B64", base64.StdEncoding.EncodeToString(metaEnc))
+	directReq.Header.Set("X-Vault-Thumb-Enc-B64", base64.StdEncoding.EncodeToString(thumbEnc))
+	directResp, err := http.DefaultClient.Do(directReq)
+	if err != nil || directResp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(directResp.Body)
+		t.Fatalf("direct vault upload failed: err=%v status=%v body=%s", err, directResp.StatusCode, string(body))
+	}
+	var directOut struct {
+		VaultFile *worker.VaultEncryptedFile `json:"vaultFile"`
+	}
+	_ = json.NewDecoder(directResp.Body).Decode(&directOut)
+	_ = directResp.Body.Close()
+	if directOut.VaultFile == nil || !directOut.VaultFile.HasThumbnail {
+		t.Fatalf("expected vaultFile with hasThumbnail=true, got %+v", directOut.VaultFile)
+	}
+
+	// Verify GET /api/v1/vault/files/{id}/thumb returns the exact encrypted thumbnail bytes
+	thumbReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/vault/files/"+directOut.VaultFile.ID+"/thumb", nil)
+	thumbReq.Header.Set("Authorization", "Bearer tok-vault")
+	thumbResp, err := http.DefaultClient.Do(thumbReq)
+	if err != nil || thumbResp.StatusCode != http.StatusOK {
+		t.Fatalf("vault thumb fetch failed: err=%v status=%v", err, thumbResp.StatusCode)
+	}
+	gotThumbEnc, _ := io.ReadAll(thumbResp.Body)
+	_ = thumbResp.Body.Close()
+	if !bytes.Equal(gotThumbEnc, thumbEnc) {
+		t.Fatal("encrypted vault thumbnail mismatch")
+	}
+
+	// Verify truncated direct upload is rejected with 400
+	badReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/vault/upload", bytes.NewReader(encBlobBytes[:len(encBlobBytes)-10]))
+	badReq.Header.Set("Authorization", "Bearer tok-vault")
+	badReq.Header.Set("X-Vault-Meta-Enc-B64", base64.StdEncoding.EncodeToString(metaEnc))
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on truncated encrypted upload, got err=%v status=%v", err, badResp.StatusCode)
+	}
+	_ = badResp.Body.Close()
+
+	// Delete removes blob, metadata, and thumbnail cleanly
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/v1/vault/files/"+directOut.VaultFile.ID, nil)
+	delReq.Header.Set("Authorization", "Bearer tok-vault")
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete vault file failed: err=%v status=%v", err, delResp.StatusCode)
+	}
+	_ = delResp.Body.Close()
+
+	thumbGoneReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/vault/files/"+directOut.VaultFile.ID+"/thumb", nil)
+	thumbGoneReq.Header.Set("Authorization", "Bearer tok-vault")
+	thumbGoneResp, _ := http.DefaultClient.Do(thumbGoneReq)
+	if thumbGoneResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted vault thumb, got %d", thumbGoneResp.StatusCode)
+	}
+	_ = thumbGoneResp.Body.Close()
 }

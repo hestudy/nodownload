@@ -54,11 +54,13 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -88,6 +90,7 @@ import com.nodownload.app.ui.components.tactileClickable
 import com.nodownload.app.ui.theme.ObsidianColors
 import com.nodownload.app.ui.theme.ObsidianType
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -107,6 +110,8 @@ fun ComicReaderDialog(
     vaultKeyBytes: ByteArray? = null,
     subtitleHint: String? = null,
     customPageSourceFactory: (suspend () -> CbzPageSource)? = null,
+    smoothMode: Boolean = false,
+    onToggleSmoothMode: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -117,6 +122,8 @@ fun ComicReaderDialog(
         vaultKeyBytes = vaultKeyBytes,
         subtitleHint = subtitleHint,
         customPageSourceFactory = customPageSourceFactory,
+        smoothMode = smoothMode,
+        onToggleSmoothMode = onToggleSmoothMode,
         onDismiss = onDismiss
     )
 }
@@ -129,6 +136,8 @@ internal fun ComicReaderContent(
     vaultKeyBytes: ByteArray? = null,
     subtitleHint: String? = null,
     customPageSourceFactory: (suspend () -> CbzPageSource)? = null,
+    smoothMode: Boolean = false,
+    onToggleSmoothMode: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -139,21 +148,23 @@ internal fun ComicReaderContent(
     var pageSource by remember { mutableStateOf<CbzPageSource?>(null) }
 
     // Memory-bounded bitmap cache (KB-sized) so high-resolution / tiled comic pages stay crisp without OOM
-    val bitmapCache = remember(filePath, title) {
+    val bitmapCache = remember(filePath, title, smoothMode) {
         val maxCacheKb = (Runtime.getRuntime().maxMemory() / 1024L / 6L).toInt().coerceIn(24 * 1024, 96 * 1024)
         object : LruCache<Int, DecodedComicPage>(maxCacheKb) {
             override fun sizeOf(key: Int, value: DecodedComicPage): Int =
                 (value.totalByteCount / 1024).coerceAtLeast(1)
         }
     }
+    val pageAspectRatios = remember(filePath, title) { mutableStateMapOf<Int, Float>() }
 
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
     val screenWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() }.coerceAtLeast(1080)
-    val webtoonMaxDecodeWidth = maxOf((screenWidthPx * 1.5f).roundToInt(), 2160).coerceAtMost(3200)
+    // Webtoon mode has no pinch-zoom: match physical display width (~1.15x) to halve RAM & double cache capacity
+    val webtoonMaxDecodeWidth = (screenWidthPx * 1.15f).roundToInt().coerceIn(1080, 1800)
     val pagerMaxDecodeWidth = maxOf(screenWidthPx * 2, 2560).coerceAtMost(3840)
 
-    LaunchedEffect(filePath, isEncryptedVault, customPageSourceFactory) {
+    LaunchedEffect(filePath, isEncryptedVault, customPageSourceFactory, smoothMode) {
         openError = null
         val res = withContext(Dispatchers.IO) {
             runCatching {
@@ -174,6 +185,49 @@ internal fun ComicReaderContent(
             pageSource = src
         }.onFailure { err ->
             openError = err.message ?: "无法打开漫画归档"
+        }
+    }
+
+    // Sliding-window lookahead prefetch + async pre-decode for zero-stall remote reading
+    val activeDecodeWidth = if (readingMode == ComicReadingMode.WEBTOON) webtoonMaxDecodeWidth else pagerMaxDecodeWidth
+    LaunchedEffect(pageSource, currentPageIndex, readingMode, activeDecodeWidth) {
+        val src = pageSource ?: return@LaunchedEffect
+        val total = src.pageCount
+        if (total <= 1) return@LaunchedEffect
+
+        val lookaheadCount = if (readingMode == ComicReadingMode.WEBTOON) 5 else 3
+        val prefetchIndices = buildList {
+            for (d in 1..lookaheadCount) {
+                val next = currentPageIndex + d
+                if (next < total) add(next)
+            }
+            val prev = currentPageIndex - 1
+            if (prev >= 0) add(prev)
+        }
+        if (prefetchIndices.isEmpty()) return@LaunchedEffect
+
+        withContext(Dispatchers.IO) {
+            // 1. Trigger source-level byte prefetch (coalesced Range batch for remote vault / parallel for public)
+            runCatching { src.prefetchPages(prefetchIndices) }
+            // 2. Pre-decode immediate next 2 pages into L1 bitmapCache so scroll/swipe renders in 0ms
+            val preDecodeTargets = prefetchIndices.take(2)
+            for (idx in preDecodeTargets) {
+                if (!isActive) break
+                val existing = bitmapCache.get(idx)
+                if (existing != null && existing.decodedWidth >= minOf(existing.sourceWidth, activeDecodeWidth)) {
+                    continue
+                }
+                val decoded = runCatching {
+                    val raw = src.readPageBytes(idx)
+                    decodeComicPage(raw, maxWidth = activeDecodeWidth)
+                }.getOrNull()
+                if (decoded != null && isActive) {
+                    bitmapCache.put(idx, decoded)
+                    val ratio = (decoded.decodedWidth.toFloat() / decoded.decodedHeight.coerceAtLeast(1).toFloat())
+                        .coerceIn(0.15f, 3f)
+                    pageAspectRatios[idx] = ratio
+                }
+            }
         }
     }
 
@@ -287,6 +341,7 @@ internal fun ComicReaderContent(
                             pageSource = pageSource!!,
                             pageIndex = pageIdx,
                             cache = bitmapCache,
+                            aspectRatios = pageAspectRatios,
                             maxDecodeWidth = webtoonMaxDecodeWidth,
                             contentScale = ContentScale.FillWidth,
                             modifier = Modifier.fillMaxWidth()
@@ -299,6 +354,7 @@ internal fun ComicReaderContent(
                 val isRtl = readingMode == ComicReadingMode.PAGER_RTL
                 HorizontalPager(
                     state = pagerState,
+                    beyondViewportPageCount = 1,
                     reverseLayout = isRtl,
                     modifier = Modifier.fillMaxSize()
                 ) { pageIdx ->
@@ -306,6 +362,7 @@ internal fun ComicReaderContent(
                         pageSource = pageSource!!,
                         pageIndex = pageIdx,
                         cache = bitmapCache,
+                        aspectRatios = pageAspectRatios,
                         maxDecodeWidth = pagerMaxDecodeWidth,
                         onTapZone = { zone ->
                             when (zone) {
@@ -373,6 +430,30 @@ internal fun ComicReaderContent(
                                 fontSize = 10.5.sp
                             )
                         }
+                    }
+                }
+
+                if (onToggleSmoothMode != null && !isEncryptedVault) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                tier = LiquidGlassTier.DROPLET,
+                                tint = if (smoothMode) ObsidianColors.Emerald.copy(alpha = 0.22f) else ObsidianColors.GlassDropletBody,
+                                accent = if (smoothMode) ObsidianColors.Emerald else null,
+                                borderWidth = 1.dp,
+                                cornerRadiusHint = 16.dp
+                            )
+                            .tactileClickable(pressedScale = 0.94f, haptic = true, onClick = onToggleSmoothMode)
+                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (smoothMode) "流畅省流" else "原图",
+                            color = if (smoothMode) ObsidianColors.Emerald else ObsidianColors.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
 
@@ -486,6 +567,7 @@ private fun ZoomablePagerPage(
     pageSource: CbzPageSource,
     pageIndex: Int,
     cache: LruCache<Int, DecodedComicPage>,
+    aspectRatios: SnapshotStateMap<Int, Float>,
     maxDecodeWidth: Int,
     onTapZone: (TapZone) -> Unit
 ) {
@@ -529,6 +611,7 @@ private fun ZoomablePagerPage(
             pageSource = pageSource,
             pageIndex = pageIndex,
             cache = cache,
+            aspectRatios = aspectRatios,
             maxDecodeWidth = maxDecodeWidth,
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -548,6 +631,7 @@ private fun ComicPageBitmapView(
     pageSource: CbzPageSource,
     pageIndex: Int,
     cache: LruCache<Int, DecodedComicPage>,
+    aspectRatios: SnapshotStateMap<Int, Float>,
     maxDecodeWidth: Int,
     contentScale: ContentScale,
     modifier: Modifier = Modifier
@@ -573,6 +657,9 @@ private fun ComicPageBitmapView(
         }
         if (decoded != null) {
             cache.put(pageIndex, decoded)
+            val ratio = (decoded.decodedWidth.toFloat() / decoded.decodedHeight.coerceAtLeast(1).toFloat())
+                .coerceIn(0.15f, 3f)
+            aspectRatios[pageIndex] = ratio
             value = decoded
         }
     }
@@ -626,11 +713,15 @@ private fun ComicPageBitmapView(
             }
         }
     } else {
+        val knownRatio = aspectRatios[pageIndex]
+        val placeholderModifier = if (contentScale == ContentScale.FillWidth && knownRatio != null) {
+            modifier.fillMaxWidth().aspectRatio(knownRatio)
+        } else {
+            modifier.fillMaxWidth().height(480.dp)
+        }
         Box(
             contentAlignment = Alignment.Center,
-            modifier = modifier
-                .fillMaxWidth()
-                .height(360.dp)
+            modifier = placeholderModifier
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
